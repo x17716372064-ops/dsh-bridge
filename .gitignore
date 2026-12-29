@@ -6,6 +6,10 @@ lib/
 *.log
 npm-debug.log*
 
+# PowerShell installer helper library is source, not build output
+!scripts/lib/
+!scripts/lib/**
+
 # Python caches
 __pycache__/
 *.py[cod]

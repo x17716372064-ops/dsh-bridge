@@ -31,10 +31,10 @@ export function apply(ctx, config = {}) { /* load config; ctx.effect(...) starts
 ```powershell
 npm install
 npm run build   # 输出到 lib/
-npm test        # tsc + node:test，29 个测试
+npm test        # tsc + node:test，33 个测试（含插件列表元数据与导出解析校验）
 ```
 
-`cordis.patch.yml` 使本包可作为 DSH bundle 被加载；行 id 为 `dsh-bridge`。若用本仓库的 `scripts/install.ps1` 安装，脚本会把本包复制到 desktop profile 的 `node_modules` 并在 `cordis.patch.yml` 中追加受管 `insert` 行。
+`cordis.patch.yml` 使本包可作为 DSH bundle 被加载；行 id 为 `dsh-bridge`。`locale/en.json`、`locale/zh.json` 与 `assets/icon.svg` 通过 `package.json` 的 `exports` / `files` / `icon` 暴露，供 DSH 插件列表显示本地化标题、简介和图标。若用本仓库的 `scripts/install.ps1` 安装，脚本会把本包复制到 desktop profile 的 `node_modules`，并在 profile 的 `package.json` 中把本包登记为本地 `file:` 依赖且加入 `dsh.profile.bundles`；profile 根 `cordis.patch.yml` 只用于清理旧版受管块，不再新增 `dsh-bridge` 行。
 
 ## 配置
 

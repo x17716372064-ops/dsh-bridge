@@ -15,9 +15,11 @@ $DshSource = Join-Path $RepoRoot 'packages\dsh-plugin-commander-bridge'
 $AgySource = Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge'
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$StartMarker = '# >>> dsh-bridge managed block >>>'
-$EndMarker = '# <<< dsh-bridge managed block <<<'
-$ManagedBlockPattern = '(?s)' + [regex]::Escape($StartMarker) + '.*?' + [regex]::Escape($EndMarker) + '[ \t]*\r?\n?'
+$CommonScript = Join-Path $ScriptDir 'lib\DshBridgeProfile.ps1'
+if (-not (Test-Path -LiteralPath $CommonScript -PathType Leaf)) {
+    throw "dsh-bridge install: shared helper not found: $CommonScript"
+}
+. $CommonScript
 
 function Fail {
     param([Parameter(Mandatory = $true)][string]$Message)
@@ -51,65 +53,6 @@ function Copy-FileIfExists {
     }
 }
 
-function Get-OptionalProperty {
-    param(
-        [Parameter(Mandatory = $true)]$Object,
-        [Parameter(Mandatory = $true)][string]$Name
-    )
-    $property = $Object.PSObject.Properties[$Name]
-    if ($null -eq $property) {
-        return $null
-    }
-    return $property.Value
-}
-
-function Get-ManagedPatchContent {
-    param([AllowEmptyString()][string]$Existing)
-
-    $unmanaged = [regex]::Replace($Existing, $ManagedBlockPattern, '')
-    $conflictPattern = '(?m)^\s*-\s+id:\s*["'']?dsh-bridge["'']?(?:\s*#.*)?\s*$'
-    if ([regex]::IsMatch($unmanaged, $conflictPattern)) {
-        Fail 'cordis.patch.yml already contains an unmanaged "dsh-bridge" row. Remove or review it manually; nothing was changed.'
-    }
-
-    if ($Existing -match "`r`n") {
-        $newline = "`r`n"
-    } elseif ($Existing.Contains("`n")) {
-        $newline = "`n"
-    } else {
-        $newline = [Environment]::NewLine
-    }
-
-    $base = [regex]::Replace($Existing, $ManagedBlockPattern, '')
-    $lines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($line in ($base -split "\r?\n")) {
-        $lines.Add($line)
-    }
-    for ($index = $lines.Count - 1; $index -ge 0; $index--) {
-        $trimmed = $lines[$index].Trim()
-        if ($trimmed.Length -gt 0 -and -not $trimmed.StartsWith('#')) {
-            if ($trimmed -match '^\[\]\s*(#.*)?$') {
-                $lines.RemoveAt($index)
-            }
-            break
-        }
-    }
-    $baseText = ($lines -join $newline).TrimEnd()
-    $block = @(
-        $StartMarker
-        '- insert:'
-        '    - id: dsh-bridge'
-        '      name: dsh-plugin-commander-bridge'
-        '      config: {}'
-        $EndMarker
-    ) -join $newline
-
-    if ($baseText.Length -eq 0) {
-        return $block + $newline
-    }
-    return $baseText + $newline + $newline + $block + $newline
-}
-
 function Assert-Profile {
     param([Parameter(Mandatory = $true)][string]$PathValue)
     if (-not (Test-Path -LiteralPath $PathValue -PathType Container)) {
@@ -130,7 +73,7 @@ function Assert-OwnedDshTarget {
         Fail "Existing $Target has no package.json. Refusing to overwrite something this script does not own."
     }
     $manifest = Read-JsonFile $manifestPath 'the existing DSH plugin package.json'
-    $name = Get-OptionalProperty $manifest 'name'
+    $name = Get-DshBridgeJsonProperty $manifest 'name'
     if ($name -ne 'dsh-plugin-commander-bridge') {
         Fail "Existing $Target belongs to '$name', not dsh-plugin-commander-bridge. Refusing to overwrite it."
     }
@@ -146,7 +89,7 @@ function Assert-OwnedAgyTarget {
         Fail "Existing $Target has no plugin.json. Refusing to overwrite something this script does not own."
     }
     $manifest = Read-JsonFile $manifestPath 'the existing Antigravity plugin manifest'
-    $name = Get-OptionalProperty $manifest 'name'
+    $name = Get-DshBridgeJsonProperty $manifest 'name'
     if ($name -ne 'dsh-bridge') {
         Fail "Existing $Target belongs to '$name', not dsh-bridge. Refusing to overwrite it."
     }
@@ -170,6 +113,8 @@ function Copy-DshPayload {
     Copy-Item -LiteralPath (Join-Path $DshSource 'package.json') -Destination (Join-Path $Destination 'package.json') -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'cordis.patch.yml') -Destination (Join-Path $Destination 'cordis.patch.yml') -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'lib') -Destination (Join-Path $Destination 'lib') -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $DshSource 'locale') -Destination (Join-Path $Destination 'locale') -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $DshSource 'assets') -Destination (Join-Path $Destination 'assets') -Recurse -Force
     Copy-FileIfExists (Join-Path $DshSource 'README.md') (Join-Path $Destination 'README.md')
 }
 
@@ -193,6 +138,11 @@ Assert-Profile $ProfileDir
 
 if (-not (Test-Path -LiteralPath (Join-Path $DshSource 'package.json') -PathType Leaf)) {
     Fail "DSH plugin source not found: $DshSource"
+}
+foreach ($requiredPayload in @('cordis.patch.yml', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $DshSource $requiredPayload) -PathType Leaf)) {
+        Fail "DSH plugin source is missing required payload: $requiredPayload"
+    }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'server\mcp_server.py') -PathType Leaf)) {
     Fail "Antigravity plugin source not found: $AgySource"
@@ -241,7 +191,45 @@ $hadPatch = Test-Path -LiteralPath $patchPath -PathType Leaf
 if ($hadPatch) {
     $existingPatch = [System.IO.File]::ReadAllText($patchPath, [System.Text.Encoding]::UTF8)
 }
-$newPatch = Get-ManagedPatchContent $existingPatch
+$patchPlan = Get-DshBridgePatchPlan $existingPatch
+if ($patchPlan.HasUnmanagedRow) {
+    Fail 'cordis.patch.yml contains an unmanaged "dsh-bridge" row. Remove or review it manually; nothing was changed.'
+}
+
+$profileManifestPath = Join-Path $ProfileDir 'package.json'
+$profileManifestObject = Read-JsonFile $profileManifestPath 'the DSH profile package.json'
+$dependencySpec = Get-DshBridgeFileDependencySpec -ProfileDir $ProfileDir -SourceDir $DshSource
+
+$existingDependencies = Get-DshBridgeJsonProperty $profileManifestObject 'dependencies'
+if (Test-DshBridgeJsonObject $existingDependencies) {
+    $existingDependency = $existingDependencies.PSObject.Properties[$script:DshBridgePackageName]
+    if ($null -ne $existingDependency) {
+        $existingDependencySpec = [string]$existingDependency.Value
+        if ($existingDependencySpec.StartsWith('file:') -or $existingDependencySpec.StartsWith('link:')) {
+            try {
+                $existingTarget = Resolve-DshBridgeDependencyPath -Spec $existingDependencySpec -ProfileDir $ProfileDir
+            } catch {
+                Fail "Existing local dependency spec '$existingDependencySpec' for $($script:DshBridgePackageName) is invalid: $($_.Exception.Message)"
+            }
+            $sourceTarget = [System.IO.Path]::GetFullPath($DshSource).TrimEnd([char[]]@('\', '/'))
+            if (-not [string]::Equals($existingTarget, $sourceTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Fail "The DSH profile already installs $($script:DshBridgePackageName) from '$existingDependencySpec' ($existingTarget), not from '$sourceTarget'. Refusing to overwrite an installation from another location; remove it from DSH Plugins first, then rerun this installer."
+            }
+        }
+    }
+}
+
+try {
+    $profilePlan = Update-DshBridgeProfileManifest -Manifest $profileManifestObject -DependencySpec $dependencySpec
+} catch {
+    Fail $_.Exception.Message
+}
+$manifestChanged = [bool]$profilePlan.Changed
+$newManifest = $profilePlan.Manifest
+$newManifestText = ''
+if ($manifestChanged) {
+    $newManifestText = ConvertTo-DshBridgeJsonText $newManifest
+}
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupRoot = Join-Path $DshHome 'backups\dsh-bridge'
@@ -255,9 +243,8 @@ New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 if ($hadPatch) {
     Copy-Item -LiteralPath $patchPath -Destination (Join-Path $backupDir 'cordis.patch.yml') -Force
 }
-$profileManifest = Join-Path $ProfileDir 'package.json'
-if (Test-Path -LiteralPath $profileManifest -PathType Leaf) {
-    Copy-Item -LiteralPath $profileManifest -Destination (Join-Path $backupDir 'package.json') -Force
+if (Test-Path -LiteralPath $profileManifestPath -PathType Leaf) {
+    Copy-Item -LiteralPath $profileManifestPath -Destination (Join-Path $backupDir 'package.json') -Force
 }
 $hadDshTarget = Test-Path -LiteralPath $dshTarget
 $hadAgyTarget = Test-Path -LiteralPath $agyTarget
@@ -269,8 +256,10 @@ if ($hadAgyTarget) {
 }
 Write-Step "Backup written to $backupDir"
 
+$manifestTemp = $null
 $patchTemp = $null
-$patchChanged = $false
+$manifestApplied = $false
+$patchApplied = $false
 $dshStage = $null
 $agyStage = $null
 
@@ -281,12 +270,23 @@ try {
     $agyStage = New-StagingDirectory $AntigravityPluginsDir '.dsh-bridge-staging-'
     Copy-AgyPayload $agyStage
 
-    Write-Step "Patching $patchPath"
-    $patchTemp = Join-Path $ProfileDir ('.cordis.patch.yml.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    [System.IO.File]::WriteAllText($patchTemp, $newPatch, $Utf8NoBom)
-    Move-Item -LiteralPath $patchTemp -Destination $patchPath -Force
-    $patchTemp = $null
-    $patchChanged = $true
+    if ($manifestChanged) {
+        Write-Step "Registering the DSH bundle in $profileManifestPath"
+        $manifestTemp = Join-Path $ProfileDir ('.package.json.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($manifestTemp, $newManifestText, $Utf8NoBom)
+        Move-Item -LiteralPath $manifestTemp -Destination $profileManifestPath -Force
+        $manifestTemp = $null
+        $manifestApplied = $true
+    }
+
+    if ($patchPlan.Changed) {
+        Write-Step "Removing the legacy dsh-bridge block from $patchPath"
+        $patchTemp = Join-Path $ProfileDir ('.cordis.patch.yml.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($patchTemp, [string]$patchPlan.Text, $Utf8NoBom)
+        Move-Item -LiteralPath $patchTemp -Destination $patchPath -Force
+        $patchTemp = $null
+        $patchApplied = $true
+    }
 
     if ($hadDshTarget) {
         Remove-Item -LiteralPath $dshTarget -Recurse -Force
@@ -302,7 +302,10 @@ try {
     $reason = $_.Exception.Message
     Write-Warning 'Install failed; attempting to restore the previous profile and plugin directories.'
     try {
-        if ($patchChanged) {
+        if ($manifestApplied) {
+            Copy-Item -LiteralPath (Join-Path $backupDir 'package.json') -Destination $profileManifestPath -Force
+        }
+        if ($patchApplied) {
             if ($hadPatch) {
                 Copy-Item -LiteralPath (Join-Path $backupDir 'cordis.patch.yml') -Destination $patchPath -Force
             } elseif (Test-Path -LiteralPath $patchPath) {
@@ -326,6 +329,9 @@ try {
     }
     throw "dsh-bridge install failed: $reason Backup: $backupDir"
 } finally {
+    if ($null -ne $manifestTemp -and (Test-Path -LiteralPath $manifestTemp)) {
+        Remove-Item -LiteralPath $manifestTemp -Force -ErrorAction SilentlyContinue
+    }
     if ($null -ne $patchTemp -and (Test-Path -LiteralPath $patchTemp)) {
         Remove-Item -LiteralPath $patchTemp -Force -ErrorAction SilentlyContinue
     }
@@ -340,11 +346,12 @@ Write-Host ''
 Write-Host 'dsh-bridge installed.' -ForegroundColor Green
 Write-Host "  DSH profile:          $ProfileDir"
 Write-Host "  DSH plugin package:   $dshTarget"
+Write-Host "  DSH bundle:           dsh-plugin-commander-bridge (profile dependency + bundle selection)"
 Write-Host "  Antigravity plugin:   $agyTarget"
 Write-Host "  Backup:               $backupDir"
 Write-Host ''
 Write-Host 'Next steps:'
-Write-Host '  1. Restart DeepSeek Harness (or reload the desktop profile) so the dsh-bridge plugin starts.'
+Write-Host '  1. Restart DeepSeek Harness (or reload the desktop profile). The plugin appears in Plugins -> Installed and starts enabled.'
 Write-Host '  2. Reload Antigravity / its MCP configuration. The plugin exposes the dsh_* tools.'
 Write-Host "  3. The DSH plugin creates $DshHome\commander-bridge.json on first start; never share its token."
 Write-Host '  4. Check GET /health on 127.0.0.1:17890 with the generated token, or call dsh_health from Antigravity.'

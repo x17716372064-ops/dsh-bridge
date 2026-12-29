@@ -1,0 +1,425 @@
+[CmdletBinding()]
+param(
+    [string]$PowerShellExe = '',
+    [switch]$KeepTemporary
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir = $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
+$InstallScript = Join-Path $RepoRoot 'scripts\install.ps1'
+$UninstallScript = Join-Path $RepoRoot 'scripts\uninstall.ps1'
+$DshSource = Join-Path $RepoRoot 'packages\dsh-plugin-commander-bridge'
+$BuiltEntry = Join-Path $DshSource 'lib\index.js'
+
+if ([string]::IsNullOrWhiteSpace($PowerShellExe)) {
+    $windowsPowerShell = Get-Command 'powershell.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $windowsPowerShell) {
+        $PowerShellExe = $windowsPowerShell.Source
+    } else {
+        $PowerShellExe = 'pwsh'
+    }
+}
+$PowerShellExe = (Get-Command $PowerShellExe -ErrorAction Stop).Source
+
+if (-not (Test-Path -LiteralPath $BuiltEntry -PathType Leaf)) {
+    throw 'Build the DSH plugin first (npm run build in packages/dsh-plugin-commander-bridge), then rerun this test.'
+}
+
+$script:AssertionCount = 0
+$script:TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('dsh-bridge-install-tests-' + [guid]::NewGuid().ToString('N'))
+
+function Assert-True {
+    param(
+        [Parameter(Mandatory = $true)][bool]$Condition,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+    if (-not $Condition) {
+        throw "ASSERTION FAILED: $Message"
+    }
+    $script:AssertionCount++
+}
+
+function Assert-Equal {
+    param(
+        [AllowNull()]$Expected,
+        [AllowNull()]$Actual,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+    if ($Expected -ne $Actual) {
+        throw "ASSERTION FAILED: $Message`nExpected: $Expected`nActual: $Actual"
+    }
+    $script:AssertionCount++
+}
+
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text
+    )
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+}
+
+function Read-Json {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+function New-TestFixture {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [ValidateSet('Managed', 'Unmanaged', 'None')][string]$PatchMode = 'Managed',
+        [string]$ExistingDependencySpec = '',
+        [switch]$ExistingBundle
+    )
+
+    $root = Join-Path $script:TempRoot $Name
+    $profile = Join-Path $root 'profile'
+    $dshHome = Join-Path $root 'dsh-home'
+    $agy = Join-Path $root 'agy-plugins'
+    New-Item -ItemType Directory -Path $profile, $dshHome, $agy -Force | Out-Null
+
+    $manifestPath = Join-Path $profile 'package.json'
+    $patchPath = Join-Path $profile 'cordis.patch.yml'
+    $manifestJson = @'
+{
+  "name": "dsh-bridge-fixture",
+  "private": true,
+  "dependencies": {
+    "dsh-notify-me": "1.0.0"
+  },
+  "extra": {
+    "keep": "中文"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "dsh-notify-me"
+      ]
+    }
+  }
+}
+'@
+    if ($ExistingDependencySpec.Length -gt 0) {
+        $manifestJson = $manifestJson.Replace(
+            '"dsh-notify-me": "1.0.0"',
+            '"dsh-notify-me": "1.0.0",' + [Environment]::NewLine + '    "dsh-plugin-commander-bridge": "' + $ExistingDependencySpec + '"'
+        )
+    }
+    if ($ExistingBundle) {
+        $manifestJson = $manifestJson.Replace(
+            '        "dsh-notify-me"',
+            '        "dsh-notify-me",' + [Environment]::NewLine + '        "dsh-plugin-commander-bridge"'
+        )
+    }
+    Write-Utf8NoBom -Path $manifestPath -Text $manifestJson
+
+    $patchText = @'
+# user patch
+- insert:
+    - id: other-plugin
+      name: other-plugin
+      config: {}
+'@
+    if ($PatchMode -eq 'Managed') {
+        $patchText += @'
+
+# >>> dsh-bridge managed block >>>
+- insert:
+    - id: dsh-bridge
+      name: dsh-plugin-commander-bridge
+      config: {}
+# <<< dsh-bridge managed block <<<
+'@
+    } elseif ($PatchMode -eq 'Unmanaged') {
+        $patchText += @'
+
+- insert:
+    - id: dsh-bridge
+      name: dsh-plugin-commander-bridge
+      config: {}
+'@
+    }
+    Write-Utf8NoBom -Path $patchPath -Text ($patchText + [Environment]::NewLine)
+
+    $credentialsPath = Join-Path $dshHome '.credentials.yaml'
+    Write-Utf8NoBom -Path $credentialsPath -Text "fixture-credential-sentinel`n"
+    $configPath = Join-Path $dshHome 'commander-bridge.json'
+    Write-Utf8NoBom -Path $configPath -Text "{`"host`":`"127.0.0.1`",`"port`":17890,`"token`":`"fixture-only`"}`n"
+
+    return [pscustomobject]@{
+        Root = $root
+        Profile = $profile
+        DshHome = $dshHome
+        Agy = $agy
+        ManifestPath = $manifestPath
+        PatchPath = $patchPath
+        CredentialsPath = $credentialsPath
+        ConfigPath = $configPath
+        BackupsRoot = (Join-Path $dshHome 'backups\dsh-bridge')
+        Target = (Join-Path $profile 'node_modules\dsh-plugin-commander-bridge')
+        AgyTarget = (Join-Path $agy 'dsh-bridge')
+    }
+}
+
+function Add-OwnedPluginDirectories {
+    param([Parameter(Mandatory = $true)]$Fixture)
+    New-Item -ItemType Directory -Path $Fixture.Target -Force | Out-Null
+    Write-Utf8NoBom -Path (Join-Path $Fixture.Target 'package.json') -Text "{`"name`":`"dsh-plugin-commander-bridge`",`"version`":`"0.0.1-fixture`"}`n"
+    Write-Utf8NoBom -Path (Join-Path $Fixture.Target 'old-marker.txt') -Text "old plugin fixture`n"
+    New-Item -ItemType Directory -Path $Fixture.AgyTarget -Force | Out-Null
+    Write-Utf8NoBom -Path (Join-Path $Fixture.AgyTarget 'plugin.json') -Text "{`"name`":`"dsh-bridge`",`"version`":`"0.0.1`"}`n"
+}
+
+function Invoke-TestScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & $script:PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    $lines = @($raw | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $_.ToString()
+        } else {
+            [string]$_
+        }
+    })
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = ($lines -join [Environment]::NewLine)
+    }
+}
+
+function Invoke-Install {
+    param([Parameter(Mandatory = $true)]$Fixture)
+    return Invoke-TestScript -ScriptPath $InstallScript -Arguments @(
+        '-SkipBuild',
+        '-ProfileDir', $Fixture.Profile,
+        '-DshHome', $Fixture.DshHome,
+        '-AntigravityPluginsDir', $Fixture.Agy
+    )
+}
+
+function Invoke-Uninstall {
+    param(
+        [Parameter(Mandatory = $true)]$Fixture,
+        [switch]$RemoveConfig
+    )
+    $arguments = @(
+        '-ProfileDir', $Fixture.Profile,
+        '-DshHome', $Fixture.DshHome,
+        '-AntigravityPluginsDir', $Fixture.Agy
+    )
+    if ($RemoveConfig) {
+        $arguments += '-RemoveConfig'
+    }
+    return Invoke-TestScript -ScriptPath $UninstallScript -Arguments $arguments
+}
+
+function Resolve-DependencySpec {
+    param(
+        [Parameter(Mandatory = $true)][string]$Spec,
+        [Parameter(Mandatory = $true)][string]$ProfileDir
+    )
+    if (-not $Spec.StartsWith('file:')) {
+        throw "Dependency is not a file: spec: $Spec"
+    }
+    $value = $Spec.Substring(5)
+    if (-not [System.IO.Path]::IsPathRooted($value)) {
+        $value = Join-Path $ProfileDir $value
+    }
+    return [System.IO.Path]::GetFullPath($value)
+}
+
+function Test-InstallIdempotentAndUninstall {
+    Write-Host '==> install registers the bundle, migrates the legacy block, copies metadata, and is idempotent' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'normal' -PatchMode Managed
+    $credentialsBefore = [System.IO.File]::ReadAllText($fixture.CredentialsPath)
+
+    $install = Invoke-Install $fixture
+    Assert-Equal 0 $install.ExitCode "install should succeed. Output:`n$($install.Output)"
+    Assert-True ($install.Output -match 'dsh-bridge installed') 'install output should report success'
+
+    $manifest = Read-Json $fixture.ManifestPath
+    $dependency = $manifest.dependencies.PSObject.Properties['dsh-plugin-commander-bridge']
+    Assert-True ($null -ne $dependency) 'profile dependencies should include dsh-plugin-commander-bridge'
+    $dependencySpec = [string]$dependency.Value
+    Assert-True ($dependencySpec.StartsWith('file:')) 'profile dependency should be a local file: spec'
+    $resolved = Resolve-DependencySpec -Spec $dependencySpec -ProfileDir $fixture.Profile
+    Assert-Equal ([System.IO.Path]::GetFullPath($DshSource)) $resolved 'dependency spec should resolve to the source package'
+    Assert-Equal '1.0.0' ([string]$manifest.dependencies.PSObject.Properties['dsh-notify-me'].Value) 'existing dependency should be preserved'
+    Assert-Equal $true ([bool]$manifest.private) 'existing profile fields should be preserved'
+    Assert-Equal '中文' ([string]$manifest.extra.keep) 'non-ASCII profile metadata should be preserved'
+
+    $bundles = @($manifest.dsh.profile.bundles)
+    Assert-Equal 2 $bundles.Count 'bundle selection should contain the existing and new bundle'
+    Assert-True ($bundles -contains 'dsh-notify-me') 'existing bundle selection should be preserved'
+    Assert-Equal 1 @($bundles | Where-Object { $_ -eq 'dsh-plugin-commander-bridge' }).Count 'bundle selection must not contain duplicates'
+
+    $patch = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    Assert-True ($patch.Contains('other-plugin')) 'other cordis.patch.yml rows should be preserved'
+    Assert-True (-not $patch.Contains('# >>> dsh-bridge managed block >>>')) 'legacy managed markers should be removed'
+    Assert-True (-not ($patch -match '(?m)^\s*-\s+id:\s*dsh-bridge\s*$')) 'legacy dsh-bridge row should be removed'
+
+    foreach ($relative in @('package.json', 'cordis.patch.yml', 'lib\index.js', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg', 'README.md')) {
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "installed DSH payload should include $relative"
+    }
+    $installedManifest = Read-Json (Join-Path $fixture.Target 'package.json')
+    Assert-Equal 'dsh-plugin-commander-bridge' ([string]$installedManifest.name) 'installed package manifest should identify the plugin'
+    Assert-Equal './assets/icon.svg' ([string]$installedManifest.icon) 'installed package manifest should keep the icon field'
+    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\SKILL.md')) {
+        Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
+    }
+
+    $backupDirs = @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory)
+    Assert-True ($backupDirs.Count -ge 1) 'install should create a backup directory'
+    Assert-True (Test-Path -LiteralPath (Join-Path $backupDirs[0].FullName 'package.json') -PathType Leaf) 'install backup should include package.json'
+    Assert-True (Test-Path -LiteralPath (Join-Path $backupDirs[0].FullName 'cordis.patch.yml') -PathType Leaf) 'install backup should include cordis.patch.yml'
+    Assert-Equal $credentialsBefore ([System.IO.File]::ReadAllText($fixture.CredentialsPath)) 'install must not modify credential files'
+
+    $manifestText = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $patchText = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $installAgain = Invoke-Install $fixture
+    Assert-Equal 0 $installAgain.ExitCode "second install should succeed. Output:`n$($installAgain.Output)"
+    Assert-Equal $manifestText ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'second install must not rewrite the profile manifest'
+    Assert-Equal $patchText ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'second install must not rewrite cordis.patch.yml'
+    $manifestAfterSecond = Read-Json $fixture.ManifestPath
+    Assert-Equal 2 @($manifestAfterSecond.dsh.profile.bundles).Count 'second install must not duplicate the bundle selection'
+    Assert-Equal 1 @($manifestAfterSecond.dsh.profile.bundles | Where-Object { $_ -eq 'dsh-plugin-commander-bridge' }).Count 'second install must keep one dsh-bridge bundle entry'
+
+    $uninstall = Invoke-Uninstall $fixture
+    Assert-Equal 0 $uninstall.ExitCode "uninstall should succeed. Output:`n$($uninstall.Output)"
+    $uninstalled = Read-Json $fixture.ManifestPath
+    Assert-True ($null -eq $uninstalled.dependencies.PSObject.Properties['dsh-plugin-commander-bridge']) 'uninstall should remove the local dependency registration'
+    Assert-Equal '1.0.0' ([string]$uninstalled.dependencies.PSObject.Properties['dsh-notify-me'].Value) 'uninstall should preserve other dependencies'
+    Assert-Equal 1 @($uninstalled.dsh.profile.bundles).Count 'uninstall should preserve other bundle selections'
+    Assert-True (@($uninstalled.dsh.profile.bundles) -notcontains 'dsh-plugin-commander-bridge') 'uninstall should remove the dsh-bridge bundle selection'
+    Assert-Equal '中文' ([string]$uninstalled.extra.keep) 'uninstall should preserve non-ASCII profile metadata'
+    $uninstalledPatch = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    Assert-True ($uninstalledPatch.Contains('other-plugin')) 'uninstall should preserve other cordis.patch.yml rows'
+    Assert-True (-not ($uninstalledPatch -match '(?m)^\s*-\s+id:\s*dsh-bridge\s*$')) 'uninstall should leave no dsh-bridge patch row'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'uninstall should remove the DSH plugin package'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.AgyTarget)) 'uninstall should remove the Antigravity plugin directory'
+    Assert-True (Test-Path -LiteralPath $fixture.ConfigPath -PathType Leaf) 'uninstall should keep commander-bridge.json by default'
+    Assert-Equal $credentialsBefore ([System.IO.File]::ReadAllText($fixture.CredentialsPath)) 'uninstall must not modify credential files'
+
+    $uninstallBackups = @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory -Filter 'uninstall-*' | Sort-Object Name)
+    Assert-True ($uninstallBackups.Count -ge 1) 'uninstall should back up the profile before changing it'
+    $beforeUninstall = Read-Json (Join-Path $uninstallBackups[-1].FullName 'package.json')
+    Assert-True (@($beforeUninstall.dsh.profile.bundles) -contains 'dsh-plugin-commander-bridge') 'uninstall backup should contain the pre-change registration'
+
+    $uninstalledManifestText = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $uninstalledPatchText = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $uninstallBackupCount = @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory -Filter 'uninstall-*').Count
+    $uninstallAgain = Invoke-Uninstall $fixture
+    Assert-Equal 0 $uninstallAgain.ExitCode "second uninstall should succeed. Output:`n$($uninstallAgain.Output)"
+    Assert-Equal $uninstalledManifestText ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'second uninstall must not rewrite the profile manifest'
+    Assert-Equal $uninstalledPatchText ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'second uninstall must not rewrite cordis.patch.yml'
+    Assert-Equal $uninstallBackupCount @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory -Filter 'uninstall-*').Count 'second uninstall must not create another backup'
+
+    $removeConfig = Invoke-Uninstall $fixture -RemoveConfig
+    Assert-Equal 0 $removeConfig.ExitCode "uninstall -RemoveConfig should succeed. Output:`n$($removeConfig.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $fixture.ConfigPath)) 'uninstall -RemoveConfig should remove commander-bridge.json'
+}
+
+function Test-ConflictUnmanagedPatch {
+    Write-Host '==> install refuses an unmanaged dsh-bridge row without side effects' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'conflict-patch' -PatchMode Unmanaged
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $patchBefore = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $result = Invoke-Install $fixture
+    Assert-True ($result.ExitCode -ne 0) 'install should fail on an unmanaged dsh-bridge row'
+    Assert-True ($result.Output -match 'unmanaged "dsh-bridge" row') 'install error should explain the unmanaged row'
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'profile manifest must remain unchanged on conflict'
+    Assert-Equal $patchBefore ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'cordis.patch.yml must remain unchanged on conflict'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'plugin package must not be installed on conflict'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.BackupsRoot) -or @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory).Count -eq 0) 'conflict should fail before creating a backup'
+}
+
+function Test-ConflictNonLocalDependency {
+    Write-Host '==> install refuses to overwrite a non-local dependency registration' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'conflict-dependency' -PatchMode None -ExistingDependencySpec '^0.1.0' -ExistingBundle
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $patchBefore = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $result = Invoke-Install $fixture
+    Assert-True ($result.ExitCode -ne 0) 'install should fail on a non-local dependency registration'
+    Assert-True ($result.Output -match 'Refusing to overwrite') 'install error should explain the registration conflict'
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'profile manifest must remain unchanged on dependency conflict'
+    Assert-Equal $patchBefore ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'cordis.patch.yml must remain unchanged on dependency conflict'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'plugin package must not be installed on dependency conflict'
+}
+
+function Test-ConflictLocalDependencyElsewhere {
+    Write-Host '==> install refuses to overwrite a local dependency pointing elsewhere' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'conflict-local-dependency' -PatchMode None -ExistingDependencySpec 'file:../elsewhere' -ExistingBundle
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $patchBefore = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $result = Invoke-Install $fixture
+    Assert-True ($result.ExitCode -ne 0) 'install should fail on a local dependency pointing elsewhere'
+    Assert-True ($result.Output -match 'installation from another location') 'install error should explain the other local installation'
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'profile manifest must remain unchanged on local dependency conflict'
+    Assert-Equal $patchBefore ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'cordis.patch.yml must remain unchanged on local dependency conflict'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'plugin package must not be installed on local dependency conflict'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.BackupsRoot) -or @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory).Count -eq 0) 'local dependency conflict should fail before creating a backup'
+}
+
+function Test-LegacyUninstall {
+    Write-Host '==> uninstall cleans a legacy manual installation without touching unrelated files' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'legacy-uninstall' -PatchMode Managed
+    Add-OwnedPluginDirectories $fixture
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $result = Invoke-Uninstall $fixture
+    Assert-Equal 0 $result.ExitCode "legacy uninstall should succeed. Output:`n$($result.Output)"
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'legacy uninstall should not rewrite a manifest with no registration'
+    $patch = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    Assert-True ($patch.Contains('other-plugin')) 'legacy uninstall should preserve other patch rows'
+    Assert-True (-not $patch.Contains('# >>> dsh-bridge managed block >>>')) 'legacy uninstall should remove managed markers'
+    Assert-True (-not ($patch -match '(?m)^\s*-\s+id:\s*dsh-bridge\s*$')) 'legacy uninstall should remove the dsh-bridge row'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'legacy uninstall should remove the DSH plugin package'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.AgyTarget)) 'legacy uninstall should remove the Antigravity plugin directory'
+    $backups = @(Get-ChildItem -LiteralPath $fixture.BackupsRoot -Directory -Filter 'uninstall-*')
+    Assert-True ($backups.Count -ge 1) 'legacy uninstall should back up the patch file'
+    Assert-True (Test-Path -LiteralPath (Join-Path $backups[0].FullName 'cordis.patch.yml') -PathType Leaf) 'legacy uninstall backup should contain cordis.patch.yml'
+}
+
+function Test-UninstallPreservesNonLocalDependency {
+    Write-Host '==> uninstall preserves a package registered from a non-local dependency' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'nonlocal-uninstall' -PatchMode None -ExistingDependencySpec '^0.1.0' -ExistingBundle
+    Add-OwnedPluginDirectories $fixture
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $result = Invoke-Uninstall $fixture
+    Assert-Equal 0 $result.ExitCode "non-local uninstall should succeed. Output:`n$($result.Output)"
+    Assert-True ($result.Output -match 'non-local dependency') 'uninstall should warn that the non-local package is preserved'
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'uninstall must not rewrite a non-local registration'
+    Assert-True (Test-Path -LiteralPath $fixture.Target) 'uninstall must leave the non-local DSH package in place'
+    Assert-True (-not (Test-Path -LiteralPath $fixture.AgyTarget)) 'uninstall should still remove the Antigravity plugin directory'
+}
+
+Write-Host "Using child PowerShell: $PowerShellExe" -ForegroundColor Cyan
+New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
+try {
+    Test-InstallIdempotentAndUninstall
+    Test-ConflictUnmanagedPatch
+    Test-ConflictNonLocalDependency
+    Test-ConflictLocalDependencyElsewhere
+    Test-LegacyUninstall
+    Test-UninstallPreservesNonLocalDependency
+    Write-Host ''
+    Write-Host "All dsh-bridge install tests passed ($($script:AssertionCount) assertions)." -ForegroundColor Green
+} finally {
+    if ($KeepTemporary) {
+        Write-Host "Temporary fixtures kept at $script:TempRoot" -ForegroundColor Yellow
+    } else {
+        Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

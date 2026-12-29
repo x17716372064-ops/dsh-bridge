@@ -10,10 +10,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$StartMarker = '# >>> dsh-bridge managed block >>>'
-$EndMarker = '# <<< dsh-bridge managed block <<<'
-$ManagedBlockPattern = '(?s)' + [regex]::Escape($StartMarker) + '.*?' + [regex]::Escape($EndMarker) + '[ \t]*\r?\n?'
-$ConflictPattern = '(?m)^\s*-\s+id:\s*["'']?dsh-bridge["'']?(?:\s*#.*)?\s*$'
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$CommonScript = Join-Path $ScriptDir 'lib\DshBridgeProfile.ps1'
+if (-not (Test-Path -LiteralPath $CommonScript -PathType Leaf)) {
+    throw "dsh-bridge uninstall: shared helper not found: $CommonScript"
+}
+. $CommonScript
 
 function Write-Step {
     param([Parameter(Mandatory = $true)][string]$Message)
@@ -30,55 +32,6 @@ function Read-JsonFile {
     } catch {
         throw "dsh-bridge uninstall: cannot parse $Label at $Path : $($_.Exception.Message)"
     }
-}
-
-function Get-OptionalProperty {
-    param(
-        [Parameter(Mandatory = $true)]$Object,
-        [Parameter(Mandatory = $true)][string]$Name
-    )
-    $property = $Object.PSObject.Properties[$Name]
-    if ($null -eq $property) {
-        return $null
-    }
-    return $property.Value
-}
-
-function Remove-ManagedPatchBlock {
-    param([AllowEmptyString()][string]$Existing)
-
-    $withoutBlock = [regex]::Replace($Existing, $ManagedBlockPattern, '')
-    $hadBlock = $withoutBlock -ne $Existing
-    $hasUnmanagedRow = [regex]::IsMatch($withoutBlock, $ConflictPattern)
-    if (-not $hadBlock) {
-        return [pscustomobject]@{ Changed = $false; Text = $Existing; HadBlock = $false; HasUnmanagedRow = $hasUnmanagedRow }
-    }
-
-    if ($Existing -match "`r`n") {
-        $newline = "`r`n"
-    } elseif ($Existing.Contains("`n")) {
-        $newline = "`n"
-    } else {
-        $newline = [Environment]::NewLine
-    }
-
-    $base = $withoutBlock.TrimEnd()
-    $hasRow = $false
-    foreach ($line in ($base -split "\r?\n")) {
-        $trimmed = $line.Trim()
-        if ($trimmed.Length -gt 0 -and -not $trimmed.StartsWith('#')) {
-            $hasRow = $true
-            break
-        }
-    }
-    if ($hasRow) {
-        $newText = $base + $newline
-    } elseif ($base.Length -gt 0) {
-        $newText = $base + $newline + '[]' + $newline
-    } else {
-        $newText = '[]' + $newline
-    }
-    return [pscustomobject]@{ Changed = $true; Text = $newText; HadBlock = $true; HasUnmanagedRow = $hasUnmanagedRow }
 }
 
 function New-UninstallBackupDirectory {
@@ -100,39 +53,103 @@ $backupDir = $null
 if (Test-Path -LiteralPath $ProfileDir -PathType Container) {
     $ProfileDir = (Resolve-Path -LiteralPath $ProfileDir).Path
     $patchPath = Join-Path $ProfileDir 'cordis.patch.yml'
+    $profileManifestPath = Join-Path $ProfileDir 'package.json'
+
+    $patchPlan = $null
     if (Test-Path -LiteralPath $patchPath -PathType Leaf) {
         $existingPatch = [System.IO.File]::ReadAllText($patchPath, [System.Text.Encoding]::UTF8)
-        $result = Remove-ManagedPatchBlock $existingPatch
-        if ($result.Changed) {
-            Write-Step "Removing dsh-bridge managed block from $patchPath"
-            $backupDir = New-UninstallBackupDirectory
-            Copy-Item -LiteralPath $patchPath -Destination (Join-Path $backupDir 'cordis.patch.yml') -Force
-            $tempPath = Join-Path $ProfileDir ('.cordis.patch.yml.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
-            try {
-                [System.IO.File]::WriteAllText($tempPath, $result.Text, $Utf8NoBom)
-                Move-Item -LiteralPath $tempPath -Destination $patchPath -Force
-            } finally {
-                if (Test-Path -LiteralPath $tempPath) {
-                    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-                }
-            }
-            if ($result.HasUnmanagedRow) {
-                Write-Warning 'cordis.patch.yml still has an unmanaged "dsh-bridge" row; it was left untouched. Review it manually.'
-            }
-            $removed = $true
-        } elseif ($result.HasUnmanagedRow) {
+        $patchPlan = Get-DshBridgePatchPlan $existingPatch
+        if ($patchPlan.HasUnmanagedRow) {
             Write-Warning 'cordis.patch.yml has an unmanaged "dsh-bridge" row; it was left untouched. Review it manually.'
         }
     } else {
         Write-Host "No cordis.patch.yml at $ProfileDir; skipping patch cleanup."
     }
 
+    $manifestPlan = $null
+    $dshPackageRemovalAllowed = $true
+    if (Test-Path -LiteralPath $profileManifestPath -PathType Leaf) {
+        $profileManifest = Read-JsonFile $profileManifestPath 'the DSH profile package.json'
+        try {
+            $manifestPlan = Remove-DshBridgeProfileManifest -Manifest $profileManifest
+        } catch {
+            throw "dsh-bridge uninstall: $($_.Exception.Message)"
+        }
+        if ($manifestPlan.LeftNonLocalDependency) {
+            $dshPackageRemovalAllowed = $false
+            Write-Warning 'The DSH profile records dsh-plugin-commander-bridge from a non-local dependency. Leaving its dependency entry, bundle selection, and package directory untouched; remove it from DSH Plugins if desired.'
+        }
+    } else {
+        Write-Warning "DSH profile package.json not found at $ProfileDir; skipping profile registration cleanup."
+    }
+
+    $patchChanged = ($null -ne $patchPlan) -and [bool]$patchPlan.Changed
+    $manifestChanged = ($null -ne $manifestPlan) -and [bool]$manifestPlan.Changed
+    if ($patchChanged -or $manifestChanged) {
+        $backupDir = New-UninstallBackupDirectory
+        if ($patchChanged) {
+            Copy-Item -LiteralPath $patchPath -Destination (Join-Path $backupDir 'cordis.patch.yml') -Force
+        }
+        if ($manifestChanged) {
+            Copy-Item -LiteralPath $profileManifestPath -Destination (Join-Path $backupDir 'package.json') -Force
+        }
+    }
+
+    $manifestTemp = $null
+    $patchTemp = $null
+    $manifestApplied = $false
+    $patchApplied = $false
+    try {
+        if ($manifestChanged) {
+            Write-Step "Removing dsh-bridge registration from $profileManifestPath"
+            $manifestTemp = Join-Path $ProfileDir ('.package.json.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
+            [System.IO.File]::WriteAllText($manifestTemp, (ConvertTo-DshBridgeJsonText $manifestPlan.Manifest), $Utf8NoBom)
+            Move-Item -LiteralPath $manifestTemp -Destination $profileManifestPath -Force
+            $manifestTemp = $null
+            $manifestApplied = $true
+        }
+        if ($patchChanged) {
+            Write-Step "Removing dsh-bridge managed block from $patchPath"
+            $patchTemp = Join-Path $ProfileDir ('.cordis.patch.yml.dsh-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
+            [System.IO.File]::WriteAllText($patchTemp, [string]$patchPlan.Text, $Utf8NoBom)
+            Move-Item -LiteralPath $patchTemp -Destination $patchPath -Force
+            $patchTemp = $null
+            $patchApplied = $true
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        Write-Warning 'Uninstall failed while updating the profile; attempting to restore the previous files.'
+        try {
+            if ($manifestApplied) {
+                Copy-Item -LiteralPath (Join-Path $backupDir 'package.json') -Destination $profileManifestPath -Force
+            }
+            if ($patchApplied) {
+                Copy-Item -LiteralPath (Join-Path $backupDir 'cordis.patch.yml') -Destination $patchPath -Force
+            }
+        } catch {
+            Write-Warning "Rollback encountered an error: $($_.Exception.Message). Backup is at $backupDir"
+        }
+        throw "dsh-bridge uninstall failed: $reason Backup: $backupDir"
+    } finally {
+        if ($null -ne $manifestTemp -and (Test-Path -LiteralPath $manifestTemp)) {
+            Remove-Item -LiteralPath $manifestTemp -Force -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $patchTemp -and (Test-Path -LiteralPath $patchTemp)) {
+            Remove-Item -LiteralPath $patchTemp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($manifestChanged -or $patchChanged) {
+        $removed = $true
+    }
+
     $dshTarget = Join-Path (Join-Path $ProfileDir 'node_modules') 'dsh-plugin-commander-bridge'
-    if (Test-Path -LiteralPath $dshTarget) {
+    if ((Test-Path -LiteralPath $dshTarget) -and -not $dshPackageRemovalAllowed) {
+        Write-Host "Leaving $dshTarget because the DSH profile owns this package from a non-local dependency."
+    } elseif (Test-Path -LiteralPath $dshTarget) {
         $manifestPath = Join-Path $dshTarget 'package.json'
         if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
             $manifest = Read-JsonFile $manifestPath 'the installed DSH plugin package.json'
-            $name = Get-OptionalProperty $manifest 'name'
+            $name = Get-DshBridgeJsonProperty $manifest 'name'
             if ($name -eq 'dsh-plugin-commander-bridge') {
                 Write-Step "Removing $dshTarget"
                 Remove-Item -LiteralPath $dshTarget -Recurse -Force
@@ -154,7 +171,7 @@ if (Test-Path -LiteralPath $AntigravityPluginsDir -PathType Container) {
         $manifestPath = Join-Path $agyTarget 'plugin.json'
         if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
             $manifest = Read-JsonFile $manifestPath 'the installed Antigravity plugin manifest'
-            $name = Get-OptionalProperty $manifest 'name'
+            $name = Get-DshBridgeJsonProperty $manifest 'name'
             if ($name -eq 'dsh-bridge') {
                 Write-Step "Removing $agyTarget"
                 Remove-Item -LiteralPath $agyTarget -Recurse -Force
@@ -191,7 +208,7 @@ if ($removed) {
     Write-Host 'Nothing to uninstall (dsh-bridge was not present).'
 }
 if ($null -ne $backupDir) {
-    Write-Host "  Patch backup: $backupDir"
+    Write-Host "  Profile backup: $backupDir"
 }
-Write-Host 'Other plugins, cordis.patch.yml rows, and credential files were left untouched.'
+Write-Host 'Other plugins, dependency entries, bundle selections, cordis.patch.yml rows, and credential files were left untouched.'
 Write-Host 'Restart DeepSeek Harness / reload Antigravity to drop the MCP tools and loopback listener.'
