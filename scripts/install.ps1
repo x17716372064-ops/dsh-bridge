@@ -135,6 +135,58 @@ function Copy-AgyPayload {
     Copy-FileIfExists (Join-Path $AgySource 'README.md') (Join-Path $Destination 'README.md')
 }
 
+function Sync-PluginDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
+        Fail "Staged plugin payload not found: $Source"
+    }
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        Fail "Plugin destination is a file, not a directory: $Destination"
+    }
+    if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+        New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    }
+
+    $sourceRoot = [System.IO.Path]::GetFullPath($Source).TrimEnd([char[]]@('\', '/'))
+    $destinationRoot = [System.IO.Path]::GetFullPath($Destination).TrimEnd([char[]]@('\', '/'))
+
+    $keepDirectories = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($directory in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Force -Directory)) {
+        $relative = $directory.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/'))
+        $null = $keepDirectories.Add($relative)
+        $null = New-Item -ItemType Directory -Path (Join-Path $destinationRoot $relative) -Force
+    }
+
+    $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Force -File)) {
+        $relative = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/'))
+        $null = $keep.Add($relative)
+        $targetPath = Join-Path $destinationRoot $relative
+        $targetParent = Split-Path -Parent $targetPath
+        if (-not (Test-Path -LiteralPath $targetParent -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $targetParent -Force
+        }
+        [System.IO.File]::Copy($file.FullName, $targetPath, $true)
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $destinationRoot -Recurse -Force -File)) {
+        $relative = $file.FullName.Substring($destinationRoot.Length).TrimStart([char[]]@('\', '/'))
+        if (-not $keep.Contains($relative)) {
+            Remove-Item -LiteralPath $file.FullName -Force
+        }
+    }
+
+    foreach ($directory in @(Get-ChildItem -LiteralPath $destinationRoot -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)) {
+        $relative = $directory.FullName.Substring($destinationRoot.Length).TrimStart([char[]]@('\', '/'))
+        if (-not $keepDirectories.Contains($relative) -and @(Get-ChildItem -LiteralPath $directory.FullName -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $directory.FullName -Force
+        }
+    }
+}
+
 Assert-Profile $ProfileDir
 
 if (-not (Test-Path -LiteralPath (Join-Path $DshSource 'package.json') -PathType Leaf)) {
@@ -292,16 +344,12 @@ try {
         $patchApplied = $true
     }
 
-    if ($hadDshTarget) {
-        Remove-Item -LiteralPath $dshTarget -Recurse -Force
-    }
-    Move-Item -LiteralPath $dshStage -Destination $dshTarget
-    $dshStage = $null
-    if ($hadAgyTarget) {
-        Remove-Item -LiteralPath $agyTarget -Recurse -Force
-    }
-    Move-Item -LiteralPath $agyStage -Destination $agyTarget
-    $agyStage = $null
+    # Mirror the staged payload into the existing directories in place. A
+    # running Antigravity server keeps the plugin directory open, so deleting
+    # and renaming the directory fails on Windows even though its files can be
+    # replaced. Keeping the directory also makes a retry safe.
+    Sync-PluginDirectory -Source $dshStage -Destination $dshTarget
+    Sync-PluginDirectory -Source $agyStage -Destination $agyTarget
 } catch {
     $reason = $_.Exception.Message
     Write-Warning 'Install failed; attempting to restore the previous profile and plugin directories.'
@@ -316,17 +364,15 @@ try {
                 Remove-Item -LiteralPath $patchPath -Force
             }
         }
-        if (Test-Path -LiteralPath $dshTarget) {
+        if ($hadDshTarget) {
+            Sync-PluginDirectory -Source (Join-Path $backupDir 'dsh-plugin-commander-bridge') -Destination $dshTarget
+        } elseif (Test-Path -LiteralPath $dshTarget) {
             Remove-Item -LiteralPath $dshTarget -Recurse -Force
         }
-        if ($hadDshTarget) {
-            Copy-Item -LiteralPath (Join-Path $backupDir 'dsh-plugin-commander-bridge') -Destination $dshTarget -Recurse -Force
-        }
-        if (Test-Path -LiteralPath $agyTarget) {
-            Remove-Item -LiteralPath $agyTarget -Recurse -Force
-        }
         if ($hadAgyTarget) {
-            Copy-Item -LiteralPath (Join-Path $backupDir 'antigravity-plugin-dsh-bridge') -Destination $agyTarget -Recurse -Force
+            Sync-PluginDirectory -Source (Join-Path $backupDir 'antigravity-plugin-dsh-bridge') -Destination $agyTarget
+        } elseif (Test-Path -LiteralPath $agyTarget) {
+            Remove-Item -LiteralPath $agyTarget -Recurse -Force
         }
     } catch {
         Write-Warning "Rollback encountered an error: $($_.Exception.Message). Backup is at $backupDir"

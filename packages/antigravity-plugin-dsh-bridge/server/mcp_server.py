@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 SERVER_NAME = "dsh-bridge"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.3.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MIN_TIMEOUT_SEC = 0.1

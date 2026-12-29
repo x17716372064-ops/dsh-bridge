@@ -83,6 +83,18 @@ window.__ModuleLoader__.load({
         selectSessionForModel: '选择一个会话以查看并更改其模型。',
         modelNotFound: '该模型不在 DSH 当前模型目录中。',
         sessionNotFound: '该会话已不存在，请刷新后重试。',
+        deleteSession: '删除会话',
+        deletingSession: '正在删除…',
+        confirmDelete: '确认删除会话',
+        cancel: '取消',
+        deleteHint: '仅空闲且未绑定的会话可以删除。',
+        deleteConfirm: '确认删除会话 {session}？这会终止其子代理并移除历史记录，且无法撤销。',
+        deleteBusySession: '会话正在运行，无法删除；请等待当前轮次结束。',
+        deleteBoundSession: '当前绑定的会话不可删除；请先解除绑定或改绑其他会话。',
+        deleteUnsupported: '当前 DSH 运行时不支持删除会话。',
+        deleteRequiresSession: '请先选择一个会话。',
+        deleteNeedsConfirmation: '删除会话需要二次确认。',
+        sessionDeleted: '已删除会话：{title}。',
       },
       en: {
         sectionTitle: 'Bridge settings',
@@ -154,6 +166,18 @@ window.__ModuleLoader__.load({
         selectSessionForModel: 'Select a session to view and change its model.',
         modelNotFound: 'That model is not in the current DSH catalog.',
         sessionNotFound: 'That session no longer exists. Refresh and try again.',
+        deleteSession: 'Delete session',
+        deletingSession: 'Deleting…',
+        confirmDelete: 'Confirm deletion',
+        cancel: 'Cancel',
+        deleteHint: 'Only idle, unbound sessions can be deleted.',
+        deleteConfirm: 'Delete session {session}? This stops its subagents and removes its history. It cannot be undone.',
+        deleteBusySession: 'This session is running and cannot be deleted. Wait for the current turn to finish.',
+        deleteBoundSession: 'The currently bound session cannot be deleted. Unbind it or bind another session first.',
+        deleteUnsupported: 'This DSH runtime does not support session deletion.',
+        deleteRequiresSession: 'Select a session first.',
+        deleteNeedsConfirmation: 'Deleting a session requires an explicit confirmation.',
+        sessionDeleted: 'Deleted session: {title}.',
       },
     };
 
@@ -256,6 +280,13 @@ window.__ModuleLoader__.load({
       notice: { margin: 0, color: 'var(--dsw-alias-state-success-primary, #15803d)' },
       hint: { margin: 0, color: 'var(--dsw-alias-label-secondary, currentColor)', opacity: 0.85, fontSize: '12px' },
       warning: { margin: 0, color: 'var(--dsw-alias-state-warn-primary, #b45309)' },
+      confirmation: {
+        display: 'grid',
+        gap: '8px',
+        padding: '10px',
+        border: '1px solid var(--dsw-alias-state-warn-primary, #b45309)',
+        borderRadius: '8px',
+      },
     };
 
     function buttonStyle(primary, disabled) {
@@ -379,9 +410,11 @@ window.__ModuleLoader__.load({
       return String(error);
     }
 
-    function localizeError(error, t) {
+    function localizeError(error, t, busyKey) {
       const code = error && typeof error === 'object' && typeof error.code === 'string' ? error.code : '';
-      if (code === 'dsh-bridge/SESSION_BUSY') return t('busySession');
+      if (code === 'dsh-bridge/SESSION_BUSY') return t(busyKey || 'busySession');
+      if (code === 'dsh-bridge/SESSION_BOUND') return t('deleteBoundSession');
+      if (code === 'dsh-bridge/SESSION_DELETE_UNSUPPORTED') return t('deleteUnsupported');
       if (code === 'dsh-bridge/MODEL_NOT_FOUND' || code === 'dsh-bridge/MODEL_AMBIGUOUS') return t('modelNotFound');
       if (code === 'dsh-bridge/SESSION_NOT_FOUND') return t('sessionNotFound');
       return messageFromError(error);
@@ -438,6 +471,7 @@ window.__ModuleLoader__.load({
           Object.assign(method('updateBinding'), { parameters: [valueParameter()] }),
           Object.assign(method('createSession'), { parameters: [valueParameter()] }),
           Object.assign(method('setSessionModel'), { parameters: [valueParameter()] }),
+          Object.assign(method('deleteSession'), { parameters: [valueParameter()] }),
         ],
       };
     }
@@ -455,6 +489,7 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
       const [notice, setNotice] = useState(null);
+      const [pendingDeleteId, setPendingDeleteId] = useState(null);
       const lock = useRef(false);
 
       const applyView = useCallback((next, preference) => {
@@ -464,6 +499,7 @@ window.__ModuleLoader__.load({
         setSessionId(selection.sessionId);
         setModelKey(selection.modelKey);
         setReasoningEffort(selection.reasoningEffort);
+        setPendingDeleteId(null);
       }, []);
 
       useEffect(() => {
@@ -507,7 +543,9 @@ window.__ModuleLoader__.load({
           const message = await task();
           if (typeof message === 'string' && message !== '') setNotice(message);
         } catch (failure) {
-          setError(t('actionFailed', { message: localizeError(failure, t) }));
+          setError(t('actionFailed', {
+            message: localizeError(failure, t, kind === 'delete' ? 'deleteBusySession' : undefined),
+          }));
         } finally {
           lock.current = false;
           setBusy(null);
@@ -642,6 +680,37 @@ window.__ModuleLoader__.load({
       const reasoningControlsDisabled = modelControlsDisabled || !selectedModel || selectedModel.reasoning_efforts.length === 0;
       const applyDisabled = locked || !selectedSession || sessionBusy || !selectedModel;
       const createDisabled = locked || workspace === '' || title.trim() === '';
+      const canDeleteSelected = Boolean(
+        selectedSession &&
+        selectedSession.status !== 'running' &&
+        binding.default_session_id !== selectedSession.id,
+      );
+      const deleteDisabled = locked || !canDeleteSelected;
+      const confirmingDelete = Boolean(
+        selectedSession &&
+        pendingDeleteId === selectedSession.id &&
+        canDeleteSelected,
+      );
+
+      const requestDeleteSession = () => {
+        if (!canDeleteSelected || !selectedSession) return;
+        setPendingDeleteId(selectedSession.id);
+        setError(null);
+        setNotice(null);
+      };
+
+      const confirmDeleteSession = () => runTask('delete', async () => {
+        const target = selectedSession;
+        if (!target) throw new Error(t('deleteRequiresSession'));
+        if (!canDeleteSelected) {
+          throw new Error(target.status === 'running' ? t('deleteBusySession') : t('deleteBoundSession'));
+        }
+        if (pendingDeleteId !== target.id) throw new Error(t('deleteNeedsConfirmation'));
+        await callRemote(ctx, 'deleteSession', { session_id: target.id });
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace: target.workspace, sessionId: '' });
+        return t('sessionDeleted', { title: target.title || target.id });
+      });
 
       return h(
         'div',
@@ -769,6 +838,17 @@ window.__ModuleLoader__.load({
               },
               busy === 'clearBinding' ? t('clearingBinding') : t('clearBinding'),
             ),
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-delete-session',
+                style: buttonStyle(false, deleteDisabled),
+                disabled: deleteDisabled,
+                onClick: requestDeleteSession,
+              },
+              busy === 'delete' ? t('deletingSession') : t('deleteSession'),
+            ),
           ),
           h(
             'p',
@@ -778,8 +858,54 @@ window.__ModuleLoader__.load({
               session: bindingSessionText,
             }),
           ),
+          h(
+            'p',
+            { style: styles.hint, 'data-bridge-delete-hint': 'true' },
+            t('deleteHint'),
+          ),
           sessionBusy
             ? h('p', { role: 'status', style: styles.warning }, t('busySession'))
+            : null,
+          confirmingDelete
+            ? h(
+              'div',
+              {
+                style: styles.confirmation,
+                role: 'group',
+                'data-bridge-delete-confirmation': 'true',
+              },
+              h(
+                'p',
+                { style: styles.warning },
+                t('deleteConfirm', { session: sessionShort(selectedSession) }),
+              ),
+              h(
+                'div',
+                { style: styles.actions },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    name: 'bridge-confirm-delete-session',
+                    style: buttonStyle(true, locked),
+                    disabled: locked,
+                    onClick: confirmDeleteSession,
+                  },
+                  busy === 'delete' ? t('deletingSession') : t('confirmDelete'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    name: 'bridge-cancel-delete-session',
+                    style: buttonStyle(false, locked),
+                    disabled: locked,
+                    onClick: () => setPendingDeleteId(null),
+                  },
+                  t('cancel'),
+                ),
+              ),
+            )
             : null,
         ),
         h(

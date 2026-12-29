@@ -309,7 +309,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
       calls.push({ method: 'getState' });
       const value: Record<string, unknown> = {
         ok: true,
-        status: { host: '127.0.0.1', port: 17890, version: '0.3.1', listening: true, error: null },
+        status: { host: '127.0.0.1', port: 17890, version: '0.3.2', listening: true, error: null },
         binding: { ...binding.current },
         workspaces: workspaces.map((workspace) => ({ ...workspace })),
         sessions: sessions.map((session) => ({ ...session })),
@@ -420,6 +420,24 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
           model_provider: model.provider,
           reasoning_effort: reasoningEffort,
         },
+      };
+    },
+    async deleteSession(payload) {
+      calls.push({ method: 'deleteSession', payload });
+      const body = requireRecord(payload, 'delete payload');
+      const sessionId = stringField(body, 'session_id');
+      const session = sessions.find((item) => item.id === sessionId);
+      if (!session) return { ok: false, error: remoteError('dsh-bridge/SESSION_NOT_FOUND', 'missing session') };
+      if (session.status === 'running') {
+        return { ok: false, error: remoteError('dsh-bridge/SESSION_BUSY', 'session is running') };
+      }
+      if (binding.current.default_session_id === sessionId) {
+        return { ok: false, error: remoteError('dsh-bridge/SESSION_BOUND', 'session is bound') };
+      }
+      sessions.splice(sessions.indexOf(session), 1);
+      return {
+        ok: true,
+        value: { ok: true, session_id: sessionId, deleted_session_ids: [sessionId] },
       };
     },
   };
@@ -550,7 +568,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   assert.equal(contribution.package, 'dsh-plugin-commander-bridge');
   assert.deepEqual(
     contribution.descriptors.map((descriptor) => descriptor.method),
-    ['getState', 'updateBinding', 'createSession', 'setSessionModel'],
+    ['getState', 'updateBinding', 'createSession', 'setSessionModel', 'deleteSession'],
   );
   for (const descriptor of contribution.descriptors) {
     assert.equal(descriptor.service, 'dshBridge');
@@ -567,7 +585,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   const getState = contribution.descriptors.find((descriptor) => descriptor.method === 'getState');
   assert.ok(getState);
   assert.equal(getState.parameters.length, 0);
-  for (const method of ['updateBinding', 'createSession', 'setSessionModel']) {
+  for (const method of ['updateBinding', 'createSession', 'setSessionModel', 'deleteSession']) {
     const descriptor: Descriptor | undefined = contribution.descriptors.find((item) => item.method === method);
     assert.ok(descriptor, `${method} descriptor must exist`);
     assert.equal(descriptor.parameters.length, 1);
@@ -618,7 +636,7 @@ test('client: renders status, binding, scoped sessions, and only catalog models 
   assert.match(statusText, /Bridge runtime/);
   assert.match(statusText, /Host: 127\.0\.0\.1/);
   assert.match(statusText, /Port: 17890/);
-  assert.match(statusText, /Version: 0\.3\.1/);
+  assert.match(statusText, /Version: 0\.3\.2/);
   assert.match(statusText, /Running/);
 
   assert.equal(renderer.root.findByProps({ name: 'bridge-workspace' }).props.value, 'C:\\work\\a');
@@ -736,6 +754,59 @@ test('client: switches models on idle sessions, disables busy sessions, and loca
   assert.equal(renderer.root.findByProps({ name: 'bridge-apply-model' }).props.disabled, true);
   const statuses = renderer.root.findAllByProps({ role: 'status' }).map((instance) => textOf(instance));
   assert.ok(statuses.some((text) => text.includes('This session is running')));
+});
+
+test('client: deletes an idle, unbound session only after an explicit second confirmation', async () => {
+  const app = await setup({ includeToken: true });
+  app.fake.sessions.push({
+    id: 's3',
+    title: 'Scratch',
+    workspace: 'C:\\work\\a',
+    status: 'idle',
+    updated_at: 3,
+    model: 'deepseek-reasoner',
+    model_provider: 'deepseek',
+    reasoning_effort: null,
+    current_task_preview: '',
+  });
+  const { renderer } = await renderPanel(app);
+
+  assert.equal(renderer.root.findByProps({ name: 'bridge-delete-session' }).props.disabled, true);
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-delete-hint': 'true' })),
+    /Only idle, unbound sessions can be deleted/,
+  );
+
+  await change(renderer, 'bridge-workspace', 'C:\\work\\b');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-session' }).props.value, 's2');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-delete-session' }).props.disabled, true);
+
+  await change(renderer, 'bridge-workspace', 'C:\\work\\a');
+  await change(renderer, 'bridge-session', 's3');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-delete-session' }).props.disabled, false);
+
+  await click(renderer, 'bridge-delete-session');
+  assert.equal(callsOf(app, 'deleteSession').length, 0);
+  assert.ok(renderer.root.findByProps({ 'data-bridge-delete-confirmation': 'true' }));
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-delete-confirmation': 'true' })),
+    /Delete session Scratch \(s3\)\?.*cannot be undone/,
+  );
+
+  await click(renderer, 'bridge-cancel-delete-session');
+  assert.equal(callsOf(app, 'deleteSession').length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-bridge-delete-confirmation': 'true' }).length, 0);
+
+  await click(renderer, 'bridge-delete-session');
+  await click(renderer, 'bridge-confirm-delete-session');
+  const deletes = callsOf(app, 'deleteSession');
+  assert.equal(deletes.length, 1);
+  assert.deepEqual(deletes[0]?.payload, { session_id: 's3' });
+  assert.equal(app.fake.sessions.some((session) => session.id === 's3'), false);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-session' }).props.value, '');
+  assert.equal(renderer.root.findAllByProps({ 'data-bridge-delete-confirmation': 'true' }).length, 0);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /Deleted session: Scratch/);
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('fixture-token-sentinel-never-render'));
 });
 
 test('client: renders Chinese copy and falls back to the registered locale service', async () => {

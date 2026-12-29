@@ -93,7 +93,7 @@ class HelperTests(unittest.TestCase):
     def test_initialize_echoes_supported_version_and_falls_back(self) -> None:
         result = mcp_server._initialize({"protocolVersion": "2025-06-18"})
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.1"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.2"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("two automatic repair rounds", result["instructions"])
         self.assertIn("dsh_list_workspaces", result["instructions"])

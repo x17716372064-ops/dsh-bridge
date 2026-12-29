@@ -17,6 +17,10 @@ export interface SetSessionModelInput {
   readonly selection: ModelSelectionInput;
 }
 
+export interface DeleteSessionInput {
+  readonly sessionId: string;
+}
+
 export interface BindingUpdateInput {
   readonly sessionId: string | null;
   readonly workspace?: string;
@@ -84,6 +88,13 @@ export function parseSetSessionModelBody(value: unknown): SetSessionModelInput {
   return {
     sessionId: requireNonEmptyString(value, 'session_id'),
     selection: parseRequiredModelSelection(value),
+  };
+}
+
+export function parseDeleteSessionBody(value: unknown): DeleteSessionInput {
+  if (!isRecord(value)) throw new InvalidRequestError('Request body must be a JSON object');
+  return {
+    sessionId: requireNonEmptyString(value, 'session_id'),
   };
 }
 

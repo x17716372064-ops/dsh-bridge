@@ -76,6 +76,50 @@ test('adapter: listSessions maps DSH summaries to the public shape', async (t) =
   ]);
 });
 
+test('adapter: passes through native tokenUsage totals and omits missing or invalid projections', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('valid', {
+    cwd: 'C:/work/sample',
+    tokenUsage: {
+      uncachedInputTokens: 10,
+      outputTokens: 20,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 40,
+    },
+  });
+  fake.addSession('missing', { cwd: 'C:/work/sample' });
+  fake.addSession('invalid', {
+    cwd: 'C:/work/sample',
+    tokenUsage: {
+      uncachedInputTokens: -1,
+      outputTokens: 20,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 40,
+    },
+  });
+  let projectionReads = 0;
+  const originalProjections = fake.projections.bind(fake);
+  fake.projections = async (request, signal) => {
+    projectionReads += 1;
+    return await originalProjections(request, signal);
+  };
+
+  const sessions = await adapter.listSessions();
+  assert.deepEqual(sessions.find((session) => session.id === 'valid')?.token_usage, {
+    uncached_input_tokens: 10,
+    output_tokens: 20,
+    cache_read_tokens: 30,
+    cache_write_tokens: 40,
+  });
+  const missing = sessions.find((session) => session.id === 'missing');
+  assert.ok(missing);
+  assert.equal('token_usage' in missing, false);
+  const invalid = sessions.find((session) => session.id === 'invalid');
+  assert.ok(invalid);
+  assert.equal('token_usage' in invalid, false);
+  assert.equal(projectionReads, 0, 'token usage must come only from the list summary');
+});
+
 test('adapter: creates a session inside a workspace, attaches it by workspaceId, and sets its title', async (t) => {
   const { fake, workspaces, adapter } = setup(t);
   const result = await adapter.createSession('C:/work/new', '  New Task  ');

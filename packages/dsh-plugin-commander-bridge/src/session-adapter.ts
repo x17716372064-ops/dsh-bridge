@@ -49,6 +49,7 @@ export interface SessionSummaryLike {
     readonly values?: {
       readonly title?: string | null;
       readonly modelSelection?: unknown;
+      readonly tokenUsage?: unknown;
     };
   };
 }
@@ -134,6 +135,7 @@ export interface SessionProjectionsValueLike {
   readonly kind?: string;
   readonly values?: {
     readonly modelSelection?: unknown;
+    readonly tokenUsage?: unknown;
   };
 }
 
@@ -205,6 +207,20 @@ export interface SessionListItem {
   readonly model_provider: string | null;
   readonly reasoning_effort: string | null;
   readonly current_task_preview: string;
+  /**
+   * Cumulative provider-reported token totals carried by DSH's native
+   * `tokenUsage` list projection. Omitted when the native row does not carry
+   * a valid projection; the bridge never fabricates zeros or asks for an
+   * extra projection read.
+   */
+  readonly token_usage?: SessionTokenUsage;
+}
+
+export interface SessionTokenUsage {
+  readonly uncached_input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_write_tokens: number;
 }
 
 export interface BridgeSendResult {
@@ -317,6 +333,30 @@ function errorName(error: unknown): string | undefined {
 
 function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Read DSH's cumulative token projection without inventing missing buckets. */
+function readTokenUsage(value: unknown): SessionTokenUsage | undefined {
+  if (!isRecord(value)) return undefined;
+  const { uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = value;
+  if (
+    !isNonNegativeSafeInteger(uncachedInputTokens) ||
+    !isNonNegativeSafeInteger(outputTokens) ||
+    !isNonNegativeSafeInteger(cacheReadTokens) ||
+    !isNonNegativeSafeInteger(cacheWriteTokens)
+  ) {
+    return undefined;
+  }
+  return {
+    uncached_input_tokens: uncachedInputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: cacheWriteTokens,
+  };
 }
 
 /**
@@ -489,6 +529,7 @@ export class BridgeSessionAdapter {
           const recorded = await this.currentSelectionFor(item, signal);
           const selection = recorded ?? (await defaultSelection());
           const currentTaskPreview = await this.currentTaskPreviewFor(item.sessionId, signal);
+          const tokenUsage = readTokenUsage(item.projections?.values?.tokenUsage);
           return {
             id: item.sessionId,
             title: item.projections?.values?.title ?? '',
@@ -499,6 +540,7 @@ export class BridgeSessionAdapter {
             model_provider: selection?.provider ?? null,
             reasoning_effort: selection?.reasoningEffort ?? null,
             current_task_preview: currentTaskPreview,
+            ...(tokenUsage === undefined ? {} : { token_usage: tokenUsage }),
           };
         }),
       );

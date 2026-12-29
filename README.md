@@ -4,7 +4,7 @@
 
 Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单，但默认最多自动返修 **2 次**，仍不通过就停下向人类汇报，严防无限循环。
 
-v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_delete_session`，仅限空闲且非当前默认绑定的会话）、MCP 模型选择的可选 `provider` 消歧、跨项目通用协同内核与九大厂商自适应参考手册；v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板，会话模型与思考档位严格取自 DSH 当前模型目录，后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
+v0.3.2 起，Windows 热更新改为原位文件级镜像同步（不再整目录删除可能被占用的插件目录，失败时可原位回滚）、新增 macOS/Linux `bash` 安装/卸载脚本、DSH 设置面板支持二次确认删除空闲且未绑定的会话，并在会话列表只读透传 DSH 原生 Token 占用统计（`token_usage`）；v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_delete_session`，仅限空闲且非当前默认绑定的会话）、MCP 模型选择的可选 `provider` 消歧、跨项目通用协同内核与九大厂商自适应参考手册；v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板，会话模型与思考档位严格取自 DSH 当前模型目录，后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
 
 > 仅本机回环通信、仅 Bearer Token 鉴权、不读取任何模型 API 凭据文件。适合个人桌面自动化，**不用于公网暴露或多人共享**。
 
@@ -13,9 +13,9 @@ v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_d
 - 📡 纯本地双端：Cordis 插件启动 `127.0.0.1:17890` HTTP API；Antigravity 端是纯 Python 标准库 MCP stdio Server，零第三方依赖。
 - 🔐 默认安全：强随机 256-bit Token；常量时间比对；拒绝任何 `Origin` 头；拒绝非本机 `Host`；Python 客户端禁用系统代理并拒绝 HTTP 重定向。
 - 🗂️ 先选项目再选会话：聚合已有 DSH 项目（Windows 路径规范化去重），按项目过滤会话；可在指定项目内创建带标题的新会话，也可持久化默认项目/会话绑定。
-- 🎛️ DSH 内可视化配置：插件详情「设置」页直接查看桥接监听端口/版本、选择默认项目与会话、在选定项目下新建命名会话；绑定与 `commander-bridge.json` 双向一致，页面与 DOM 永远拿不到 Bearer Token。
+- 🎛️ DSH 内可视化配置：插件详情「设置」页直接查看桥接监听端口/版本、选择默认项目与会话、在选定项目下新建命名会话，并可对空闲且非当前默认绑定的会话进行二次确认删除；绑定与 `commander-bridge.json` 双向一致，页面与 DOM 永远拿不到 Bearer Token。
 - 🧠 严格基于 DSH 现有模型：`GET /models` 只读 `modelController.catalog()` 并返回脱敏元数据；创建会话可指定模型/思考档位，空闲会话可切换模型，未知模型返回 `MODEL_NOT_FOUND`，运行中会话返回 `409 SESSION_BUSY`。
-- 🧹 安全清理旧会话：`DELETE /sessions/:id` 与 MCP `dsh_delete_session` 只删除空闲且不是当前默认绑定的会话；运行中返回 `409 SESSION_BUSY`，当前绑定返回 `409 SESSION_BOUND`，不存在返回 `404 SESSION_NOT_FOUND`；DSH 运行时没有原生删除能力时返回 `501 SESSION_DELETE_UNSUPPORTED`，绝不伪造成功。
+- 🧹 安全清理旧会话：`DELETE /sessions/:id`、MCP `dsh_delete_session` 与 DSH 设置面板的删除按钮只删除空闲且不是当前默认绑定的会话；运行中返回 `409 SESSION_BUSY`，当前绑定返回 `409 SESSION_BOUND`，不存在返回 `404 SESSION_NOT_FOUND`；DSH 运行时没有原生删除能力时返回 `501 SESSION_DELETE_UNSUPPORTED`，绝不伪造成功。
 - 🏷️ 模型消歧：MCP `dsh_create_session` / `dsh_set_session_model` 支持把可选 `provider` 透传给 HTTP，解决跨提供商同名模型的歧义。
 - 🧭 跨项目协同内核：`SKILL.md` 沉淀会话归位/命名/安全清理、20% 边界/80% 实现、≤400 行切片、默认 FAIL 验收、四把手术刀审查与 P0/P1/P2 分层裁决；按需读取 `references/model-profiles.md` 的九大厂商逐型号档位、缓存差异与审查加成手册。
 - ⏳ 不阻塞 MCP：`dsh_send_task` 默认立即返回 `turn_id`；单次 `dsh_wait_session` 最多 120 秒；长时间等待交给 Antigravity 原生后台任务 `server/wait_cli.py`，完成后再唤醒审查。
@@ -24,8 +24,8 @@ v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_d
 - 👀 实时可见：任务直接注入 DeepSeek Harness 会话，桌面 UI 像用户发送一样显示执行过程。
 - ✅ 可靠完成判定：等待基于 DSH 官方 `sessionController` 事件流与游标，不会把上一轮的历史消息误当成本轮回复；超时、等待审批（`input_required`）与真正完成互相区分。
 - 🔁 有限返修：内置 `SKILL.md` 协同纪律与自动返修上限（默认 2 次）。
-- 🧰 Windows 一键脚本：构建、备份、把插件注册为 DSH 本地 bundle 并安全卸载；只维护自己的登记项，不覆盖其他插件配置。
-- 🧪 完整自验：TypeScript 单元测试（80 个）+ Python MCP 单元/端到端回环测试（56 个）+ Windows 安装/卸载脚本测试（93 条断言）；使用本地 Mock Bridge，不需要真实 DSH 会话或真实 Token。
+- 🧰 跨平台一键脚本：Windows（PowerShell）与 macOS/Linux（`bash`）均可构建、备份、把插件注册为 DSH 本地 bundle 并安全卸载；热更新原位同步文件，不删除可能被占用的目标目录，只维护自己的登记项，不覆盖其他插件配置。
+- 🧪 完整自验：TypeScript 单元测试（84 个）+ Python MCP 单元/端到端回环测试（56 个）+ Windows 安装/卸载脚本测试（127 条断言）；使用本地 Mock Bridge，不需要真实 DSH 会话或真实 Token。
 
 ## 架构
 
@@ -86,14 +86,14 @@ dsh-bridge/
 │   │   │   ├── server.ts                    # 127.0.0.1 HTTP API + Bearer 鉴权 + 并发保护
 │   │   │   ├── session-adapter.ts           # 封装官方会话枚举/创建/发送/等待完成/安全删除
 │   │   │   ├── model-adapter.ts             # 读取并校验 DSH 现有模型目录（只读、脱敏）
-│   │   │   ├── ui-control.ts                # 设置面板宿主侧操作（共享同一套适配器）
+│   │   │   ├── ui-control.ts                # 设置面板宿主侧操作（绑定、模型、安全删除，共享同一套适配器）
 │   │   │   ├── remote-service.ts            # 同源 Typert Remote `dshBridge`
 │   │   │   ├── binding-service.ts           # 绑定校验与持久化（HTTP 与面板共用）
 │   │   │   ├── input-validation.ts / errors.ts
 │   │   │   ├── workspace.ts                 # 项目路径规范化、聚合与过滤
 │   │   │   ├── config.ts                    # 配置加载、Token 生成、持久化绑定、安全写入
 │   │   │   └── version.ts
-│   │   └── tests/                           # 客户端面板、模型、鉴权、跨域、409、等待、超时、创建/绑定、项目归一化、元数据等单元测试
+│   │   └── tests/                           # 客户端面板、模型、鉴权、跨域、409、等待、超时、创建/绑定、UI 删除/Token 透传、项目归一化、元数据等单元测试
 │   └── antigravity-plugin-dsh-bridge/       # Antigravity 标准插件
 │       ├── plugin.json                      # 官方合法顶层字段
 │       ├── mcp_config.json                  # 本地 stdio MCP Server 注册
@@ -104,10 +104,13 @@ dsh-bridge/
 │       │   └── references/model-profiles.md # 九大厂商逐型号档位/缓存/审查手册
 │       └── tests/                           # MCP 协议、并发、绑定、项目过滤与 wait_cli 测试
 └── scripts/
-    ├── install.ps1                          # Windows 一键安装（构建、备份、注册 bundle、迁移旧 patch）
+    ├── install.ps1                          # Windows 一键安装（构建、备份、注册 bundle、原位热更新、迁移旧 patch）
     ├── uninstall.ps1                        # Windows 一键卸载清理
-    ├── lib/DshBridgeProfile.ps1             # profile package.json / 旧 patch 的受管更新逻辑
-    └── tests/test-install.ps1               # 安装/卸载脚本自动化测试
+    ├── install.sh                           # macOS/Linux 一键安装（构建、备份、注册 bundle、原位文件级热更新）
+    ├── uninstall.sh                         # macOS/Linux 一键卸载清理
+    ├── lib/DshBridgeProfile.ps1             # Windows profile package.json / 旧 patch 的受管更新逻辑
+    ├── lib/dsh-bridge-profile.mjs           # POSIX 脚本的 profile JSON / patch 受管更新逻辑
+    └── tests/test-install.ps1               # Windows 安装/卸载脚本自动化测试（含原位热更新与回滚回归）
 ```
 
 ## 环境要求
@@ -116,7 +119,7 @@ dsh-bridge/
 - Node.js 22+ 与 npm（仅用于构建 TypeScript 插件）。
 - Python 3.10+（MCP Server 只使用标准库）。
 - Antigravity（App / CLI / IDE）支持插件目录与 `mcp_config.json`。
-- Windows PowerShell 5.1+ 或 PowerShell 7+（一键脚本）。
+- Windows PowerShell 5.1+ 或 PowerShell 7+（Windows 一键脚本）；macOS/Linux 使用 `bash` 与 Node.js 22+（`install.sh` / `uninstall.sh`）。
 - 可选：`agy` CLI（本机验证插件清单，例如 `agy plugin validate`）。
 
 ## 快速开始（Windows）
@@ -163,6 +166,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 7. 写入失败时自动回滚本次修改；不读取、不修改任何凭据文件。
 
 > 若使用官方 **Plugins → Add plugin**（或 `plugin_manager install_bundle`）安装了同名插件，本脚本仅在该依赖已指向当前仓库插件包（可视为重复安装）时才更新登记；非本地 spec 或指向其他位置的本地安装都会在修改文件前中止，不会被覆盖。使用本脚本安装时，不需要也不应该再往 profile 根 `cordis.patch.yml` 手写 `id: dsh-bridge` 行。
+
+### macOS / Linux 安装（bash）
+
+```bash
+git clone <your-repository-url> dsh-bridge
+cd dsh-bridge
+./scripts/install.sh
+```
+
+默认安装位置为 `~/.dsh/profiles/desktop/node_modules/dsh-plugin-commander-bridge`、`~/.dsh/profiles/desktop/package.json`（只维护本插件的 `dependencies` 与 `dsh.profile.bundles`）和 `~/.gemini/config/plugins/dsh-bridge`。可用参数：
+
+```bash
+./scripts/install.sh \
+  --profile-dir "$HOME/.dsh/profiles/desktop" \
+  --dsh-home "$HOME/.dsh" \
+  --antigravity-plugins-dir "$HOME/.gemini/config/plugins"
+
+./scripts/install.sh --skip-build   # 跳过 npm install/build，要求 lib 已构建
+```
+
+`install.sh` 与 Windows 脚本遵循相同的安全原则：先校验 profile 与源负载，并在构建后、写入前校验目标目录归属；发现任何冲突时不会修改 profile 或插件文件。更新已存在的插件目录时原位覆盖/新增文件并删除过期旧文件，但保留目录本身（避免运行中的 `mcp_server.py` 等占用父目录导致失败），失败时原位回滚；只增量维护 `dsh.profile.bundles` 与自己的 `dependencies` 登记，不覆写非本插件托管配置，不读取、不修改任何凭据文件。改动前会备份到 `~/.dsh/backups/dsh-bridge/<timestamp>`。
 
 ### 2. 启用并验证
 
@@ -291,7 +315,7 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 | `GET /health` | `{ ok: true, version, pid, uptime_sec }` |
 | `GET /models` | `{ ok: true, models: [...] }`，仅返回 DSH 当前真实模型目录的脱敏元数据：`id`、`name`、`provider`、`provider_name`、`reasoning_efforts`、`default_reasoning_effort`、`is_default` |
 | `GET /workspaces` | 聚合已有项目：`{ ok: true, workspaces: [{ path, name, session_count, running_count, last_updated_at }] }`；Windows 路径变体按规范化键去重 |
-| `GET /sessions` | `{ ok: true, sessions: [{ id, title, workspace, status: "idle" \| "running", updated_at, model, model_provider, reasoning_effort, current_task_preview }] }`；可加 `?workspace=<项目路径>` 按规范化后的项目路径精确过滤 |
+| `GET /sessions` | `{ ok: true, sessions: [{ id, title, workspace, status: "idle" \| "running", updated_at, model, model_provider, reasoning_effort, current_task_preview, token_usage?: { uncached_input_tokens, output_tokens, cache_read_tokens, cache_write_tokens } }] }`；可加 `?workspace=<项目路径>` 按规范化后的项目路径精确过滤 |
 | `POST /sessions` | 入参 `{ "workspace": "<已有项目目录>", "title"?: "<自定义标题>", "model"?: "<DSH 模型 id>", "provider"?: "<提供商 id>", "reasoning_effort"?: "<思考档位 id>" }`；在指定项目中创建会话并设置标题/可选模型，返回 `{ ok: true, session_id, title, workspace, status: "idle", model, model_provider, reasoning_effort }` |
 | `PUT /sessions/:id/model` | 入参 `{ "model": "<DSH 模型 id>", "provider"?: "<提供商 id>", "reasoning_effort"?: "<思考档位 id>" }`；仅空闲会话可切换，返回 `{ ok: true, session_id, model, model_provider, reasoning_effort }` |
 | `GET /binding` | 读取持久化默认绑定：`{ ok: true, default_workspace, default_session_id }`（未绑定时为 `null`） |
@@ -303,6 +327,8 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 `GET /sessions?workspace=` 与 `GET /workspaces` 使用同一套路径规范化：Windows 路径统一分隔符、去掉多余/尾随分隔符、盘符大写，比较键忽略大小写；POSIX 路径保留大小写。空 `workspace` 参数返回 `400 INVALID_REQUEST`，不存在的项目只是返回空会话列表。
 
 会话列表中的 `model` / `model_provider` / `reasoning_effort` 优先取 DSH 会话的模型选择投影，读不到时回退到 DSH 目录默认选择，仍不可用则为 `null`；`current_task_preview` 为最近一条人类用户消息的首个非空行，空白折叠为单空格，最多 120 个 Unicode 码点（超出以 `…` 截断），没有用户消息或预览读取失败时为空字符串，且预览读取失败不会让整个列表失败。
+
+`token_usage` 为可选只读透传字段，来源是 DSH 原生会话列表（`sessionController.list`）摘要中已提供的 `projections.values.tokenUsage`：仅当四个计数桶（`uncachedInputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`）均为非负安全整数时，才映射为上述 snake_case 字段；原生摘要缺失、无效或被省略时该字段整体省略。桥接层绝不伪造数字，也绝不为此额外发起会话投影 RPC。上下文压力、轮次等投影默认不进入该列表摘要，因此 `GET /sessions` 不提供 `context_usage` 或 `turn_count`。
 
 `POST /sessions` 语义：
 
@@ -330,6 +356,7 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 - `DELETE /sessions/:id` 只允许删除 `status === "idle"` 且不是当前默认绑定的会话。桥接层在调用前检查 DSH 运行状态、本地在途轮次/模型切换/删除预约与默认绑定，并在删除期间以本地预约阻止发送和模型切换；若调用期间会话变为运行中或成为绑定，分别返回 `409 SESSION_BUSY` / `409 SESSION_BOUND`。
 - 删除使用 DSH 原生 `workspaceRegistry.deleteSession(sessionId)`，返回被删除的 session id 数组；只有返回数组包含根会话 id 时才回传成功。DSH 运行时没有该方法时映射 `501 SESSION_DELETE_UNSUPPORTED`，绝不伪造成功。
 - 删除不可恢复，且会带走 DSH 管理的子代理树；调用方必须先确认会话确实无用。当前绑定受保护，不能通过先解绑再删绕过；`dsh_delete_session` 也从不隐式使用默认绑定作为目标，必须显式传 `session_id`。
+- DSH 设置面板复用同一套删除能力：只有选中空闲且非当前默认绑定的会话时删除按钮可用；首次点击只展开二次确认（不发请求），确认后才调用同源 Remote 删除，取消不产生副作用；运行中或当前绑定会话禁用按钮，错误映射为可读提示，面板不接触 Token。
 
 `POST /send` 语义：
 
@@ -353,7 +380,7 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 | `dsh_health` | 无 | 检查本地 bridge 在线与鉴权是否通过。 |
 | `dsh_list_models` | 无 | 返回 DSH 当前真实模型目录的脱敏元数据（模型 id/显示名、提供商、思考档位、默认项等）；只能把返回的 id 用作创建/切换参数。 |
 | `dsh_list_workspaces` | 无 | 聚合已有项目（`path`、`name`、`session_count`、`running_count`、`last_updated_at`），供先选项目。 |
-| `dsh_list_sessions` | `workspace`（可选） | 列出 DSH 会话（含 `model`、`model_provider`、`reasoning_effort` 与最近用户任务预览 `current_task_preview`），可按项目路径精确过滤，供用户选择与绑定。 |
+| `dsh_list_sessions` | `workspace`（可选） | 列出 DSH 会话（含 `model`、`model_provider`、`reasoning_effort`、最近用户任务预览 `current_task_preview` 与可选只读 `token_usage`），可按项目路径精确过滤，供用户选择与绑定。 |
 | `dsh_create_session` | `workspace`（必填）、`title`（可选）、`model`（可选，来自 `dsh_list_models`）、`provider`（可选，来自 `dsh_list_models`，用于同名模型消歧）、`reasoning_effort`（可选，需匹配所选模型）、`bind`（默认 `true`） | 在指定项目内创建会话并设置标题/可选模型；`bind=true` 时自动持久化为默认绑定。仅在用户明确授权时使用。 |
 | `dsh_get_binding` | 无 | 读取持久化默认绑定。 |
 | `dsh_bind_session` | `session_id`（必填）、`workspace`（可选） | 校验会话存在并持久化默认绑定；省略 `workspace` 时由 bridge 推导项目。 |
@@ -505,7 +532,14 @@ python -m unittest discover -s tests -v
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\test-install.ps1
 ```
 
-当前覆盖 **93 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、包含 `client` 的负载复制、`dsh.client` 与 `./client` 导出登记、`skills/dsh-bridge/references/model-profiles.md` 随 `skills` 递归复制、卸载删除安装目录中的客户端模块并只清理自己的登记，同时保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
+当前覆盖 **127 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、包含 `client` 的负载复制、`dsh.client` 与 `./client` 导出登记、`skills/dsh-bridge/references/model-profiles.md` 随 `skills` 递归复制、原位文件级热更新（目标父目录被占用时仍保留目录、覆写文件并清理过期旧文件）、热更新失败时原位回滚、卸载删除安装目录中的客户端模块并只清理自己的登记，同时保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
+
+POSIX 脚本可用以下命令做语法检查（需要本机有 `bash`）：
+
+```bash
+bash -n scripts/install.sh
+bash -n scripts/uninstall.sh
+```
 
 ### 插件清单校验（可选）
 
@@ -534,7 +568,7 @@ agy plugin validate .\packages\antigravity-plugin-dsh-bridge
 | 工具返回 `input_required: true` | DSH 正在等待桌面端审批或回答问题；请人类处理，处理后再继续等待，不要绕过。 |
 | 发送后等待报错且带 `send_accepted: true` | 任务已经被接受；记录 `turn_id`，用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待，不要重发。 |
 | 插件没有启动 / 工具不存在 | 检查 profile `package.json` 的 `dependencies` 是否含 `dsh-plugin-commander-bridge`、`dsh.profile.bundles` 是否含同名项；检查 `node_modules/dsh-plugin-commander-bridge` 是否含 `lib/index.js`、`client/index.js`、`cordis.patch.yml`、`locale`、`assets/icon.svg`；重启 DSH。旧版本还要确认 profile 根 `cordis.patch.yml` 没有残留的同名未受管行。查看 DSH 日志中是否有 `dsh-bridge failed to start`。 |
-| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.1 或更高版本，且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板只在插件详情「设置」页渲染。 |
+| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.2 或更高版本，且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板只在插件详情「设置」页渲染。 |
 | 端口被占用 | 设置插件 `config.port` 或环境变量 `DSH_BRIDGE_PORT`，重启 DSH；确认 `commander-bridge.json` 的 `port` 和 Antigravity 端读取到的配置一致。 |
 | Antigravity 中看不到 `dsh_*` 工具 | 确认插件目录在 `.gemini/config/plugins/dsh-bridge`、MCP 服务器状态为已连接、`python` 在 PATH 中、`mcp_config.json` 的 `${PLUGIN_ROOT}` 能解析到 `server/mcp_server.py`；重新加载 MCP。 |
 | 出现 `[REDACTED]` | 说明服务端响应里意外出现了 Token，已被客户端脱敏。不要追问或复述该值，停止相关操作并向人类汇报。 |
@@ -554,12 +588,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1 -Rem
 
 卸载脚本只删除自己安装的目录（含 `lib`、`client` 等负载）和 profile `package.json` 中的本地 `file:` / `link:` 登记与 bundle 项，并移除旧版受管块；遇到非本地 dependency 安装、未受管的同名 `id: dsh-bridge` 行或不属于本插件的目录会保留并警告，绝不会删除其他插件、其他登记或任何凭据文件。被卸载修改的 `package.json` / `cordis.patch.yml` 会先备份到 `%USERPROFILE%\.dsh\backups\dsh-bridge\uninstall-<timestamp>`。
 
+macOS / Linux 对应命令：
+
+```bash
+./scripts/uninstall.sh
+./scripts/uninstall.sh --remove-config
+```
+
+POSIX 卸载脚本同样只移除本插件的登记和确认归属的目录，默认保留 `commander-bridge.json`；`--remove-config` 才会删除该配置（含 Token）。备份写入 `~/.dsh/backups/dsh-bridge/uninstall-<timestamp>`。
+
 ## 设计边界与说明
 
 - 本工具是**单机单用户**的本地协同桥，不是通用远程执行平台；不要把端口或配置暴露到网络。
 - 不会擅自创建、删除或自动切换目标会话；创建仅限人类明确授权、且在选定的已有项目内进行；删除仅在确认会话无用、空闲且非当前默认绑定后执行，运行时无原生删除能力时如实报错。发送前仍须通过 `dsh_list_workspaces` / `dsh_list_sessions` 核对归属。默认绑定只是单机便捷目标，用户显式指定的 `session_id` 优先，`dsh_delete_session` 也绝不使用隐式默认绑定。
 - 模型选择只读 DSH 当前真实目录，不内置列表、不允许任意模型 ID；`model` / `provider` / `reasoning_effort` 在创建或切换前对照目录校验，失败不会悄悄回退。MCP `dsh_create_session` / `dsh_set_session_model` 接受可选 `provider` 解决跨提供商同名模型歧义；省略且无法用默认项唯一确定时返回 `MODEL_AMBIGUOUS`。
-- DSH 设置面板只用于桥接状态、默认绑定、新建命名会话与会话模型/思考档位，不是通用配置编辑器；它不显示 Token，也不通过回环 HTTP 或浏览器存储传递 Token。
+- DSH 设置面板只用于桥接状态、默认绑定、新建命名会话、会话模型/思考档位与安全删除空闲非绑定会话，不是通用配置编辑器；它会只读展示桥接状态并按需展示 DSH 原生返回的会话信息，不显示 Token，也不通过回环 HTTP 或浏览器存储传递 Token。
 - MCP 工具调用保持轻量：`dsh_send_task` 默认不等待，单次等待类工具最多 120 秒；长时间无人值守等待由 Antigravity 原生后台任务 `wait_cli.py` 分段完成，后台任务结束后再唤醒审查，不占用模型上下文轮询。
 - `wait_cli.py` 的 `BRIDGE_TIMEOUT` 容错只针对 HTTP 层单段超时，且必须具备剩余总预算与会话仍存在两个条件；它不改变完成判定，也不会自动重发任务。
 - 完成判定以 DSH 官方事件/游标证据为准：`completed=true` 且 `status=idle` 才进入审查；`timed_out`、`input_required` 与任何错误都不是完成。

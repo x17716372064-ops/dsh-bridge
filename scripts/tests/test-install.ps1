@@ -174,6 +174,35 @@ function Add-OwnedPluginDirectories {
     Write-Utf8NoBom -Path (Join-Path $Fixture.AgyTarget 'plugin.json') -Text "{`"name`":`"dsh-bridge`",`"version`":`"0.0.1`"}`n"
 }
 
+function Start-DirectoryLock {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $ready = Join-Path $script:TempRoot ('lock-ready-' + [guid]::NewGuid().ToString('N'))
+    $command = "Set-Content -LiteralPath '$ready' -Value ready; Start-Sleep -Seconds 180"
+    $process = Start-Process -FilePath $script:PowerShellExe -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command
+    ) -WorkingDirectory $Path -PassThru -WindowStyle Hidden
+    $deadline = (Get-Date).AddSeconds(10)
+    while (-not (Test-Path -LiteralPath $ready -PathType Leaf)) {
+        if ($process.HasExited) {
+            throw "Directory lock helper exited early with code $($process.ExitCode)"
+        }
+        if ((Get-Date) -gt $deadline) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "Timed out waiting for the directory lock helper at $Path"
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    return $process
+}
+
+function Stop-DirectoryLock {
+    param([AllowNull()]$Process)
+    if ($null -ne $Process -and -not $Process.HasExited) {
+        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+        $null = $Process.WaitForExit(5000)
+    }
+}
+
 function Invoke-TestScript {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
@@ -336,6 +365,88 @@ function Test-InstallIdempotentAndUninstall {
     Assert-True (-not (Test-Path -LiteralPath $fixture.ConfigPath)) 'uninstall -RemoveConfig should remove commander-bridge.json'
 }
 
+function Test-HotUpdateInPlace {
+    Write-Host '==> hot update replaces files in place while the Antigravity directory is locked and removes stale files' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'hot-update-in-place' -PatchMode None
+    Add-OwnedPluginDirectories $fixture
+    $credentialsBefore = [System.IO.File]::ReadAllText($fixture.CredentialsPath)
+    $staleDirectories = @(
+        (Join-Path $fixture.Target 'obsolete'),
+        (Join-Path $fixture.AgyTarget 'obsolete')
+    )
+    foreach ($directory in $staleDirectories) {
+        $null = New-Item -ItemType Directory -Path $directory -Force
+        Write-Utf8NoBom -Path (Join-Path $directory 'nested-old.txt') -Text "stale fixture`n"
+    }
+    Write-Utf8NoBom -Path (Join-Path $fixture.AgyTarget 'old-marker.txt') -Text "stale fixture`n"
+
+    $lock = $null
+    try {
+        $lock = Start-DirectoryLock $fixture.AgyTarget
+        $install = Invoke-Install $fixture
+        Assert-Equal 0 $install.ExitCode "install should succeed while the Antigravity plugin directory is locked. Output:`n$($install.Output)"
+        Assert-True (Test-Path -LiteralPath $fixture.Target -PathType Container) 'the DSH plugin directory itself should be preserved'
+        Assert-True (Test-Path -LiteralPath $fixture.AgyTarget -PathType Container) 'the locked Antigravity plugin directory itself should be preserved'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'old-marker.txt'))) 'stale DSH files should be removed'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'old-marker.txt'))) 'stale Antigravity files should be removed'
+        foreach ($directory in $staleDirectories) {
+            Assert-True (-not (Test-Path -LiteralPath $directory)) "stale nested directory should be removed: $directory"
+        }
+        foreach ($relative in @('package.json', 'lib\index.js', 'client\index.js', 'locale\zh.json')) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "hot update should install DSH payload $relative"
+        }
+        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\references\model-profiles.md')) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "hot update should install Antigravity payload $relative"
+        }
+        $sourceDsh = Read-Json (Join-Path $DshSource 'package.json')
+        $installedDsh = Read-Json (Join-Path $fixture.Target 'package.json')
+        Assert-Equal ([string]$sourceDsh.version) ([string]$installedDsh.version) 'the DSH package should be replaced with the current build'
+        $sourceAgy = Read-Json (Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge\plugin.json')
+        $installedAgy = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
+        Assert-Equal ([string]$sourceAgy.version) ([string]$installedAgy.version) 'the Antigravity manifest should be replaced with the current build'
+        Assert-Equal $credentialsBefore ([System.IO.File]::ReadAllText($fixture.CredentialsPath)) 'hot update must not modify credential files'
+
+        Write-Utf8NoBom -Path (Join-Path $fixture.Target 'stale-again.txt') -Text "stale again`n"
+        Write-Utf8NoBom -Path (Join-Path $fixture.AgyTarget 'stale-again.txt') -Text "stale again`n"
+        $second = Invoke-Install $fixture
+        Assert-Equal 0 $second.ExitCode "repeated hot update should succeed while the directory is locked. Output:`n$($second.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'stale-again.txt'))) 'repeated hot update should remove newly stale DSH files'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'stale-again.txt'))) 'repeated hot update should remove newly stale Antigravity files'
+    } finally {
+        Stop-DirectoryLock $lock
+    }
+}
+
+function Test-HotUpdateRollbackInPlace {
+    Write-Host '==> a failed hot update restores package directories in place' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'hot-update-rollback' -PatchMode Managed
+    Add-OwnedPluginDirectories $fixture
+    $conflict = Join-Path $fixture.AgyTarget 'mcp_config.json'
+    $null = New-Item -ItemType Directory -Path $conflict -Force
+    $manifestBefore = [System.IO.File]::ReadAllText($fixture.ManifestPath)
+    $patchBefore = [System.IO.File]::ReadAllText($fixture.PatchPath)
+    $credentialsBefore = [System.IO.File]::ReadAllText($fixture.CredentialsPath)
+    $dshBefore = Read-Json (Join-Path $fixture.Target 'package.json')
+    $agyBefore = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
+
+    $result = Invoke-Install $fixture
+    Assert-True ($result.ExitCode -ne 0) 'install should fail when a payload file collides with a directory'
+    Assert-True ($result.Output -match 'Backup:') 'install failure should report the backup location'
+    Assert-Equal $manifestBefore ([System.IO.File]::ReadAllText($fixture.ManifestPath)) 'rollback should restore the profile manifest'
+    Assert-Equal $patchBefore ([System.IO.File]::ReadAllText($fixture.PatchPath)) 'rollback should restore cordis.patch.yml'
+    Assert-Equal $credentialsBefore ([System.IO.File]::ReadAllText($fixture.CredentialsPath)) 'rollback must not modify credential files'
+    Assert-True (Test-Path -LiteralPath $fixture.Target -PathType Container) 'rollback should keep the DSH plugin directory'
+    Assert-True (Test-Path -LiteralPath $fixture.AgyTarget -PathType Container) 'rollback should keep the Antigravity plugin directory'
+    Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target 'old-marker.txt') -PathType Leaf) 'rollback should restore stale DSH files from backup'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'client'))) 'rollback should remove DSH files added by the failed update'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'server'))) 'rollback should remove Antigravity files added by the failed update'
+    $dshAfter = Read-Json (Join-Path $fixture.Target 'package.json')
+    $agyAfter = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
+    Assert-Equal ([string]$dshBefore.version) ([string]$dshAfter.version) 'rollback should restore the previous DSH package manifest'
+    Assert-Equal ([string]$agyBefore.version) ([string]$agyAfter.version) 'rollback should restore the previous Antigravity manifest'
+    Assert-True (Test-Path -LiteralPath $conflict -PathType Container) 'rollback should leave the pre-existing conflicting directory in place'
+}
+
 function Test-ConflictUnmanagedPatch {
     Write-Host '==> install refuses an unmanaged dsh-bridge row without side effects' -ForegroundColor Cyan
     $fixture = New-TestFixture -Name 'conflict-patch' -PatchMode Unmanaged
@@ -413,6 +524,8 @@ Write-Host "Using child PowerShell: $PowerShellExe" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
 try {
     Test-InstallIdempotentAndUninstall
+    Test-HotUpdateInPlace
+    Test-HotUpdateRollbackInPlace
     Test-ConflictUnmanagedPatch
     Test-ConflictNonLocalDependency
     Test-ConflictLocalDependencyElsewhere

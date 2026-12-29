@@ -3,7 +3,11 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { RemoteErrorCode } from '@deepseek-ai/dsh-typert-protocol/types';
 import type { BridgeBinding } from './config.js';
 import { BridgeError } from './errors.js';
-import type { BridgeCreateSessionResult, BridgeSetSessionModelResult } from './session-adapter.js';
+import type {
+  BridgeCreateSessionResult,
+  BridgeDeleteSessionResult,
+  BridgeSetSessionModelResult,
+} from './session-adapter.js';
 import type { BridgeControl, BridgeUiState } from './ui-control.js';
 
 declare module '@deepseek-ai/dsh-typert-protocol/types' {
@@ -15,6 +19,8 @@ declare module '@deepseek-ai/dsh-typert-protocol/types' {
     'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED': Record<string, never>;
     'dsh-bridge/SESSION_NOT_FOUND': Record<string, never>;
     'dsh-bridge/SESSION_BUSY': Record<string, never>;
+    'dsh-bridge/SESSION_BOUND': Record<string, never>;
+    'dsh-bridge/SESSION_DELETE_UNSUPPORTED': Record<string, never>;
     'dsh-bridge/WORKSPACE_NOT_FOUND': Record<string, never>;
     'dsh-bridge/WORKSPACE_MISMATCH': Record<string, never>;
     'dsh-bridge/INVALID_TITLE': Record<string, never>;
@@ -33,6 +39,8 @@ function asRemoteError(error: unknown): unknown {
     case 'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED':
     case 'dsh-bridge/SESSION_NOT_FOUND':
     case 'dsh-bridge/SESSION_BUSY':
+    case 'dsh-bridge/SESSION_BOUND':
+    case 'dsh-bridge/SESSION_DELETE_UNSUPPORTED':
     case 'dsh-bridge/WORKSPACE_NOT_FOUND':
     case 'dsh-bridge/WORKSPACE_MISMATCH':
     case 'dsh-bridge/INVALID_TITLE':
@@ -78,5 +86,10 @@ export class BridgeRemoteService extends TypertRemoteService {
   @Remote
   async setSessionModel(value: unknown): Promise<BridgeSetSessionModelResult> {
     return await translate(() => this.control.setSessionModel(value));
+  }
+
+  @Remote
+  async deleteSession(value: unknown): Promise<BridgeDeleteSessionResult> {
+    return await translate(() => this.control.deleteSession(value));
   }
 }

@@ -1,7 +1,7 @@
 """Loopback mock of the DSH bridge REST API used by Python tests.
 
 This file is intentionally not named test_*.py so unittest discovery ignores it.
-It validates the Authorization header and exposes the v0.3.1 bridge routes:
+It validates the Authorization header and exposes the v0.3.2 bridge routes:
 health, models, workspaces, sessions (list/filter/create/set model/delete), send,
 wait, and binding.
 """
@@ -185,7 +185,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "version": "0.3.1",
+                    "version": "0.3.2",
                     "pid": 1234,
                     "port": self.bridge.port,
                     "uptime_sec": 42,

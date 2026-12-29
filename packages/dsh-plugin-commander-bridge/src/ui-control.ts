@@ -1,14 +1,16 @@
 import { updateBridgeBinding } from './binding-service.js';
 import type { BindingStore, BridgeBinding } from './config.js';
 import { InvalidRequestError } from './errors.js';
-import { parseCreateSessionBody, parseSetSessionModelBody } from './input-validation.js';
+import { parseCreateSessionBody, parseDeleteSessionBody, parseSetSessionModelBody } from './input-validation.js';
 import type { BridgeModelInfo } from './model-adapter.js';
 import type {
   BridgeCreateSessionResult,
+  BridgeDeleteSessionResult,
   BridgeSessionAdapter,
   BridgeSetSessionModelResult,
   SessionListItem,
 } from './session-adapter.js';
+import { SessionBoundError } from './session-adapter.js';
 import { aggregateWorkspaces, type WorkspaceSummary } from './workspace.js';
 
 export interface BridgeRuntimeStatus {
@@ -19,7 +21,7 @@ export interface BridgeRuntimeStatus {
 export interface BridgeControlRuntime {
   readonly adapter: Pick<
     BridgeSessionAdapter,
-    'listModels' | 'listSessions' | 'findSession' | 'createSession' | 'setSessionModel'
+    'listModels' | 'listSessions' | 'findSession' | 'createSession' | 'setSessionModel' | 'deleteSession'
   >;
   readonly bindingStore: BindingStore;
   readonly port: number;
@@ -89,5 +91,15 @@ export class BridgeControl {
   async setSessionModel(value: unknown): Promise<BridgeSetSessionModelResult> {
     const input = parseSetSessionModelBody(value);
     return await this.runtime.adapter.setSessionModel(input.sessionId, input.selection);
+  }
+
+  async deleteSession(value: unknown): Promise<BridgeDeleteSessionResult> {
+    const input = parseDeleteSessionBody(value);
+    const runtime = this.runtime;
+    return await runtime.adapter.deleteSession(input.sessionId, () => {
+      if (runtime.bindingStore.get().default_session_id === input.sessionId) {
+        throw new SessionBoundError(input.sessionId);
+      }
+    });
   }
 }

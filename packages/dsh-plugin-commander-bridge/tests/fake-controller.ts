@@ -94,6 +94,7 @@ export interface FakeSessionOptions {
   readonly startDelayMs?: number;
   readonly completeOnPromptWithEmptyTurn?: boolean;
   readonly model?: DshModelSelectionLike | null;
+  readonly tokenUsage?: unknown;
 }
 
 export interface FakeSession {
@@ -106,6 +107,7 @@ export interface FakeSession {
   active: boolean;
   pendingInput: string[];
   modelSelection: DshModelSelectionLike | null;
+  readonly tokenUsage?: unknown;
   readonly records: BridgeHistoryRecordLike[];
   readonly events: BridgeHistoryRecordLike[];
   readonly startDelayMs: number;
@@ -168,6 +170,7 @@ export class FakeDshController implements DshSessionControllerLike, DshModelCont
       active: true,
       pendingInput: [],
       modelSelection: options.model ?? null,
+      ...(options.tokenUsage === undefined ? {} : { tokenUsage: options.tokenUsage }),
       records: [],
       events: [],
       startDelayMs: options.startDelayMs ?? 0,
@@ -265,6 +268,7 @@ export class FakeDshController implements DshSessionControllerLike, DshModelCont
           values: {
             title: session.title,
             modelSelection: { lastUsed: session.modelSelection, next: session.modelSelection },
+            ...(session.tokenUsage === undefined ? {} : { tokenUsage: session.tokenUsage }),
           },
         },
       })),
@@ -282,6 +286,7 @@ export class FakeDshController implements DshSessionControllerLike, DshModelCont
       kind: 'sequenced',
       values: {
         modelSelection: { lastUsed: session.modelSelection, next: session.modelSelection },
+        ...(session.tokenUsage === undefined ? {} : { tokenUsage: session.tokenUsage }),
       },
     };
   }
