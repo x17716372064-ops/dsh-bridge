@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-commander-bridge",
-  "version": "0.1.0",
-  "description": "Loopback bridge between Antigravity and DeepSeek Harness: send tasks to a chosen session over an authenticated local API and wait for completion.",
+  "version": "0.2.0",
+  "description": "Loopback bridge between Antigravity and DeepSeek Harness: browse workspaces, create and bind sessions, send tasks, and wait for completion.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
@@ -32,7 +32,16 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.21.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@deepseek-ai/schemastery": "~3.21.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
   }

@@ -1,22 +1,27 @@
-import { loadOrCreateConfig, type BridgePluginConfig } from './config.js';
+import { Config, FileBindingStore, loadOrCreateConfig, type BridgePluginConfig } from './config.js';
 import {
   BridgeSessionAdapter,
   isDshSessionControllerLike,
+  isDshWorkspaceRegistryLike,
   type BridgeLogger,
 } from './session-adapter.js';
 import { BridgeServer } from './server.js';
 
 export const name = 'dsh-bridge';
+export { Config };
 
 /**
- * Wait for the official DSH session controller service before apply() runs.
- * A profile without that service will keep this plugin pending instead of
- * permanently failing to start.
+ * Wait for the official DSH session controller and workspace registry services
+ * before apply() runs. A profile without them keeps this plugin pending instead
+ * of permanently failing to start. The workspace registry is required so new
+ * sessions are attached to the chosen project (create({ cwd }) alone does not
+ * attach a session to a workspace).
  */
-export const inject = ['sessionController'];
+export const inject = ['sessionController', 'workspaceRegistry'];
 
 export interface BridgePluginContext {
   readonly sessionController?: unknown;
+  readonly workspaceRegistry?: unknown;
   readonly logger?: BridgeLogger;
   effect(callback: () => (() => void) | void, label?: string): unknown;
 }
@@ -37,18 +42,31 @@ function describeError(error: unknown): string {
  */
 export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {}): void {
   if (!isDshSessionControllerLike(ctx.sessionController)) {
-    throw new Error('dsh-bridge requires the DSH sessionController service (inject: ["sessionController"])');
+    throw new Error(
+      'dsh-bridge requires the DSH sessionController service (inject: ["sessionController", "workspaceRegistry"])',
+    );
+  }
+  if (!isDshWorkspaceRegistryLike(ctx.workspaceRegistry)) {
+    throw new Error(
+      'dsh-bridge requires the DSH workspaceRegistry service (inject: ["sessionController", "workspaceRegistry"])',
+    );
   }
   const controller = ctx.sessionController;
+  const workspaces = ctx.workspaceRegistry;
   const settings = loadOrCreateConfig({ config });
 
   ctx.effect(
     () => {
-      const adapter = new BridgeSessionAdapter(controller);
+      const adapter = new BridgeSessionAdapter(controller, workspaces);
+      const bindingStore = new FileBindingStore({
+        configPath: settings.configPath,
+        fallbackSessionId: settings.defaultSessionId,
+      });
       const server = new BridgeServer({
         port: settings.port,
         token: settings.token,
         adapter,
+        bindingStore,
         logger: ctx.logger,
       });
       let disposed = false;

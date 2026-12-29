@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { normalizeWorkspacePath } from './workspace.js';
 
 /** Hard upper bound for a single /wait call, in seconds (24 hours). */
 export const MAX_TIMEOUT_SEC = 86_400;
@@ -77,6 +78,43 @@ export interface SessionPromptRequestLike {
   readonly content: readonly { readonly type: 'text'; readonly text: string }[];
 }
 
+export interface SessionCreateRequestLike {
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
+  readonly agentPreset?: string;
+}
+
+export interface SessionCreateValueLike {
+  readonly sessionId: string;
+  readonly agentPreset?: string;
+}
+
+export interface SessionRenameRequestLike {
+  readonly sessionId: string;
+  readonly title: string;
+}
+
+export interface SessionRenameValueLike {
+  readonly title: string;
+  readonly seq: number;
+}
+
+/** Structural subset of DSH's durable Workspace entity. */
+export interface DshWorkspaceLike {
+  readonly id: string;
+  readonly defaultEnvironmentId?: string;
+}
+
+/** Structural subset of DSH's workspaceRegistry service used by the bridge. */
+export interface DshWorkspaceRegistryLike {
+  create(path: string, title?: string): Promise<DshWorkspaceLike>;
+  /** The real registry exposes the main directory of each workspace environment. */
+  readonly environments?: {
+    mainDirectory(id: string): string;
+  };
+}
+
 export interface SessionEventsRequestLike {
   readonly address: { readonly kind: 'session'; readonly sessionId: string };
   readonly throughSeq?: number;
@@ -91,6 +129,8 @@ export interface SessionEventsPageLike {
 }
 
 export interface DshSessionControllerLike {
+  create(request: SessionCreateRequestLike): Promise<SessionCreateValueLike>;
+  rename(request: SessionRenameRequestLike): Promise<SessionRenameValueLike>;
   list(request: { readonly cursor?: string }, signal: AbortSignal): Promise<SessionListValueLike>;
   state(request: { readonly sessionId: string }, signal: AbortSignal): Promise<SessionStateLike>;
   prompt(request: SessionPromptRequestLike, signal: AbortSignal): Promise<{ readonly accepted: true }>;
@@ -119,6 +159,14 @@ export interface BridgeSendResult {
   readonly session_id: string;
   readonly turn_id: string;
   readonly status: 'running';
+}
+
+export interface BridgeCreateSessionResult {
+  readonly ok: true;
+  readonly session_id: string;
+  readonly title: string;
+  readonly workspace: string;
+  readonly status: 'idle';
 }
 
 export interface BridgeWaitResult {
@@ -157,6 +205,20 @@ export class SessionBusyError extends BridgeError {
   }
 }
 
+export class WorkspaceNotFoundError extends BridgeError {
+  constructor(workspace: string) {
+    super('WORKSPACE_NOT_FOUND', `Workspace directory "${workspace}" is not accessible`);
+    this.name = 'WorkspaceNotFoundError';
+  }
+}
+
+export class InvalidTitleError extends BridgeError {
+  constructor(readonly created?: { readonly session_id: string; readonly workspace: string }) {
+    super('INVALID_TITLE', 'Session title must contain visible characters');
+    this.name = 'InvalidTitleError';
+  }
+}
+
 interface ActiveTurn {
   readonly requestId: string;
   readonly startedAt: number;
@@ -182,12 +244,18 @@ function elapsedSeconds(startedAt: number): number {
 export function isDshSessionControllerLike(value: unknown): value is DshSessionControllerLike {
   if (!isRecord(value)) return false;
   return (
+    typeof value.create === 'function' &&
+    typeof value.rename === 'function' &&
     typeof value.list === 'function' &&
     typeof value.state === 'function' &&
     typeof value.prompt === 'function' &&
     typeof value.wait === 'function' &&
     typeof value.observeState === 'function'
   );
+}
+
+export function isDshWorkspaceRegistryLike(value: unknown): value is DshWorkspaceRegistryLike {
+  return isRecord(value) && typeof value.create === 'function';
 }
 
 /**
@@ -232,7 +300,10 @@ export function lastAssistantMessage(records: readonly BridgeHistoryRecordLike[]
 export class BridgeSessionAdapter {
   private readonly active = new Map<string, ActiveTurn>();
 
-  constructor(private readonly controller: DshSessionControllerLike) {}
+  constructor(
+    private readonly controller: DshSessionControllerLike,
+    private readonly workspaces: DshWorkspaceRegistryLike,
+  ) {}
 
   isBusy(sessionId: string): boolean {
     return this.active.has(sessionId);
@@ -247,6 +318,7 @@ export class BridgeSessionAdapter {
     const code = errorCode(error);
     if (code === 'session/not-found') return new SessionNotFoundError(sessionId);
     if (code === 'session/agent-busy') return new SessionBusyError(sessionId);
+    if (code === 'session/title-invalid') return new InvalidTitleError();
     return error;
   }
 
@@ -263,6 +335,68 @@ export class BridgeSessionAdapter {
     } catch (error: unknown) {
       throw this.mapError(error, '');
     }
+  }
+
+  /** Return one session's public row, or undefined when it does not exist. */
+  async findSession(sessionId: string, signal: AbortSignal = NO_SIGNAL): Promise<SessionListItem | undefined> {
+    const sessions = await this.listSessions(signal);
+    return sessions.find((session) => session.id === sessionId);
+  }
+
+  /**
+   * Create an ordinary Session inside a registered project and optionally set
+   * its user-visible title. `workspaceRegistry.create` returns the existing
+   * workspace for a known directory, or registers an existing directory on
+   * first use; `sessionController.create({ workspaceId })` then attaches the
+   * new Session to that workspace (unlike create({ cwd })).
+   */
+  async createSession(workspace: string, title?: string): Promise<BridgeCreateSessionResult> {
+    let workspaceEntity: DshWorkspaceLike;
+    try {
+      workspaceEntity = await this.workspaces.create(workspace);
+    } catch {
+      throw new WorkspaceNotFoundError(workspace);
+    }
+
+    let canonicalWorkspace = normalizeWorkspacePath(workspace);
+    const environmentId = workspaceEntity.defaultEnvironmentId;
+    if (environmentId !== undefined && this.workspaces.environments !== undefined) {
+      try {
+        canonicalWorkspace = normalizeWorkspacePath(this.workspaces.environments.mainDirectory(environmentId));
+      } catch {
+        // The Session is attached by workspaceId; only the returned display
+        // path is less canonical if the environment lookup is unavailable.
+      }
+    }
+
+    let created: SessionCreateValueLike;
+    try {
+      created = await this.controller.create({ workspaceId: workspaceEntity.id });
+    } catch (error: unknown) {
+      throw this.mapError(error, '');
+    }
+
+    let acceptedTitle = '';
+    if (title !== undefined) {
+      try {
+        acceptedTitle = (await this.controller.rename({ sessionId: created.sessionId, title })).title;
+      } catch (error: unknown) {
+        const mapped = this.mapError(error, created.sessionId);
+        if (mapped instanceof InvalidTitleError) {
+          // The session already exists at this point. Surface its id so callers
+          // can bind or inspect it instead of creating a duplicate session.
+          throw new InvalidTitleError({ session_id: created.sessionId, workspace: canonicalWorkspace });
+        }
+        throw mapped;
+      }
+    }
+    return {
+      ok: true,
+      session_id: created.sessionId,
+      title: acceptedTitle,
+      workspace: canonicalWorkspace,
+      status: 'idle',
+    };
   }
 
   /**

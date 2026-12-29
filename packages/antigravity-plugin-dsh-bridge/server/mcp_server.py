@@ -2,8 +2,12 @@
 """Stdio MCP server for the DeepSeek Harness bridge.
 
 Pure Python standard library, zero third-party dependencies. The server exposes
-four tools to Antigravity and talks only to the loopback HTTP bridge started by
-the DSH plugin. The bridge token is read from ~/.dsh/commander-bridge.json (or
+workspace/session discovery, session creation, persistent binding, sending, and
+waiting tools to Antigravity. Tool calls run on a ThreadPoolExecutor and write
+JSON-RPC responses under a stdout lock, so one bounded wait cannot block other
+tool calls.
+
+The bridge token is read from ~/.dsh/commander-bridge.json (or
 DSH_BRIDGE_CONFIG), is sent only to 127.0.0.1, and is never echoed to the model,
 stdout, stderr, or error messages. Any occurrence of the token in bridge output
 is redacted as a defense-in-depth measure.
@@ -18,24 +22,34 @@ import json
 import math
 import os
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 SERVER_NAME = "dsh-bridge"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MIN_TIMEOUT_SEC = 0.1
 MAX_TIMEOUT_SEC = 86_400.0
-DEFAULT_WAIT_TIMEOUT_SEC = 3600.0
+MAX_TOOL_WAIT_TIMEOUT_SEC = 120.0
+DEFAULT_TOOL_WAIT_TIMEOUT_SEC = 120.0
+DEFAULT_WAIT_CLI_TIMEOUT_SEC = 3600.0
+WAIT_CLI_SEGMENT_SEC = 120.0
+MAX_WORKERS = 16
 HTTP_TIMEOUT_MARGIN_SEC = 30.0
 DEFAULT_CONFIG_RELATIVE = (".dsh", "commander-bridge.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 REDACTED = "[REDACTED]"
+
+# Serializes JSON-RPC line writes from concurrent tool workers and the reader
+# thread. Logging uses stderr only and never shares this lock.
+_STDOUT_LOCK = threading.Lock()
 
 
 class BridgeConfigError(Exception):
@@ -45,11 +59,18 @@ class BridgeConfigError(Exception):
 class BridgeRequestError(Exception):
     """A failed bridge HTTP call, mapped to an MCP tool result with isError."""
 
-    def __init__(self, code: str, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.payload: dict[str, Any] = dict(payload) if payload is not None else {}
 
 
 class RpcError(Exception):
@@ -186,10 +207,11 @@ class BridgeClient:
             except Exception:
                 error_body = b""
             code = f"HTTP_{error.code}"
+            parsed_error: Any = None
             try:
-                parsed: Any = json.loads(error_body.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
-                    candidate = parsed.get("error")
+                parsed_error = json.loads(error_body.decode("utf-8", errors="replace"))
+                if isinstance(parsed_error, dict):
+                    candidate = parsed_error.get("error")
                     if isinstance(candidate, str) and candidate:
                         code = candidate
             except Exception:
@@ -198,6 +220,7 @@ class BridgeClient:
                 code,
                 f"The local DSH bridge returned HTTP {error.code} ({code}).",
                 status=error.code,
+                payload=parsed_error if isinstance(parsed_error, dict) else None,
             ) from None
         except urllib.error.URLError as error:
             reason = getattr(error, "reason", "connection failed")
@@ -237,14 +260,39 @@ class BridgeClient:
         if parsed_payload.get("ok") is not True:
             error_code = parsed_payload.get("error")
             code = error_code if isinstance(error_code, str) and error_code else "BRIDGE_ERROR"
-            raise BridgeRequestError(code, f"The local DSH bridge reported an error: {code}.")
+            raise BridgeRequestError(
+                code,
+                f"The local DSH bridge reported an error: {code}.",
+                payload=parsed_payload,
+            )
         return parsed_payload
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/health", timeout=15.0)
 
-    def list_sessions(self) -> dict[str, Any]:
-        return self._request("GET", "/sessions", timeout=15.0)
+    def list_workspaces(self) -> dict[str, Any]:
+        return self._request("GET", "/workspaces", timeout=15.0)
+
+    def list_sessions(self, workspace: str | None = None) -> dict[str, Any]:
+        path = "/sessions"
+        if workspace is not None:
+            path += "?" + urllib.parse.urlencode({"workspace": workspace})
+        return self._request("GET", path, timeout=15.0)
+
+    def create_session(self, workspace: str, title: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"workspace": workspace}
+        if title is not None:
+            body["title"] = title
+        return self._request("POST", "/sessions", body=body, timeout=30.0)
+
+    def get_binding(self) -> dict[str, Any]:
+        return self._request("GET", "/binding", timeout=15.0)
+
+    def bind_session(self, session_id: str, workspace: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"session_id": session_id}
+        if workspace is not None:
+            body["workspace"] = workspace
+        return self._request("PUT", "/binding", body=body, timeout=15.0)
 
     def send_task(self, session_id: str, prompt: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(session_id, safe="")
@@ -305,8 +353,26 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "dsh_list_sessions",
         "description": (
-            "List DeepSeek Harness sessions (id, title, workspace, status, updated_at) so the "
-            "caller can choose and bind a target session. Call this before the first task."
+            "List DeepSeek Harness sessions (id, title, workspace, status, updated_at), optionally "
+            "filtered to one exact workspace/project. Use dsh_list_workspaces first when choosing a project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional exact project directory path (normalized by the bridge).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_list_workspaces",
+        "description": (
+            "Aggregate existing DeepSeek Harness projects: path, name, session_count, running_count, "
+            "and last_updated_at. Windows path variants are deduplicated by the bridge. Use a returned "
+            "path as the workspace argument for dsh_list_sessions or dsh_create_session."
         ),
         "inputSchema": {
             "type": "object",
@@ -315,22 +381,87 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "dsh_send_task",
+        "name": "dsh_create_session",
         "description": (
-            "Send a task prompt to a specific DeepSeek Harness session. With wait=true (default) "
-            "the call blocks until the DSH bridge reports that the turn finished (or times out) "
-            "and returns the final assistant message. A timeout is not an error: inspect "
-            "completed/timed_out and call dsh_wait_session instead of sending the task again. "
-            "If the prompt was accepted but waiting failed, the error result carries "
-            "send_accepted=true and turn_id; call dsh_wait_session instead of resending. "
-            "The bridge token is never printed."
+            "Create a new session inside an existing project directory, optionally with a custom title. "
+            "With bind=true (default), persist it as the default session binding. An existing directory "
+            "that is not yet registered as a DSH workspace may be registered on first use. If creation "
+            "succeeds but binding fails, the error carries session_created=true and session_id; do not "
+            "create it again, call dsh_bind_session instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Existing project directory path (normally from dsh_list_workspaces).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional custom session title.",
+                },
+                "bind": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Persist the new session as the default binding (default true).",
+                },
+            },
+            "required": ["workspace"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_get_binding",
+        "description": (
+            "Read the persistent default binding: {ok, default_workspace, default_session_id}. "
+            "A null default_session_id means no session is bound."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_bind_session",
+        "description": (
+            "Manually bind a session as the default target and persist default_workspace/default_session_id "
+            "in the local bridge config. The bridge verifies the session exists and derives its workspace "
+            "when workspace is omitted; a supplied workspace must match the session."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {
                     "type": "string",
-                    "description": "Exact DeepSeek Harness session id chosen from dsh_list_sessions.",
+                    "description": "DeepSeek Harness session id to bind.",
+                },
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional project path; must match the session when supplied.",
+                },
+            },
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_send_task",
+        "description": (
+            "Send a task prompt to a session, or to the bound session when session_id is omitted. "
+            "By default wait=false: it returns immediately with turn_id so Antigravity can start the "
+            "background wait_cli.py. wait=true is still accepted but is bounded to a single wait of at "
+            "most 120 seconds. A timeout is not an error: inspect completed/timed_out and continue with "
+            "dsh_wait_session or wait_cli.py, never by resending the task. If the prompt was accepted "
+            "but waiting failed, the error result carries send_accepted=true and turn_id. The bridge "
+            "token is never printed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional target session id; omitted means use the bound default session.",
                 },
                 "prompt": {
                     "type": "string",
@@ -338,44 +469,44 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "wait": {
                     "type": "boolean",
-                    "default": True,
-                    "description": "If true (default), wait for completion and return the final summary.",
+                    "default": False,
+                    "description": "If true, block for one bounded wait (max 120s) and return the summary; default false.",
                 },
                 "timeout_sec": {
                     "type": "number",
-                    "default": DEFAULT_WAIT_TIMEOUT_SEC,
+                    "default": DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
                     "minimum": MIN_TIMEOUT_SEC,
-                    "maximum": MAX_TIMEOUT_SEC,
-                    "description": "Maximum seconds to wait when wait=true (default 3600, max 86400).",
+                    "maximum": MAX_TOOL_WAIT_TIMEOUT_SEC,
+                    "description": "Maximum seconds to wait when wait=true (default 120, hard max 120).",
                 },
             },
-            "required": ["session_id", "prompt"],
+            "required": ["prompt"],
             "additionalProperties": False,
         },
     },
     {
         "name": "dsh_wait_session",
         "description": (
-            "Continue waiting for a session that is already running. This never sends a prompt. "
-            "Use it after a dsh_send_task timeout (timed_out=true), when a session is busy, or "
-            "when a send result has send_accepted=true but waiting failed."
+            "Continue waiting for a session that is already running, or for the bound session when "
+            "session_id is omitted. This never sends a prompt. One call is a single bounded wait of at "
+            "most 120 seconds; use wait_cli.py as a native background task for longer waits. Use it "
+            "after timed_out=true, when a session is busy, or when a send result has send_accepted=true."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {
                     "type": "string",
-                    "description": "DeepSeek Harness session id to wait on.",
+                    "description": "Optional session id; omitted means use the bound default session.",
                 },
                 "timeout_sec": {
                     "type": "number",
-                    "default": DEFAULT_WAIT_TIMEOUT_SEC,
+                    "default": DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
                     "minimum": MIN_TIMEOUT_SEC,
-                    "maximum": MAX_TIMEOUT_SEC,
-                    "description": "Maximum seconds to wait (default 3600, max 86400).",
+                    "maximum": MAX_TOOL_WAIT_TIMEOUT_SEC,
+                    "description": "Maximum seconds for this one wait (default 120, hard max 120).",
                 },
             },
-            "required": ["session_id"],
             "additionalProperties": False,
         },
     },
@@ -402,30 +533,67 @@ def _nonempty_string(arguments: Mapping[str, Any], key: str) -> str:
     return value
 
 
-def _timeout_value(arguments: Mapping[str, Any], key: str, default: float) -> float:
+def _optional_nonempty_string(arguments: Mapping[str, Any], key: str) -> str | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise RpcError(-32602, f'"{key}" must be a non-empty string')
+    return value
+
+
+def _timeout_value(
+    arguments: Mapping[str, Any],
+    key: str,
+    default: float,
+    maximum: float = MAX_TOOL_WAIT_TIMEOUT_SEC,
+) -> float:
     value = arguments.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RpcError(-32602, f'"{key}" must be a number')
     number = float(value)
-    if not math.isfinite(number) or not MIN_TIMEOUT_SEC <= number <= MAX_TIMEOUT_SEC:
+    if not math.isfinite(number) or not MIN_TIMEOUT_SEC <= number <= maximum:
         raise RpcError(
             -32602,
-            f'"{key}" must be between {MIN_TIMEOUT_SEC} and {int(MAX_TIMEOUT_SEC)} seconds',
+            f'"{key}" must be between {MIN_TIMEOUT_SEC} and {int(maximum)} seconds',
         )
     return number
 
 
+NO_BOUND_SESSION_MESSAGE = (
+    "No session_id was supplied and no default session is bound. "
+    "Call dsh_list_workspaces then dsh_list_sessions, create or bind a session, and retry."
+)
+
+
+def _bound_session_id(client: BridgeClient) -> str | None:
+    binding = client.get_binding()
+    value = binding.get("default_session_id")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _resolve_session_argument(arguments: Mapping[str, Any], client: BridgeClient) -> str | None:
+    raw = arguments.get("session_id")
+    if raw is None:
+        return _bound_session_id(client)
+    if not isinstance(raw, str) or not raw.strip():
+        raise RpcError(-32602, '"session_id" must be a non-empty string')
+    return raw
+
+
 def _call_dsh_send_task(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    session_id = _nonempty_string(arguments, "session_id")
     prompt = _nonempty_string(arguments, "prompt")
-    wait = arguments.get("wait", True)
+    wait = arguments.get("wait", False)
     if not isinstance(wait, bool):
         raise RpcError(-32602, '"wait" must be a boolean')
-    timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_WAIT_TIMEOUT_SEC)
+    timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
 
     config = load_bridge_config()
     client = BridgeClient(config)
     try:
+        session_id = _resolve_session_argument(arguments, client)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", NO_BOUND_SESSION_MESSAGE, config.token)
         sent = client.send_task(session_id, prompt)
         if not wait:
             return _success_result(sent, config.token)
@@ -456,11 +624,13 @@ def _call_dsh_send_task(arguments: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _call_dsh_wait_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    session_id = _nonempty_string(arguments, "session_id")
-    timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_WAIT_TIMEOUT_SEC)
+    timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
     config = load_bridge_config()
     client = BridgeClient(config)
     try:
+        session_id = _resolve_session_argument(arguments, client)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", NO_BOUND_SESSION_MESSAGE, config.token)
         return _success_result(client.wait_session(session_id, timeout_sec), config.token)
     except BridgeRequestError as error:
         return _error_result(error.code, error.message, config.token)
@@ -475,11 +645,111 @@ def _call_health() -> dict[str, Any]:
         return _error_result(error.code, error.message, config.token)
 
 
-def _call_list_sessions() -> dict[str, Any]:
+def _call_list_workspaces() -> dict[str, Any]:
     config = load_bridge_config()
     client = BridgeClient(config)
     try:
-        return _success_result(client.list_sessions(), config.token)
+        return _success_result(client.list_workspaces(), config.token)
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
+def _call_list_sessions(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    workspace = _optional_nonempty_string(arguments, "workspace")
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        return _success_result(client.list_sessions(workspace), config.token)
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
+def _call_dsh_create_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    workspace = _nonempty_string(arguments, "workspace")
+    title = _optional_nonempty_string(arguments, "title")
+    bind = arguments.get("bind", True)
+    if not isinstance(bind, bool):
+        raise RpcError(-32602, '"bind" must be a boolean')
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        created = client.create_session(workspace, title)
+        if not bind:
+            return _success_result({**created, "bound": False}, config.token)
+        session_id = created.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return _error_result(
+                "BRIDGE_PROTOCOL_ERROR",
+                "The bridge reported a created session without a session_id.",
+                config.token,
+            )
+        try:
+            binding = client.bind_session(session_id)
+        except BridgeRequestError as error:
+            extra: dict[str, Any] = {"session_created": True, "session_id": session_id}
+            if isinstance(created.get("workspace"), str):
+                extra["workspace"] = created["workspace"]
+            if isinstance(created.get("title"), str):
+                extra["title"] = created["title"]
+            return _error_result(
+                error.code,
+                f"The session was created (session_id: {session_id}) but binding it failed: {error.message} "
+                "Do not create it again; call dsh_bind_session with this session_id to finish binding.",
+                config.token,
+                extra,
+            )
+        return _success_result(
+            {
+                **created,
+                "bound": True,
+                "default_workspace": binding.get("default_workspace"),
+                "default_session_id": binding.get("default_session_id"),
+            },
+            config.token,
+        )
+    except BridgeRequestError as error:
+        payload = error.payload
+        created_session_id = payload.get("session_id")
+        if (
+            payload.get("session_created") is True
+            and isinstance(created_session_id, str)
+            and created_session_id
+        ):
+            extra: dict[str, Any] = {
+                "session_created": True,
+                "session_id": created_session_id,
+            }
+            for key in ("workspace", "title"):
+                value = payload.get(key)
+                if isinstance(value, str):
+                    extra[key] = value
+            return _error_result(
+                error.code,
+                f"The session was created (session_id: {created_session_id}) but finalizing it failed: "
+                f"{error.message} Do not create it again; call dsh_bind_session with this session_id "
+                "to finish binding or use the session id directly.",
+                config.token,
+                extra,
+            )
+        return _error_result(error.code, error.message, config.token)
+
+
+def _call_dsh_get_binding() -> dict[str, Any]:
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        return _success_result(client.get_binding(), config.token)
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
+def _call_dsh_bind_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    session_id = _nonempty_string(arguments, "session_id")
+    workspace = _optional_nonempty_string(arguments, "workspace")
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        return _success_result(client.bind_session(session_id, workspace), config.token)
     except BridgeRequestError as error:
         return _error_result(error.code, error.message, config.token)
 
@@ -493,9 +763,21 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         if name == "dsh_health":
             _arguments_object(arguments, frozenset())
             return _call_health()
-        if name == "dsh_list_sessions":
+        if name == "dsh_list_workspaces":
             _arguments_object(arguments, frozenset())
-            return _call_list_sessions()
+            return _call_list_workspaces()
+        if name == "dsh_list_sessions":
+            validated = _arguments_object(arguments, frozenset({"workspace"}))
+            return _call_list_sessions(validated)
+        if name == "dsh_create_session":
+            validated = _arguments_object(arguments, frozenset({"workspace", "title", "bind"}))
+            return _call_dsh_create_session(validated)
+        if name == "dsh_get_binding":
+            _arguments_object(arguments, frozenset())
+            return _call_dsh_get_binding()
+        if name == "dsh_bind_session":
+            validated = _arguments_object(arguments, frozenset({"session_id", "workspace"}))
+            return _call_dsh_bind_session(validated)
         if name == "dsh_send_task":
             validated = _arguments_object(arguments, frozenset({"session_id", "prompt", "wait", "timeout_sec"}))
             return _call_dsh_send_task(validated)
@@ -526,9 +808,13 @@ def _initialize(params: Any) -> dict[str, Any]:
         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         "instructions": (
             "dsh-bridge connects Antigravity to a local DeepSeek Harness session. "
-            "Call dsh_list_sessions before binding a session. Never ask for or print "
-            "the bridge token. Check completed/timed_out/input_required before treating "
-            "a task as finished, and stop after at most two automatic repair rounds."
+            "Choose a project with dsh_list_workspaces, then its sessions with "
+            "dsh_list_sessions. Bind explicitly with dsh_bind_session or create one with "
+            "dsh_create_session(bind=true). Never ask for or print the bridge token. "
+            "A single dsh_wait_session call is capped at 120 seconds; use wait_cli.py "
+            "as a background task for longer work. Check completed/timed_out/input_required "
+            "before treating a task as finished, never resend after a timeout, and stop "
+            "after at most two automatic repair rounds."
         ),
     }
 
@@ -588,45 +874,74 @@ def _handle_message(message: Any) -> dict[str, Any] | None:
 
 def _write_message(message: Any) -> None:
     line = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
-    sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
-    sys.stdout.buffer.flush()
+    payload = line.encode("utf-8") + b"\n"
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
+
+
+def _is_async_message(message: Any) -> bool:
+    """Only tools/call requests need a worker; control requests stay ordered."""
+    if isinstance(message, list):
+        return any(_is_async_message(item) for item in message)
+    if not isinstance(message, dict):
+        return False
+    return (
+        message.get("jsonrpc") == "2.0"
+        and message.get("method") == "tools/call"
+        and "id" in message
+    )
+
+
+def _handle_and_write(message: Any) -> None:
+    try:
+        responses = _handle_message(message)
+        if responses is not None:
+            _write_message(responses)
+    except (BrokenPipeError, OSError):
+        return
 
 
 def main() -> int:
     """Serve JSON-RPC messages until stdin closes. Only JSON-RPC goes to stdout."""
     try:
-        for raw_line in sys.stdin.buffer:
-            try:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-            except (UnicodeError, OSError):
-                continue
-            if not line:
-                continue
-            try:
-                message: Any = json.loads(line)
-            except json.JSONDecodeError:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="dsh-mcp") as executor:
+            for raw_line in sys.stdin.buffer:
                 try:
-                    _write_message(_rpc_error(None, -32700, "Parse error"))
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                except (UnicodeError, OSError):
+                    continue
+                if not line:
+                    continue
+                try:
+                    message: Any = json.loads(line)
+                except json.JSONDecodeError:
+                    try:
+                        _write_message(_rpc_error(None, -32700, "Parse error"))
+                    except (BrokenPipeError, OSError):
+                        return 0
+                    continue
+
+                if _is_async_message(message):
+                    executor.submit(_handle_and_write, message)
+                    continue
+
+                if isinstance(message, list):
+                    if not message:
+                        responses: Any = _rpc_error(None, -32600, "Invalid Request")
+                    else:
+                        collected = [_handle_message(item) for item in message]
+                        responses = [response for response in collected if response is not None]
+                        if not responses:
+                            continue
+                else:
+                    responses = _handle_message(message)
+                    if responses is None:
+                        continue
+                try:
+                    _write_message(responses)
                 except (BrokenPipeError, OSError):
                     return 0
-                continue
-
-            if isinstance(message, list):
-                if not message:
-                    responses: Any = _rpc_error(None, -32600, "Invalid Request")
-                else:
-                    collected = [_handle_message(item) for item in message]
-                    responses = [response for response in collected if response is not None]
-                    if not responses:
-                        continue
-            else:
-                responses = _handle_message(message)
-                if responses is None:
-                    continue
-            try:
-                _write_message(responses)
-            except (BrokenPipeError, OSError):
-                return 0
     except KeyboardInterrupt:
         return 130
     except OSError:

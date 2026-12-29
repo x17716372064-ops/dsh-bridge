@@ -93,9 +93,11 @@ class HelperTests(unittest.TestCase):
     def test_initialize_echoes_supported_version_and_falls_back(self) -> None:
         result = mcp_server._initialize({"protocolVersion": "2025-06-18"})
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.1.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.2.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("two automatic repair rounds", result["instructions"])
+        self.assertIn("dsh_list_workspaces", result["instructions"])
+        self.assertIn("wait_cli.py", result["instructions"])
 
         fallback = mcp_server._initialize({"protocolVersion": "1999-01-01"})
         self.assertEqual(fallback["protocolVersion"], mcp_server.DEFAULT_PROTOCOL_VERSION)
@@ -106,21 +108,79 @@ class HelperTests(unittest.TestCase):
     def test_tool_catalog_is_minimal_and_closed(self) -> None:
         self.assertEqual(
             [tool["name"] for tool in mcp_server.TOOLS],
-            ["dsh_health", "dsh_list_sessions", "dsh_send_task", "dsh_wait_session"],
+            [
+                "dsh_health",
+                "dsh_list_sessions",
+                "dsh_list_workspaces",
+                "dsh_create_session",
+                "dsh_get_binding",
+                "dsh_bind_session",
+                "dsh_send_task",
+                "dsh_wait_session",
+            ],
         )
         for tool in mcp_server.TOOLS:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
 
         send_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_send_task")["inputSchema"]
-        self.assertEqual(set(send_schema["required"]), {"session_id", "prompt"})
+        self.assertEqual(set(send_schema["required"]), {"prompt"})
         self.assertEqual(send_schema["properties"]["wait"], {
             "type": "boolean",
-            "default": True,
+            "default": False,
             "description": send_schema["properties"]["wait"]["description"],
         })
         self.assertEqual(send_schema["properties"]["timeout_sec"]["minimum"], 0.1)
-        self.assertEqual(send_schema["properties"]["timeout_sec"]["maximum"], 86400.0)
+        self.assertEqual(send_schema["properties"]["timeout_sec"]["default"], 120.0)
+        self.assertEqual(send_schema["properties"]["timeout_sec"]["maximum"], 120.0)
+
+        wait_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_wait_session")["inputSchema"]
+        self.assertNotIn("required", wait_schema)
+        self.assertEqual(wait_schema["properties"]["timeout_sec"]["default"], 120.0)
+        self.assertEqual(wait_schema["properties"]["timeout_sec"]["maximum"], 120.0)
+
+        create_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_create_session")["inputSchema"]
+        self.assertEqual(create_schema["required"], ["workspace"])
+        self.assertTrue(create_schema["properties"]["bind"]["default"])
+        self.assertIn("title", create_schema["properties"])
+        list_sessions = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_list_sessions")["inputSchema"]
+        self.assertIn("workspace", list_sessions["properties"])
+        bind_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_bind_session")["inputSchema"]
+        self.assertEqual(bind_schema["required"], ["session_id"])
+        self.assertIn("workspace", bind_schema["properties"])
+
+    def test_tool_wait_timeout_is_hard_capped_at_120_seconds(self) -> None:
+        self.assertEqual(
+            mcp_server._timeout_value({}, "timeout_sec", mcp_server.DEFAULT_TOOL_WAIT_TIMEOUT_SEC),
+            120.0,
+        )
+        self.assertEqual(mcp_server.MAX_TOOL_WAIT_TIMEOUT_SEC, 120.0)
+        for value in (120.1, 3600, 86400):
+            with self.subTest(value=value):
+                with self.assertRaises(mcp_server.RpcError):
+                    mcp_server._timeout_value({"timeout_sec": value}, "timeout_sec", 120.0)
+        with self.assertRaises(mcp_server.RpcError):
+            mcp_server.call_tool("dsh_wait_session", {"timeout_sec": 121})
+
+    def test_optional_workspace_and_session_validation(self) -> None:
+        self.assertIsNone(mcp_server._optional_nonempty_string({}, "workspace"))
+        self.assertIsNone(mcp_server._optional_nonempty_string({"workspace": None}, "workspace"))
+        self.assertEqual(mcp_server._optional_nonempty_string({"workspace": "C:/work"}, "workspace"), "C:/work")
+        for value in ("", "   ", 42, []):
+            with self.subTest(value=value):
+                with self.assertRaises(mcp_server.RpcError):
+                    mcp_server._optional_nonempty_string({"workspace": value}, "workspace")
+
+    def test_only_tools_call_requests_are_dispatched_to_workers(self) -> None:
+        tool_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        notification = {"jsonrpc": "2.0", "method": "tools/call"}
+        self.assertTrue(mcp_server._is_async_message(tool_call))
+        self.assertTrue(mcp_server._is_async_message([ping, tool_call]))
+        self.assertFalse(mcp_server._is_async_message(ping))
+        self.assertFalse(mcp_server._is_async_message(notification))
+        self.assertFalse(mcp_server._is_async_message([ping, notification]))
+        self.assertFalse(mcp_server._is_async_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
 
     def test_unknown_tool_and_bad_arguments_are_rpc_errors(self) -> None:
         with self.assertRaises(mcp_server.RpcError) as unknown:

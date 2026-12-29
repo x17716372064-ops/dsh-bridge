@@ -1,6 +1,6 @@
 ---
 name: dsh-bridge
-description: 通过本地回环桥接把任务单发给 DeepSeek Harness 会话并等待完成；用于 Antigravity 总指挥官与 DSH 施工执行者之间的无人值守协同、红队审查、有限返修与下一棒推进。
+description: 通过本地回环桥接选择 DeepSeek Harness 项目与会话、创建或绑定会话、发送任务单，并用原生后台等待任务在完成后唤醒；用于 Antigravity 总指挥官与 DSH 施工执行者之间的无人值守协同、红队审查、有限返修与下一棒推进。
 ---
 
 # DeepSeek Harness 协同工作流（dsh-bridge）
@@ -9,39 +9,78 @@ description: 通过本地回环桥接把任务单发给 DeepSeek Harness 会话�
 
 ## 绝对红线
 
-1. **只走本地 bridge**：只使用本技能的 `dsh_*` 工具；不访问外部网络，不读取 `~/.dsh/.credentials.yaml` 或任何 API 密钥，不索要、不打印、不写入 Token。
-2. **先绑定再发单**：首次向某个会话发任务前，必须先调用 `dsh_list_sessions`，从返回结果中确认目标 `session_id`（以及标题/工作区）。用户指定会话不存在或身份不符时，停下向人类确认；**绝不擅自改发到另一个会话**。
-3. **不撞车**：收到 `SESSION_BUSY` 时不要重复发送或并发塞任务。先用 `dsh_wait_session` 等待该会话空闲；若等待后仍无结果或无法判断会话归属，停下向人类汇报。
-4. **不伪造完成**：只有 `completed === true` 且 `status === "idle"` 才表示施工轮次结束。`timed_out === true`、`input_required === true` 或任何 `isError: true` 都不是完成。
+1. **只走本地 bridge**：只使用本技能的 `dsh_*` 工具和插件自带的 `server/wait_cli.py`；不访问外部网络，不读取 `~/.dsh/.credentials.yaml` 或任何 API 密钥，不索要、不打印、不写入 Token。
+2. **先选项目与会话，再发单**：先调用 `dsh_list_workspaces` 让人类选择项目，再用 `dsh_list_sessions(workspace=...)` 核对目标 `session_id`、标题和工作区；已有绑定可用 `dsh_get_binding` 复核。用户指定会话不存在或身份不符时，停下向人类确认；**绝不擅自改发到另一个会话**。只有人类明确要求时才调用 `dsh_create_session` 新建会话。
+3. **不撞车、有优先级**：发单前确认目标会话 `status === "idle"`。若 `SESSION_BUSY` 或会话正在运行，不要重复发送或并发塞任务；先等待（见下文后台等待）。同一会话的返修单优先于排队中的新任务。
+4. **不伪造完成**：只有 `completed === true` 且 `status === "idle"` 才表示施工轮次结束。`timed_out === true`、`input_required === true` 或任何 `isError: true` 都不是完成；后台等待退出码为 0 也必须再核对 JSON 中的这两个字段。
 5. **必须红队审查**：每次收到完成结果后，先审查真实产物、真实 diff 与测试证据，再决定放行或返修；不得只看“自验全绿”摘要放行。
 
 ## 工具
 
+MCP 工具（返回正文为 JSON 文本）：
+
 | 工具 | 用途 |
 |---|---|
-| `dsh_health` | 检查本地 bridge 是否在线及版本；发任务前可先调用。 |
-| `dsh_list_sessions` | 列出 DSH 会话（`id`、`title`、`workspace`、`status`、`updated_at`），用于确认目标会话。 |
-| `dsh_send_task(session_id, prompt, wait=True, timeout_sec=3600)` | 向指定会话注入任务单。`wait=True` 时阻塞等待本轮完成并返回最终摘要；`wait=False` 立即返回 `turn_id`。 |
-| `dsh_wait_session(session_id, timeout_sec=3600)` | 对已在运行（或上一轮 `timed_out`）的会话继续等待；**绝不发送任何新提示词**。 |
+| `dsh_health` | 检查本地 bridge 是否在线、鉴权是否通过及版本。 |
+| `dsh_list_workspaces` | 列出已有 DSH 项目：`path`、`name`、`session_count`、`running_count`、`last_updated_at`。 |
+| `dsh_list_sessions(workspace?)` | 列出 DSH 会话（`id`、`title`、`workspace`、`status`、`updated_at`），可按项目精确过滤。 |
+| `dsh_create_session(workspace, title?, bind=True)` | 在已有项目目录内新建会话，可设置标题；默认把新会话持久化为默认绑定。仅在人类明确要求时使用。 |
+| `dsh_get_binding` | 读取默认绑定：`default_workspace`、`default_session_id`；`null` 表示未绑定。 |
+| `dsh_bind_session(session_id, workspace?)` | 人工绑定默认会话并持久化；省略 `workspace` 时由 bridge 校验会话并自动推导项目。 |
+| `dsh_send_task(session_id?, prompt, wait=False, timeout_sec=120)` | 向指定会话（省略则用默认绑定）发送任务。默认 `wait=False` 立即返回 `turn_id`；`wait=True` 也最多等待 120 秒。 |
+| `dsh_wait_session(session_id?, timeout_sec=120)` | 只继续等待（省略 `session_id` 则用默认绑定），**绝不发送任何新提示词**。单次调用最多 120 秒。 |
 
-工具返回正文为 JSON 文本。工具级失败会带 `isError: true` 与 `{"ok": false, "error": "...", "message": "..."}`；协议层参数错误（如缺少必填参数）会是 JSON-RPC 错误。若 `dsh_send_task(wait=True)` 已成功投递任务、但随后等待失败，错误结果会额外带 `send_accepted: true` 与 `turn_id`：**绝不要因此重发任务**，改用 `dsh_wait_session(session_id, ...)` 继续等待。
+长等待由 Antigravity **原生后台任务**运行本插件目录下的 `server/wait_cli.py` 完成（下文记为 `<PLUGIN_ROOT>/server/wait_cli.py`）。它不属于 MCP 工具，但读取同一份本地配置，不会向模型输出 Token。
+
+## 工具返回语义
+
+- 工具级失败带 `isError: true` 与 `{"ok": false, "error": "...", "message": "..."}`；协议层参数错误（如缺少必填参数）是 JSON-RPC 错误。
+- `SESSION_BUSY`：目标会话正在运行或已有在途轮次；**不要重发**，先等待。
+- `SESSION_NOT_FOUND` / `WORKSPACE_NOT_FOUND`：回到项目/会话列表重新核对，不得猜测替代。
+- `timed_out: true`：任务仍在跑，**不是失败**；继续等待，绝不能重发。`dsh_wait_session` 本身最多 120 秒，所以它经常返回超时是正常的；更长等待用后台 `wait_cli.py`。
+- `input_required: true`：DSH 在等待桌面端审批/回答；停下并汇报人类处理，不要绕过或重发。
+- `send_accepted: true`：任务已成功投递但随后等待失败；立即记录 `turn_id`，改用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待，**不得重发**。
+- `dsh_create_session` 创建成功但绑定失败时会带 `session_created: true`、`session_id` 和完成绑定提示；**不要重复创建**，改用 `dsh_bind_session` 完成绑定。
+
+## 原生后台等待
+
+发送任务拿到 `turn_id` 后，在 Antigravity 中以原生后台任务运行（使用本技能所在插件的真实路径替换 `<PLUGIN_ROOT>`）：
+
+```text
+python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 3600
+```
+
+- 不传 `--session` 时使用已持久化的默认绑定；为防串会话，通常应显式传入刚发送任务的 `session_id`。
+- `--timeout` 是总预算（默认 3600 秒，最大 86400 秒）；CLI 内部每段最多 120 秒调用一次 bridge `/wait`，直到完成、需要人工输入或总预算耗尽。它在后台运行，不占住 MCP 工具调用。
+- 正常结束时 stdout 只打印一份脱敏 JSON 摘要（包含 `segments`、`total_elapsed_sec`）。后台任务结束会自动唤醒你；读取最终输出并依据退出码与 JSON 判定。
+- **不要**在模型循环里反复调用 `dsh_wait_session` 来硬等 3600 秒，也不要因为单次 120 秒超时就重发任务。
+
+| 退出码 | 含义 | 应做 |
+|---|---|---|
+| `0` | JSON 中 `completed=true` 且 `status="idle"` | 进入红队审查。 |
+| `2` | `input_required=true`，需要人类在 DSH 桌面端审批/回答 | 汇报 `pending_input` 与上下文，停下等待人类处理；不要重发。 |
+| `1` | 总预算耗尽仍超时、bridge 错误或返回不完整 | 视情况向人类汇报；可显式续等同一会话（`wait_cli.py` 再来一次或短 `dsh_wait_session`），**绝不重发任务**。 |
+| `130` | 后台等待被中断 | 核对会话状态后向人类汇报，不要重发。 |
 
 ## 标准闭环
 
-1. **选会话**：调用 `dsh_list_sessions`。如果用户提供了 DSH 会话 ID，逐字匹配；同时展示 `title`/`workspace` 供人类确认归属。没有合适会话时汇报并停下，不自行新建或猜测。
-2. **体检**：调用 `dsh_health`。若失败，检查 DeepSeek Harness 是否运行、桌面 profile 是否启用了 `dsh-bridge` 插件，以及 MCP 配置是否指向正确路径；不要重试轰炸。
-3. **发任务单**：以 `dsh_send_task(session_id, prompt, wait=True, timeout_sec=...)` 发送。任务单必须包含：任务 ID/棒次、目标、允许修改的路径范围、硬约束与红线、验收标准、必须运行的测试、期望回传的证据格式。默认 `timeout_sec=3600`；可按任务规模调整（最大 86400）。
-4. **等待**：`wait=True` 期间保持阻塞，让 Antigravity 休眠等待，不在循环里轮询、不消耗模型额度。DSH 界面会实时显示执行过程。
-5. **判定结果**：
-   - `completed === true` 且 `status === "idle"`：进入审查。
-   - `completed === false` 且 `timed_out === true`：**不要重新发任务**（会再次撞车或重复施工）；改为调用 `dsh_wait_session(session_id, timeout_sec=...)` 继续等待。若多次等待仍超时，停下向人类汇报当前状态。
-   - `input_required === true`：DSH 正在等待审批/回答。把 `pending_input` 与上下文汇报给人类，由人类处理；在未获授权前不要绕过或重复发单。
-   - `isError: true` 且结果含 `send_accepted === true`：任务已被 DSH 接受，只是等待环节失败；立即记录 `turn_id`，调用 `dsh_wait_session` 继续等待，**不得重发**。
-   - `isError: true` 或 HTTP 409 `SESSION_BUSY`：按“绝对红线”第 3 条处理；`SESSION_NOT_FOUND` 则回到第 1 步核对会话，不得猜测替代。
-6. **红队审查**：核对真实 `git diff`、新增源码、测试命令与输出、是否有硬编码/密钥/越界改动。默认反方立场；每条问题精确到文件路径、行号与可复现反例，并给出最干净的修复方案。存在 P0/P1 硬伤或明显“屎山”倾向直接判不通过。
-7. **返修或推进**：
-   - 不通过：生成一份聚焦的返修单，列明阻塞问题、验收标准、必须重跑的全量测试，用同一 `session_id` 调 `dsh_send_task(..., wait=True)` 发送。返修单要引用上一轮 `turn_id`（如果返回了）与具体失败证据。
-   - 通过：记录本轮 `turn_id`、最终摘要、审查结论与测试证据，然后推进到下一棒/下一任务。
+1. **选项目**：调用 `dsh_list_workspaces`，让人类选择目标项目；用返回的 `path` 作为 `workspace`。不要凭记忆拼路径。
+2. **选或建会话**：调用 `dsh_list_sessions(workspace=...)`（必要时先看 `dsh_get_binding`）。
+   - 已有合适会话：调用 `dsh_bind_session(session_id, workspace)` 持久化绑定，并核对返回的 `default_workspace` / `default_session_id`。
+   - 没有合适会话且人类明确授权新建：调用 `dsh_create_session(workspace, title?, bind=True)`，取得 `session_id` 并核对绑定结果。
+   - 目标不存在、身份不符或归属不确定：停下向人类确认，不擅自猜测或改发。
+3. **体检**：调用 `dsh_health`。若失败，检查 DeepSeek Harness 是否运行、desktop profile 是否启用了 `dsh-bridge` 插件，以及 MCP 配置是否指向正确路径；不要重试轰炸。
+4. **发任务单**：先确认目标 `status === "idle"`，再调用 `dsh_send_task(prompt=..., session_id=..., wait=False)`（省略 `session_id` 时才会使用默认绑定；为防串会话可显式传入）。任务单必须包含：任务 ID/棒次、目标、允许修改的路径范围、硬约束与红线、验收标准、必须运行的测试、期望回传的证据格式。记录返回的 `turn_id`。
+5. **后台等待**：按“原生后台等待”启动 `wait_cli.py`，让 Antigravity 休眠到后台任务结束；期间不轮询、不重发。DSH 界面会实时显示执行过程。
+6. **判定结果**：
+   - 退出码 `0` 且 JSON `completed === true`、`status === "idle"`：进入审查。
+   - 退出码 `2` 或 JSON `input_required === true`：汇报 `pending_input` 与上下文，停下等待人类处理；未获授权前不要绕过或重复发单。
+   - 退出码 `1` 且 JSON `timed_out === true`：任务仍在跑；记录状态，可对同一会话显式续等，**不要重发**。多次仍无进展则汇报人类。
+   - 其他错误（无法连接、鉴权失败、意外响应）：停下排查并汇报；不要循环轰炸。
+7. **红队审查**：核对真实 `git diff`、新增源码、测试命令与输出、是否有硬编码/密钥/越界改动。默认反方立场；每条问题精确到文件路径、行号与可复现反例，并给出最干净的修复方案。存在 P0/P1 硬伤或明显“屎山”倾向直接判不通过。只有亲自重跑全量回归并确认通过后才可放行。
+8. **返修或推进**：
+   - 不通过：生成一份聚焦的返修单，列明阻塞问题、验收标准、必须重跑的全量测试，用同一 `session_id` 调 `dsh_send_task(..., wait=False)` 发送，然后再次启动后台等待。返修单要引用上一轮 `turn_id`（如果返回了）与具体失败证据。返修优先于同项目排队的新任务。
+   - 通过：记录本轮 `turn_id`、最终摘要、审查结论与测试证据，然后推进到下一棒/下一任务（释放排队任务）。
 
 ## 返修护栏（强制）
 
@@ -55,7 +94,7 @@ description: 通过本地回环桥接把任务单发给 DeepSeek Harness 会话�
 出现以下任一情况，停止自动流程并向人类汇报，不要空转重试：
 
 - 同一任务已完成 2 次自动返修仍不通过；
-- `dsh_wait_session` 等待后仍持续 `timed_out`，或 bridge 离线/配置错误；
+- 后台等待总预算耗尽/多次续等仍 `timed_out`，或 bridge 离线、配置错误、鉴权失败；
 - `SESSION_BUSY` 无法通过等待解决，或目标会话状态与用户指定不一致；
 - `input_required` 需要在 DSH 桌面端由人类审批/回答；
 - 任务单的验收标准相互矛盾，或施工方反复误解同一问题超过上述返修上限。
@@ -70,10 +109,10 @@ description: 通过本地回环桥接把任务单发给 DeepSeek Harness 会话�
 
 ## Token 与敏感信息
 
-- `dsh_*` 工具会自动读取 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）。**你不需要、也不应该读取该文件**。
-- 不要在 prompt、任务单、审查意见或最终回复中要求 DSH 打印 Token、凭据或 `.credentials.yaml` 内容。
-- 如果工具输出中出现 `[REDACTED]` 或疑似凭据，不要复述或传播，立即停止相关操作并汇报人类。
+- `dsh_*` 工具与 `wait_cli.py` 会自动读取 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）。**你不需要、也不应该读取该文件**。
+- `wait_cli.py` 的命令行只传 `--session` 与 `--timeout`，永远不要把 Token 放进命令行、任务单、日志或对话。
 - Bridge 只监听 `127.0.0.1`，所有 HTTP 请求都带 Bearer Token 并由常量时间比对校验；不要尝试绕过认证、跨 Origin 访问或把端口暴露到公网。
+- 如果工具/后台输出中出现 `[REDACTED]` 或疑似凭据，不要复述或传播，立即停止相关操作并汇报人类。
 
 ## 任务单模板（发给 DSH）
 
@@ -89,4 +128,4 @@ description: 通过本地回环桥接把任务单发给 DeepSeek Harness 会话�
 
 ## 回复格式（向人类）
 
-任务完成并审查通过时，汇报：绑定的 DSH 会话（`id` + 标题）、任务/棒次、`turn_id`、最终摘要要点、审查结论与亲自重跑的测试结果、是否进入下一棒。任何停止/返修/超时情况，明确列出原因、已计数返修次数与需要人类做出的决定。
+任务完成并审查通过时，汇报：绑定的项目和 DSH 会话（`id` + 标题）、任务/棒次、`turn_id`、最终摘要要点、审查结论与亲自重跑的测试结果、是否进入下一棒。任何停止/返修/超时情况，明确列出原因、已计数返修次数与需要人类做出的决定。

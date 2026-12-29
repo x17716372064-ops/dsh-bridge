@@ -2,23 +2,31 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BridgeSessionAdapter,
+  InvalidTitleError,
   MAX_TIMEOUT_SEC,
   SessionBusyError,
   SessionNotFoundError,
+  WorkspaceNotFoundError,
   extractAssistantMessageText,
   lastAssistantMessage,
   type BridgeHistoryRecordLike,
 } from '../src/session-adapter.js';
 import { FakeDshController } from './fake-controller.js';
+import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
 
-function setup(t: TestContext): { fake: FakeDshController; adapter: BridgeSessionAdapter } {
+function setup(t: TestContext): {
+  fake: FakeDshController;
+  workspaces: FakeWorkspaceRegistry;
+  adapter: BridgeSessionAdapter;
+} {
   const fake = new FakeDshController();
-  const adapter = new BridgeSessionAdapter(fake);
+  const workspaces = new FakeWorkspaceRegistry(fake);
+  const adapter = new BridgeSessionAdapter(fake, workspaces);
   t.after(() => {
     adapter.dispose();
     fake.dispose();
   });
-  return { fake, adapter };
+  return { fake, workspaces, adapter };
 }
 
 function assistantRecord(seq: number, content: readonly unknown[], role = 'assistant'): BridgeHistoryRecordLike {
@@ -41,6 +49,62 @@ test('adapter: listSessions maps DSH summaries to the public shape', async (t) =
     { id: 'a', title: 'Alpha task', workspace: 'C:/alpha', status: 'idle', updated_at: 111 },
     { id: 'b', title: '', workspace: 'C:/workspace/sample', status: 'running', updated_at: 222 },
   ]);
+});
+
+test('adapter: creates a session inside a workspace, attaches it by workspaceId, and sets its title', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  const result = await adapter.createSession('C:/work/new', '  New Task  ');
+  assert.equal(result.ok, true);
+  assert.equal(result.session_id, 'created-1');
+  assert.equal(result.title, 'New Task');
+  assert.equal(result.workspace, 'C:\\work\\new');
+  assert.equal(result.status, 'idle');
+
+  const workspace = await workspaces.create('C:/work/new');
+  assert.equal(fake.createRequests.length, 1);
+  assert.equal(fake.createRequests[0]?.workspaceId, workspace.id);
+  assert.deepEqual(fake.renameRequests, [{ sessionId: 'created-1', title: '  New Task  ' }]);
+  assert.equal(fake.session('created-1').cwd, 'C:\\work\\new');
+  assert.equal(fake.session('created-1').title, 'New Task');
+});
+
+test('adapter: createSession without a title leaves the new session title unset', async (t) => {
+  const { fake, adapter } = setup(t);
+  const result = await adapter.createSession('C:/work/plain');
+  assert.equal(result.ok, true);
+  assert.equal(result.session_id, 'created-1');
+  assert.equal(result.title, '');
+  assert.equal(result.workspace, 'C:\\work\\plain');
+  assert.equal(fake.renameRequests.length, 0);
+  assert.equal(fake.session('created-1').title, null);
+});
+
+test('adapter: createSession reports the already-created session when its title is rejected', async (t) => {
+  const { fake, adapter } = setup(t);
+  await assert.rejects(
+    () => adapter.createSession('C:/work/bad-title', '\u200B'),
+    (error: unknown) => {
+      assert.ok(error instanceof InvalidTitleError);
+      assert.equal(error.code, 'INVALID_TITLE');
+      assert.deepEqual(error.created, {
+        session_id: 'created-1',
+        workspace: 'C:\\work\\bad-title',
+      });
+      return true;
+    },
+  );
+  assert.equal(fake.createRequests.length, 1);
+  assert.equal(fake.session('created-1').title, null);
+});
+
+test('adapter: createSession maps an inaccessible workspace to WORKSPACE_NOT_FOUND', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  workspaces.rejectPaths.add('C:/missing');
+  await assert.rejects(
+    () => adapter.createSession('C:/missing', 'Never created'),
+    (error: unknown) => error instanceof WorkspaceNotFoundError && error.code === 'WORKSPACE_NOT_FOUND',
+  );
+  assert.equal(fake.createRequests.length, 0);
 });
 
 test('adapter: extracts latest non-empty assistant text from content blocks', () => {

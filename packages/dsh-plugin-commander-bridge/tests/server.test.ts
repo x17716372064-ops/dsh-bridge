@@ -1,9 +1,14 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BridgeServer } from '../src/server.js';
 import { BridgeSessionAdapter } from '../src/session-adapter.js';
+import { FileBindingStore } from '../src/config.js';
 import { FakeDshController } from './fake-controller.js';
+import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
 
 const TOKEN = 'c'.repeat(64);
 
@@ -72,6 +77,10 @@ interface StartedServer {
   readonly adapter: BridgeSessionAdapter;
   readonly server: BridgeServer;
   readonly port: number;
+  readonly fake: FakeDshController;
+  readonly workspaces: FakeWorkspaceRegistry;
+  readonly bindingStore: FileBindingStore;
+  readonly configPath: string;
 }
 
 async function startServer(
@@ -79,11 +88,21 @@ async function startServer(
   fake: FakeDshController,
   options: { readonly token?: string; readonly maxBodyBytes?: number } = {},
 ): Promise<StartedServer> {
-  const adapter = new BridgeSessionAdapter(fake);
+  const workspaces = new FakeWorkspaceRegistry(fake);
+  const adapter = new BridgeSessionAdapter(fake, workspaces);
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-bridge-server-'));
+  const configPath = join(directory, 'commander-bridge.json');
+  writeFileSync(
+    configPath,
+    JSON.stringify({ host: '127.0.0.1', port: 17890, token: TOKEN }),
+    'utf8',
+  );
+  const bindingStore = new FileBindingStore({ configPath });
   const server = new BridgeServer({
     port: 0,
     token: options.token ?? TOKEN,
     adapter,
+    bindingStore,
     maxBodyBytes: options.maxBodyBytes,
   });
   const { port } = await server.start();
@@ -91,8 +110,9 @@ async function startServer(
     await server.stop();
     adapter.dispose();
     fake.dispose();
+    rmSync(directory, { recursive: true, force: true });
   });
-  return { adapter, server, port };
+  return { adapter, server, port, fake, workspaces, bindingStore, configPath };
 }
 
 test('server: every endpoint requires a Bearer token and never echoes it', async (t) => {
@@ -159,6 +179,214 @@ test('server: GET /sessions lists id, title, workspace, status, updated_at', asy
     { id: 'busy', title: '', workspace: 'C:/workspace/sample', status: 'running', updated_at: 456 },
   ]);
   assert.equal(response.raw.includes(TOKEN), false);
+});
+
+test('server: GET /workspaces aggregates projects with normalized Windows paths and filters sessions', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('a', { cwd: 'C:/work/one', updatedAt: 100 });
+  fake.addSession('b', { cwd: 'c:\\work\\one\\', updatedAt: 300, running: true });
+  fake.addSession('c', { cwd: 'C:\\work\\two', updatedAt: 200 });
+  fake.addSession('no-project', { cwd: '', updatedAt: 999 });
+  const { port } = await startServer(t, fake);
+
+  const workspaces = await api(port, 'GET', '/workspaces');
+  assert.equal(workspaces.status, 200);
+  assert.deepEqual(workspaces.body, {
+    ok: true,
+    workspaces: [
+      {
+        path: 'C:\\work\\one',
+        name: 'one',
+        session_count: 2,
+        running_count: 1,
+        last_updated_at: 300,
+      },
+      {
+        path: 'C:\\work\\two',
+        name: 'two',
+        session_count: 1,
+        running_count: 0,
+        last_updated_at: 200,
+      },
+    ],
+  });
+
+  const filtered = await api(port, 'GET', `/sessions?workspace=${encodeURIComponent('c:/work/ONE/')}`);
+  assert.equal(filtered.status, 200);
+  assert.deepEqual((filtered.body.sessions as { id: string }[]).map((session) => session.id), ['a', 'b']);
+
+  const all = await api(port, 'GET', '/sessions');
+  assert.equal((all.body.sessions as unknown[]).length, 4);
+  const blank = await api(port, 'GET', '/sessions?workspace=');
+  assert.equal(blank.status, 400);
+  assert.equal(blank.body.error, 'INVALID_REQUEST');
+
+  const badWorkspaceMethod = await api(port, 'POST', '/workspaces');
+  assert.equal(badWorkspaceMethod.status, 405);
+  assert.equal(badWorkspaceMethod.headers.allow, 'GET');
+});
+
+test('server: POST /sessions creates a named session in the chosen project', async (t) => {
+  const fake = new FakeDshController();
+  const { port, workspaces } = await startServer(t, fake);
+
+  const created = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/new', title: '  Planned work  ' },
+  });
+  assert.equal(created.status, 200);
+  const sessionId = created.body.session_id;
+  assert.equal(typeof sessionId, 'string');
+  assert.equal(created.body.ok, true);
+  assert.equal(created.body.title, 'Planned work');
+  assert.equal(created.body.workspace, 'C:\\work\\new');
+  assert.equal(created.body.status, 'idle');
+  assert.equal(fake.createRequests.length, 1);
+
+  const workspace = await workspaces.create('C:/work/new');
+  assert.equal(fake.createRequests[0]?.workspaceId, workspace.id);
+  assert.deepEqual(fake.renameRequests, [
+    { sessionId: typeof sessionId === 'string' ? sessionId : '', title: '  Planned work  ' },
+  ]);
+
+  const listed = await api(port, 'GET', `/sessions?workspace=${encodeURIComponent('c:/WORK/new')}`);
+  assert.equal(listed.status, 200);
+  assert.deepEqual(
+    (listed.body.sessions as { id: string; title: string; status: string }[]).map((session) => ({
+      id: session.id,
+      title: session.title,
+      status: session.status,
+    })),
+    [{ id: sessionId, title: 'Planned work', status: 'idle' }],
+  );
+
+  const untitled = await api(port, 'POST', '/sessions', { body: { workspace: 'C:/work/plain' } });
+  assert.equal(untitled.status, 200);
+  assert.equal(untitled.body.title, '');
+  assert.equal(fake.renameRequests.length, 1);
+
+  workspaces.rejectPaths.add('C:/work/missing');
+  const missing = await api(port, 'POST', '/sessions', { body: { workspace: 'C:/work/missing' } });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, 'WORKSPACE_NOT_FOUND');
+
+  for (const body of [
+    {},
+    { workspace: '   ' },
+    { workspace: 42 },
+    { workspace: 'C:/work/new', title: '' },
+    { workspace: 'C:/work/new', title: '   ' },
+    { workspace: 'C:/work/new', title: 7 },
+    ['not', 'an', 'object'],
+  ]) {
+    const response = await api(port, 'POST', '/sessions', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+
+  const badMethod = await api(port, 'PUT', '/sessions');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'GET, POST');
+});
+
+test('server: POST /sessions reports the created session when DSH rejects its title', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake);
+
+  const response = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/bad-title', title: '\u200B' },
+  });
+  assert.equal(response.status, 400);
+  assert.equal(response.body.error, 'INVALID_TITLE');
+  assert.equal(response.body.session_created, true);
+  assert.equal(response.body.session_id, 'created-1');
+  assert.equal(response.body.workspace, 'C:\\work\\bad-title');
+  assert.equal(fake.createRequests.length, 1);
+  assert.equal(fake.session('created-1').title, null);
+});
+
+test('server: GET/PUT /binding persists the manual default and validates the target session', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('s1', { cwd: 'C:/work/one', title: 'Target' });
+  fake.addSession('s2', { cwd: 'C:/work/two', title: 'Other' });
+  const { port, configPath } = await startServer(t, fake);
+
+  const initial = await api(port, 'GET', '/binding');
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body, {
+    ok: true,
+    default_workspace: null,
+    default_session_id: null,
+  });
+
+  const bound = await api(port, 'PUT', '/binding', { body: { session_id: 's1' } });
+  assert.equal(bound.status, 200);
+  assert.deepEqual(bound.body, {
+    ok: true,
+    default_workspace: 'C:\\work\\one',
+    default_session_id: 's1',
+  });
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), {
+    host: '127.0.0.1',
+    port: 17890,
+    token: TOKEN,
+    default_workspace: 'C:\\work\\one',
+    default_session_id: 's1',
+  });
+
+  const reread = await api(port, 'GET', '/binding');
+  assert.deepEqual(reread.body, bound.body);
+  const restartedStore = new FileBindingStore({ configPath });
+  assert.deepEqual(restartedStore.get(), {
+    default_workspace: 'C:\\work\\one',
+    default_session_id: 's1',
+  });
+
+  const explicitWorkspace = await api(port, 'PUT', '/binding', {
+    body: { session_id: 's1', workspace: 'c:/work/ONE/' },
+  });
+  assert.equal(explicitWorkspace.status, 200);
+  assert.equal(explicitWorkspace.body.default_workspace, 'C:\\work\\ONE');
+
+  const mismatch = await api(port, 'PUT', '/binding', {
+    body: { session_id: 's1', workspace: 'C:/work/two' },
+  });
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.body.error, 'WORKSPACE_MISMATCH');
+  assert.equal((await api(port, 'GET', '/binding')).body.default_session_id, 's1');
+
+  const missing = await api(port, 'PUT', '/binding', { body: { session_id: 'missing' } });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, 'SESSION_NOT_FOUND');
+
+  const cleared = await api(port, 'PUT', '/binding', { body: { session_id: null } });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body, {
+    ok: true,
+    default_workspace: null,
+    default_session_id: null,
+  });
+  const storedAfterClear = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(storedAfterClear.default_workspace, null);
+  assert.equal(storedAfterClear.default_session_id, null);
+  assert.equal(storedAfterClear.token, TOKEN);
+
+  for (const body of [
+    {},
+    { session_id: 42 },
+    { session_id: '   ' },
+    { session_id: null, workspace: 'C:/work/one' },
+    { session_id: 's1', workspace: '' },
+    { session_id: 's1', workspace: 9 },
+    ['not', 'an', 'object'],
+  ]) {
+    const response = await api(port, 'PUT', '/binding', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+
+  const badMethod = await api(port, 'POST', '/binding');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'GET, PUT');
 });
 
 test('server: send returns turn_id, a second send gets 409, then wait returns the new final message', async (t) => {
@@ -338,8 +566,17 @@ test('server: percent-encoded session ids are decoded exactly once', async (t) =
 
 test('server: stopping the server aborts pending waits instead of hanging', async () => {
   const fake = new FakeDshController();
-  const adapter = new BridgeSessionAdapter(fake);
-  const server = new BridgeServer({ port: 0, token: TOKEN, adapter });
+  const workspaces = new FakeWorkspaceRegistry(fake);
+  const adapter = new BridgeSessionAdapter(fake, workspaces);
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-bridge-server-'));
+  const configPath = join(directory, 'commander-bridge.json');
+  writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 17890, token: TOKEN }), 'utf8');
+  const server = new BridgeServer({
+    port: 0,
+    token: TOKEN,
+    adapter,
+    bindingStore: new FileBindingStore({ configPath }),
+  });
   const { port } = await server.start();
   try {
     fake.addSession('running', { running: true });
@@ -368,5 +605,6 @@ test('server: stopping the server aborts pending waits instead of hanging', asyn
     await server.stop();
     adapter.dispose();
     fake.dispose();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

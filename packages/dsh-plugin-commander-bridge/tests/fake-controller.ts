@@ -4,7 +4,11 @@ import type {
   SessionEventsPageLike,
   SessionEventsRequestLike,
   SessionListValueLike,
+  SessionCreateRequestLike,
+  SessionCreateValueLike,
   SessionPromptRequestLike,
+  SessionRenameRequestLike,
+  SessionRenameValueLike,
   SessionStateLike,
   SessionWaitRequestLike,
   SessionWaitValueLike,
@@ -89,9 +93,13 @@ export interface FakeSession {
 export class FakeDshController implements DshSessionControllerLike {
   readonly sessions = new Map<string, FakeSession>();
   readonly promptRequests: SessionPromptRequestLike[] = [];
+  readonly createRequests: SessionCreateRequestLike[] = [];
+  readonly renameRequests: SessionRenameRequestLike[] = [];
   readonly waitRequests: SessionWaitRequestLike[] = [];
+  readonly workspaceDirectories = new Map<string, string>();
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  private createdCounter = 0;
 
   addSession(sessionId: string, options: FakeSessionOptions = {}): void {
     this.sessions.set(sessionId, {
@@ -154,6 +162,29 @@ export class FakeDshController implements DshSessionControllerLike {
       for (const wake of [...set]) wake();
     }
     this.waiters.clear();
+  }
+
+  async create(request: SessionCreateRequestLike): Promise<SessionCreateValueLike> {
+    this.createRequests.push(request);
+    this.createdCounter += 1;
+    const sessionId = request.sessionId ?? `created-${this.createdCounter}`;
+    const cwd =
+      request.workspaceId !== undefined
+        ? (this.workspaceDirectories.get(request.workspaceId) ?? `C:/workspace/${request.workspaceId}`)
+        : (request.cwd ?? 'C:/workspace/sample');
+    this.addSession(sessionId, { title: null, cwd });
+    return { sessionId };
+  }
+
+  async rename(request: SessionRenameRequestLike): Promise<SessionRenameValueLike> {
+    this.renameRequests.push(request);
+    const session = this.require(request.sessionId);
+    const title = request.title.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    if (title === '') throw remoteError('session/title-invalid');
+    session.title = title;
+    session.cursor += 1;
+    session.updatedAt += 1;
+    return { title, seq: session.cursor };
   }
 
   async list(_request: { readonly cursor?: string }, signal: AbortSignal): Promise<SessionListValueLike> {

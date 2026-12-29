@@ -97,3 +97,10 @@ test('metadata: Node resolves packaged locale and icon through subpath exports',
   assert.ok(chinese.toLowerCase().endsWith(join('locale', 'zh.json').toLowerCase()));
   assert.ok(icon.toLowerCase().endsWith(join('assets', 'icon.svg').toLowerCase()));
 });
+
+test('metadata: version stays in sync between the manifest and health version', async () => {
+  const manifest = readJson<PackageManifest>('package.json');
+  const versionModule = await import('../src/version.js');
+  assert.equal(versionModule.BRIDGE_VERSION, manifest.version);
+  assert.equal(manifest.version, '0.2.0');
+});

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DeepSeek Harness 协同桥",
-    "description": "Antigravity 与 DeepSeek Harness 的本地回环协同桥：向指定会话发送任务、实时查看执行，并在完成后自动返回结果。"
+    "description": "Antigravity 与 DeepSeek Harness 的本地回环协同桥：浏览项目、创建或绑定会话、发送任务、后台等待完成，并在审查通过后推进下一棒。"
   }
 }

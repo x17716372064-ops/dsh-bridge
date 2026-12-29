@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DeepSeek Harness Bridge",
-    "description": "Local loopback bridge between Antigravity and DeepSeek Harness: send tasks to a chosen session, watch them run, and wait for completion over an authenticated local API."
+    "description": "Local loopback bridge between Antigravity and DeepSeek Harness: browse projects, create or bind a session, send tasks, wait in the background, and review results over an authenticated local API."
   }
 }

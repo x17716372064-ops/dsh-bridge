@@ -29,6 +29,7 @@ class McpSession:
     def __init__(self, config_path: Path | str | None) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         if config_path is None:
             env.pop("DSH_BRIDGE_CONFIG", None)
         else:
@@ -138,6 +139,20 @@ class McpSession:
             timeout=timeout,
         )
 
+    def post_request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        request_id: int | None = None,
+    ) -> int:
+        message_id = self.next_id if request_id is None else request_id
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": message_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_json(payload)
+        return message_id
+
     def stderr_text(self) -> str:
         return "".join(self._stderr_lines)
 
@@ -182,7 +197,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.1.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.2.0"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
@@ -222,15 +237,16 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.1.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.2.0"},
             },
         )
         self.assertNotIn("error", response)
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.1.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.2.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
-        self.assertIn("dsh_list_sessions", result["instructions"])
+        self.assertIn("dsh_list_workspaces", result["instructions"])
+        self.assertIn("wait_cli.py", result["instructions"])
 
         self.mcp.notify("notifications/initialized", {})
         response = self.mcp.request("ping")
@@ -243,7 +259,16 @@ class McpBridgeE2ETests(unittest.TestCase):
         tools = response["result"]["tools"]
         self.assertEqual(
             [tool["name"] for tool in tools],
-            ["dsh_health", "dsh_list_sessions", "dsh_send_task", "dsh_wait_session"],
+            [
+                "dsh_health",
+                "dsh_list_sessions",
+                "dsh_list_workspaces",
+                "dsh_create_session",
+                "dsh_get_binding",
+                "dsh_bind_session",
+                "dsh_send_task",
+                "dsh_wait_session",
+            ],
         )
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -252,18 +277,19 @@ class McpBridgeE2ETests(unittest.TestCase):
             self.assertTrue(tool["description"])
 
         send_schema = next(tool for tool in tools if tool["name"] == "dsh_send_task")["inputSchema"]
-        self.assertEqual(set(send_schema["required"]), {"session_id", "prompt"})
-        self.assertTrue(send_schema["properties"]["wait"]["default"])
-        self.assertEqual(send_schema["properties"]["timeout_sec"]["default"], 3600.0)
+        self.assertEqual(set(send_schema["required"]), {"prompt"})
+        self.assertFalse(send_schema["properties"]["wait"]["default"])
+        self.assertEqual(send_schema["properties"]["timeout_sec"]["default"], 120.0)
         self.assertEqual(send_schema["properties"]["timeout_sec"]["minimum"], 0.1)
-        self.assertEqual(send_schema["properties"]["timeout_sec"]["maximum"], 86400.0)
+        self.assertEqual(send_schema["properties"]["timeout_sec"]["maximum"], 120.0)
         wait_schema = next(tool for tool in tools if tool["name"] == "dsh_wait_session")["inputSchema"]
-        self.assertEqual(wait_schema["required"], ["session_id"])
+        self.assertNotIn("required", wait_schema)
+        self.assertEqual(wait_schema["properties"]["timeout_sec"]["maximum"], 120.0)
         self.assertNotIn(self.token, json.dumps(tools, ensure_ascii=False))
 
     def test_03_health(self) -> None:
         payload, text = self._tool_ok("dsh_health")
-        self.assertEqual(payload, {"ok": True, "version": "0.1.0", "pid": 1234, "uptime_sec": 42})
+        self.assertEqual(payload, {"ok": True, "version": "0.2.0", "pid": 1234, "uptime_sec": 42})
         self.assertNotIn(self.token, text)
         calls = [call for call in self.bridge.calls if call["method"] == "GET" and call["path"] == "/health"]
         self.assertEqual(len(calls), 1)
@@ -429,7 +455,16 @@ class McpBridgeE2ETests(unittest.TestCase):
         self.assertEqual(batch[0]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in batch[1]["result"]["tools"]],
-            ["dsh_health", "dsh_list_sessions", "dsh_send_task", "dsh_wait_session"],
+            [
+                "dsh_health",
+                "dsh_list_sessions",
+                "dsh_list_workspaces",
+                "dsh_create_session",
+                "dsh_get_binding",
+                "dsh_bind_session",
+                "dsh_send_task",
+                "dsh_wait_session",
+            ],
         )
 
         self.mcp.send_json([])
@@ -510,6 +545,254 @@ class McpBridgeE2ETests(unittest.TestCase):
         self.assertEqual(waited["last_assistant_message"], "FINAL: do not duplicate this")
         sends_after = [call for call in self.bridge.calls if call["path"] == "/sessions/flaky/send"]
         self.assertEqual(len(sends_after), 1)
+
+    def test_14_workspaces_and_filtered_sessions(self) -> None:
+        workspaces_payload, workspaces_text = self._tool_ok("dsh_list_workspaces")
+        self.assertIs(workspaces_payload["ok"], True)
+        by_path = {item["path"]: item for item in workspaces_payload["workspaces"]}
+        self.assertIn("C:/workspace/sample", by_path)
+        slow_group = by_path["C:/workspace/slow"]
+        self.assertEqual(slow_group["session_count"], 2)
+        self.assertEqual(slow_group["name"], "slow")
+        self.assertGreaterEqual(slow_group["last_updated_at"], 1_700_000_000_000)
+        self.assertNotIn(self.token, workspaces_text)
+
+        filtered, filtered_text = self._tool_ok("dsh_list_sessions", {"workspace": "C:/workspace/sample"})
+        self.assertEqual([row["id"] for row in filtered["sessions"]], ["s1"])
+        filtered_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "GET" and call["path"] == "/sessions" and call["query"].get("workspace") == "C:/workspace/sample"
+        ]
+        self.assertTrue(filtered_calls)
+        self.assertNotIn(self.token, filtered_text)
+
+    def test_15_binding_get_put_and_bound_default_send(self) -> None:
+        initial, _ = self._tool_ok("dsh_get_binding")
+        self.assertIs(initial["ok"], True)
+        self.assertIsNone(initial["default_session_id"])
+
+        bound, bound_text = self._tool_ok("dsh_bind_session", {"session_id": "quick", "workspace": "C:/workspace/quick"})
+        self.assertEqual(bound["default_session_id"], "quick")
+        self.assertEqual(bound["default_workspace"], "C:/workspace/quick")
+        self.assertNotIn(self.token, bound_text)
+        self.assertEqual(self.bridge._binding["default_session_id"], "quick")
+
+        current, _ = self._tool_ok("dsh_get_binding")
+        self.assertEqual(current["default_session_id"], "quick")
+
+        # session_id omitted: both send and wait use the persisted default binding.
+        prompt = "默认绑定派单"
+        sent, _ = self._tool_ok("dsh_send_task", {"prompt": prompt})
+        self.assertEqual(sent["session_id"], "quick")
+        self.assertEqual(sent["status"], "running")
+        waited, _ = self._tool_ok("dsh_wait_session", {"timeout_sec": 2})
+        self.assertEqual(waited["session_id"], "quick")
+        self.assertIs(waited["completed"], True)
+        self.assertEqual(waited["last_assistant_message"], f"FINAL: {prompt}")
+
+        mismatch, mismatch_text = self._tool_error(
+            "dsh_bind_session",
+            {"session_id": "quick", "workspace": "C:/workspace/sample"},
+        )
+        self.assertEqual(mismatch["error"], "WORKSPACE_MISMATCH")
+        self.assertNotIn(self.token, mismatch_text)
+
+        missing, _ = self._tool_error("dsh_bind_session", {"session_id": "no-such-session"})
+        self.assertEqual(missing["error"], "SESSION_NOT_FOUND")
+
+        # Clear through the REST contract, then prove there is no implicit binding.
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+        unbound, _ = self._tool_ok("dsh_get_binding")
+        self.assertIsNone(unbound["default_session_id"])
+        no_binding, no_binding_text = self._tool_error("dsh_wait_session", {"timeout_sec": 1})
+        self.assertEqual(no_binding["error"], "NO_BOUND_SESSION")
+        self.assertNotIn(self.token, no_binding_text)
+
+    def test_16_create_session_with_title_and_bind_false(self) -> None:
+        created, created_text = self._tool_ok(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/new-project", "title": "  新建会话  ", "bind": False},
+        )
+        self.assertEqual(created["workspace"], "C:/workspace/new-project")
+        self.assertEqual(created["title"], "新建会话")
+        self.assertEqual(created["status"], "idle")
+        self.assertIs(created["bound"], False)
+        self.assertTrue(created["session_id"].startswith("created-"))
+        self.assertNotIn(self.token, created_text)
+        self.assertIsNone(self.bridge._binding["default_session_id"])
+
+    def test_17_create_session_default_bind_persists(self) -> None:
+        created, _ = self._tool_ok(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/bound-project", "title": "Bound task"},
+        )
+        self.assertIs(created["bound"], True)
+        self.assertEqual(created["default_session_id"], created["session_id"])
+        self.assertEqual(created["default_workspace"], "C:/workspace/bound-project")
+        binding, _ = self._tool_ok("dsh_get_binding")
+        self.assertEqual(binding["default_session_id"], created["session_id"])
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+
+    def test_18_create_then_bind_failure_is_recoverable_without_recreating(self) -> None:
+        self.bridge.fail_bind = True
+        try:
+            payload, text = self._tool_error(
+                "dsh_create_session",
+                {"workspace": "C:/workspace/bind-fail", "title": "Created but unbound"},
+            )
+        finally:
+            self.bridge.fail_bind = False
+        self.assertEqual(payload["error"], "BINDING_FAILURE")
+        self.assertIs(payload["session_created"], True)
+        session_id = payload["session_id"]
+        self.assertIsInstance(session_id, str)
+        self.assertNotIn(self.token, text)
+
+        bound, _ = self._tool_ok("dsh_bind_session", {"session_id": session_id})
+        self.assertEqual(bound["default_session_id"], session_id)
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+
+    def test_19_send_task_defaults_to_no_wait_and_tools_do_not_block_each_other(self) -> None:
+        # Default wait=false: the send must return without issuing /wait.
+        prompt = "后台长任务"
+        quick_waits_before = [call for call in self.bridge.calls if call["path"] == "/sessions/quick/wait"]
+        sent, _ = self._tool_ok("dsh_send_task", {"session_id": "quick", "prompt": prompt})
+        self.assertEqual(sent["status"], "running")
+        quick_waits = [call for call in self.bridge.calls if call["path"] == "/sessions/quick/wait"]
+        self.assertEqual(len(quick_waits), len(quick_waits_before))
+
+        # A blocking dsh_wait_session must not prevent the health tool from answering.
+        hold_id = self.mcp.post_request(
+            "tools/call",
+            {"name": "dsh_wait_session", "arguments": {"session_id": "hold", "timeout_sec": 5}},
+        )
+        health_id = self.mcp.post_request(
+            "tools/call",
+            {"name": "dsh_health", "arguments": {}},
+        )
+        responses: dict[int, dict[str, Any]] = {}
+        health_elapsed: float | None = None
+        started = time.monotonic()
+        deadline = started + 5.0
+        while len(responses) < 2 and time.monotonic() < deadline:
+            message = self.mcp.read_message(timeout=max(0.1, deadline - time.monotonic()))
+            self.assertIsInstance(message, dict)
+            response_id = message.get("id")
+            self.assertIn(response_id, {hold_id, health_id})
+            self.assertNotIn(response_id, responses)
+            responses[response_id] = message
+            if response_id == health_id:
+                health_elapsed = time.monotonic() - started
+        self.assertEqual(set(responses), {hold_id, health_id})
+        self.assertIsNotNone(health_elapsed)
+        self.assertLess(health_elapsed, 0.5)
+        self.assertIn("result", responses[health_id])
+        self.assertIn("result", responses[hold_id])
+
+        # A slow call must not corrupt or interleave JSON lines from other workers.
+        burst_ids = [
+            self.mcp.post_request("tools/call", {"name": "dsh_health", "arguments": {}})
+            for _ in range(6)
+        ]
+        seen: set[int] = set()
+        deadline = time.monotonic() + 5.0
+        while len(seen) < len(burst_ids) and time.monotonic() < deadline:
+            message = self.mcp.read_message(timeout=max(0.1, deadline - time.monotonic()))
+            self.assertIsInstance(message, dict)
+            self.assertIn(message.get("id"), burst_ids)
+            self.assertIn("result", message)
+            seen.add(message["id"])
+        self.assertEqual(seen, set(burst_ids))
+
+        waited, _ = self._tool_ok("dsh_wait_session", {"session_id": "quick", "timeout_sec": 2})
+        self.assertIs(waited["completed"], True)
+        self.assertEqual(waited["last_assistant_message"], f"FINAL: {prompt}")
+
+    def test_20_wait_cli_completes_in_120_second_segments_and_redacts(self) -> None:
+        wait_cli = SERVER_PATH.parent / "wait_cli.py"
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["DSH_BRIDGE_CONFIG"] = str(self.config_path)
+        self.bridge._binding = {"default_workspace": None, "default_session_id": "segment"}
+        self.bridge.sessions["segment"]["timeouts_before_completion"] = 1
+        self.bridge.sessions["segment"]["running"] = False
+        completed = subprocess.run(
+            [sys.executable, str(wait_cli), "--timeout", "3600"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertIs(payload["completed"], True)
+        self.assertEqual(payload["session_id"], "segment")
+        self.assertEqual(payload["segments"], 2)
+        self.assertGreaterEqual(payload["total_elapsed_sec"], 0)
+        segment_waits = [
+            call for call in self.bridge.calls if call["path"] == "/sessions/segment/wait"
+        ]
+        self.assertEqual([call["query"]["timeout_sec"] for call in segment_waits[-2:]], ["120", "120"])
+
+        leak = subprocess.run(
+            [sys.executable, str(wait_cli), "--session", "leak", "--timeout", "5"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(leak.returncode, 0, leak.stderr)
+        self.assertNotIn(self.token, leak.stdout)
+        leak_payload = json.loads(leak.stdout)
+        self.assertEqual(leak_payload["last_assistant_message"], "FINAL: token=[REDACTED]")
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+
+    def test_21_wait_cli_stops_on_input_required(self) -> None:
+        wait_cli = SERVER_PATH.parent / "wait_cli.py"
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["DSH_BRIDGE_CONFIG"] = str(self.config_path)
+        ask_waits_before = [call for call in self.bridge.calls if call["path"] == "/sessions/ask/wait"]
+        blocked = subprocess.run(
+            [sys.executable, str(wait_cli), "--session", "ask", "--timeout", "3600"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        payload = json.loads(blocked.stdout)
+        self.assertIs(payload["input_required"], True)
+        self.assertIs(payload["completed"], False)
+        ask_waits_after = [call for call in self.bridge.calls if call["path"] == "/sessions/ask/wait"]
+        self.assertEqual(len(ask_waits_after) - len(ask_waits_before), 1)
+
+    def test_22_create_title_failure_returns_created_session_for_binding(self) -> None:
+        creates_before = self.bridge._created_counter
+        self.bridge.fail_create_title = True
+        try:
+            payload, text = self._tool_error(
+                "dsh_create_session",
+                {"workspace": "C:/workspace/title-fail", "title": "Create then title fails"},
+            )
+        finally:
+            self.bridge.fail_create_title = False
+        self.assertEqual(payload["error"], "INVALID_TITLE")
+        self.assertIs(payload["session_created"], True)
+        session_id = payload["session_id"]
+        self.assertIsInstance(session_id, str)
+        self.assertEqual(payload["workspace"], "C:/workspace/title-fail")
+        self.assertNotIn(self.token, text)
+        self.assertEqual(self.bridge._created_counter, creates_before + 1)
+        self.assertIsNone(self.bridge._binding["default_session_id"])
+
+        bound, _ = self._tool_ok("dsh_bind_session", {"session_id": session_id})
+        self.assertEqual(bound["default_session_id"], session_id)
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
 
 
 if __name__ == "__main__":
