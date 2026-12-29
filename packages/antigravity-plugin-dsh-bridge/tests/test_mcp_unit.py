@@ -93,7 +93,7 @@ class HelperTests(unittest.TestCase):
     def test_initialize_echoes_supported_version_and_falls_back(self) -> None:
         result = mcp_server._initialize({"protocolVersion": "2025-06-18"})
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.1"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("two automatic repair rounds", result["instructions"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
@@ -118,6 +118,7 @@ class HelperTests(unittest.TestCase):
                 "dsh_get_binding",
                 "dsh_bind_session",
                 "dsh_set_session_model",
+                "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -147,6 +148,7 @@ class HelperTests(unittest.TestCase):
         self.assertTrue(create_schema["properties"]["bind"]["default"])
         self.assertIn("title", create_schema["properties"])
         self.assertIn("model", create_schema["properties"])
+        self.assertIn("provider", create_schema["properties"])
         self.assertIn("reasoning_effort", create_schema["properties"])
         set_model_schema = next(
             tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_set_session_model"
@@ -154,8 +156,13 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(set_model_schema["required"], ["model"])
         self.assertEqual(
             set(set_model_schema["properties"]),
-            {"session_id", "model", "reasoning_effort"},
+            {"session_id", "model", "provider", "reasoning_effort"},
         )
+        delete_schema = next(
+            tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_delete_session"
+        )["inputSchema"]
+        self.assertEqual(delete_schema["required"], ["session_id"])
+        self.assertEqual(set(delete_schema["properties"]), {"session_id"})
         self.assertEqual(
             next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_list_models")["inputSchema"],
             {"type": "object", "properties": {}, "additionalProperties": False},
@@ -191,17 +198,19 @@ class HelperTests(unittest.TestCase):
     def test_model_selection_fields_require_model_for_reasoning_effort(self) -> None:
         self.assertEqual(
             mcp_server._model_selection_fields({"model": "m"}, required=False),
-            ("m", None),
+            ("m", None, None),
         )
         self.assertEqual(
             mcp_server._model_selection_fields(
-                {"model": "m", "reasoning_effort": "high"},
+                {"model": "m", "provider": "alt", "reasoning_effort": "high"},
                 required=False,
             ),
-            ("m", "high"),
+            ("m", "alt", "high"),
         )
         with self.assertRaises(mcp_server.RpcError):
             mcp_server._model_selection_fields({"reasoning_effort": "high"}, required=False)
+        with self.assertRaises(mcp_server.RpcError):
+            mcp_server._model_selection_fields({"provider": "alt"}, required=False)
         with self.assertRaises(mcp_server.RpcError):
             mcp_server._model_selection_fields({}, required=True)
 

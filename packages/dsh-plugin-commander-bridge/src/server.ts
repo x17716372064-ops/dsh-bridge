@@ -17,7 +17,9 @@ import {
   BridgeError,
   InvalidTitleError,
   MAX_TIMEOUT_SEC,
+  SessionBoundError,
   SessionBusyError,
+  SessionDeleteUnsupportedError,
   SessionNotFoundError,
   WorkspaceNotFoundError,
   type BridgeLogger,
@@ -383,6 +385,25 @@ export class BridgeServer {
         return;
       }
 
+      const deleteMatch = /^\/sessions\/([^/]+)$/.exec(pathname);
+      if (deleteMatch !== null) {
+        if (method !== 'DELETE') {
+          this.methodNotAllowed(response, 'DELETE');
+          return;
+        }
+        const sessionId = decodeSessionId(deleteMatch[1]);
+        if (this.bindingStore.get().default_session_id === sessionId) {
+          throw new SessionBoundError(sessionId);
+        }
+        const result = await this.adapter.deleteSession(sessionId, () => {
+          if (this.bindingStore.get().default_session_id === sessionId) {
+            throw new SessionBoundError(sessionId);
+          }
+        });
+        this.sendJson(response, 200, result);
+        return;
+      }
+
       const modelMatch = /^\/sessions\/([^/]+)\/model$/.exec(pathname);
       if (modelMatch !== null) {
         if (method !== 'PUT') {
@@ -450,6 +471,14 @@ export class BridgeServer {
     }
     if (error instanceof SessionBusyError) {
       this.sendJson(response, 409, { ok: false, error: 'SESSION_BUSY' });
+      return;
+    }
+    if (error instanceof SessionBoundError) {
+      this.sendJson(response, 409, { ok: false, error: 'SESSION_BOUND' });
+      return;
+    }
+    if (error instanceof SessionDeleteUnsupportedError) {
+      this.sendJson(response, 501, { ok: false, error: 'SESSION_DELETE_UNSUPPORTED' });
       return;
     }
     if (error instanceof WorkspaceNotFoundError) {

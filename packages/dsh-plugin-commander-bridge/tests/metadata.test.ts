@@ -110,5 +110,5 @@ test('metadata: version stays in sync between the manifest and health version', 
   const manifest = readJson<PackageManifest>('package.json');
   const versionModule = await import('../src/version.js');
   assert.equal(versionModule.BRIDGE_VERSION, manifest.version);
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.3.1');
 });

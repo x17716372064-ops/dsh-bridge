@@ -1,7 +1,7 @@
 import type { BindingStore, BridgeBinding } from './config.js';
 import { BridgeError } from './errors.js';
 import { parseBindingUpdate } from './input-validation.js';
-import { SessionNotFoundError, type SessionListItem } from './session-adapter.js';
+import { SessionBusyError, SessionNotFoundError, type SessionListItem } from './session-adapter.js';
 import { normalizeWorkspacePath, sameWorkspace } from './workspace.js';
 
 /** The bridge never persists a default workspace that disagrees with its default session. */
@@ -14,6 +14,7 @@ export class WorkspaceMismatchError extends BridgeError {
 
 export interface BindingSessionLookup {
   findSession(sessionId: string, signal?: AbortSignal): Promise<SessionListItem | undefined>;
+  isDeleting?(sessionId: string): boolean;
 }
 
 /**
@@ -30,8 +31,14 @@ export async function updateBridgeBinding(
   if (body.sessionId === null) {
     return store.update({ default_session_id: null, default_workspace: null });
   }
+  if (lookup.isDeleting?.(body.sessionId) === true) {
+    throw new SessionBusyError(body.sessionId);
+  }
   const session = await lookup.findSession(body.sessionId);
   if (session === undefined) throw new SessionNotFoundError(body.sessionId);
+  if (lookup.isDeleting?.(body.sessionId) === true) {
+    throw new SessionBusyError(body.sessionId);
+  }
 
   const sessionWorkspace = session.workspace.trim() === '' ? null : normalizeWorkspacePath(session.workspace);
   let workspace = sessionWorkspace;

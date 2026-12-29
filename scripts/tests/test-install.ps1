@@ -280,7 +280,7 @@ function Test-InstallIdempotentAndUninstall {
     Assert-Equal './client/index.js' ([string]$installedManifest.exports.PSObject.Properties['./client'].Value) 'installed package manifest should expose the client artifact'
     Assert-Equal 'web' ([string]$installedManifest.dsh.client.platform) 'installed package manifest should declare the web client'
     Assert-True (@($installedManifest.files) -contains 'client') 'installed package manifest should include the client directory in its files'
-    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\SKILL.md')) {
+    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
     }
 

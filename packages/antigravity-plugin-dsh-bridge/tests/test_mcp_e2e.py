@@ -197,7 +197,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.1"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
@@ -237,13 +237,13 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.1"},
             },
         )
         self.assertNotIn("error", response)
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.1"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
         self.assertIn("dsh_list_models", result["instructions"])
@@ -269,6 +269,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_get_binding",
                 "dsh_bind_session",
                 "dsh_set_session_model",
+                "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -294,7 +295,7 @@ class McpBridgeE2ETests(unittest.TestCase):
         self.assertEqual(set_model_schema["required"], ["model"])
         self.assertEqual(
             set(set_model_schema["properties"]),
-            {"session_id", "model", "reasoning_effort"},
+            {"session_id", "model", "provider", "reasoning_effort"},
         )
         self.assertNotIn(self.token, json.dumps(tools, ensure_ascii=False))
 
@@ -304,7 +305,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             payload,
             {
                 "ok": True,
-                "version": "0.3.0",
+                "version": "0.3.1",
                 "pid": 1234,
                 "port": self.bridge.port,
                 "uptime_sec": 42,
@@ -497,6 +498,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_get_binding",
                 "dsh_bind_session",
                 "dsh_set_session_model",
+                "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -982,6 +984,190 @@ class McpBridgeE2ETests(unittest.TestCase):
         )
         self.assertEqual(invalid_effort_create["error"], "REASONING_EFFORT_NOT_SUPPORTED")
         self.assertEqual(self.bridge._created_counter, created_before)
+
+    def test_26_provider_disambiguates_duplicate_model_ids(self) -> None:
+        duplicate = {
+            "id": "model-a",
+            "name": "Alpha Alt",
+            "provider": "alt",
+            "provider_name": "Alt Provider",
+            "reasoning_efforts": [{"id": "low", "name": "Low"}],
+            "default_reasoning_effort": None,
+            "is_default": False,
+        }
+        created, _ = self._tool_ok(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/provider", "title": "Provider session", "bind": False},
+        )
+        session_id = created["session_id"]
+        alt_session_id: str | None = None
+        try:
+            self.bridge.model_catalog.append(duplicate)
+            ambiguous_switch, ambiguous_text = self._tool_error(
+                "dsh_set_session_model",
+                {"session_id": session_id, "model": "model-a", "reasoning_effort": "low"},
+            )
+            self.assertEqual(ambiguous_switch["error"], "MODEL_AMBIGUOUS")
+            self.assertIn("HTTP 400", ambiguous_switch["message"])
+            self.assertNotIn(self.token, ambiguous_text)
+            self.assertEqual(self.bridge.sessions[session_id]["model_provider"], "main")
+
+            creates_before = self.bridge._created_counter
+            ambiguous_create, _ = self._tool_error(
+                "dsh_create_session",
+                {
+                    "workspace": "C:/workspace/provider",
+                    "title": "Must not be created",
+                    "model": "model-a",
+                    "bind": False,
+                },
+            )
+            self.assertEqual(ambiguous_create["error"], "MODEL_AMBIGUOUS")
+            self.assertEqual(self.bridge._created_counter, creates_before)
+
+            explicit, explicit_text = self._tool_ok(
+                "dsh_set_session_model",
+                {
+                    "session_id": session_id,
+                    "model": "model-a",
+                    "provider": "alt",
+                    "reasoning_effort": "low",
+                },
+            )
+            self.assertEqual(explicit["model_provider"], "alt")
+            self.assertEqual(explicit["reasoning_effort"], "low")
+            self.assertNotIn(self.token, explicit_text)
+            put_calls = [
+                call
+                for call in self.bridge.calls
+                if call["method"] == "PUT" and call["path"] == f"/sessions/{session_id}/model"
+            ]
+            self.assertEqual(
+                put_calls[-1]["body"],
+                {"model": "model-a", "provider": "alt", "reasoning_effort": "low"},
+            )
+
+            wrong_provider, _ = self._tool_error(
+                "dsh_set_session_model",
+                {"session_id": session_id, "model": "model-a", "provider": "missing"},
+            )
+            self.assertEqual(wrong_provider["error"], "MODEL_NOT_FOUND")
+            self.assertIn("HTTP 404", wrong_provider["message"])
+
+            alt_created, _ = self._tool_ok(
+                "dsh_create_session",
+                {
+                    "workspace": "C:/workspace/provider",
+                    "title": "Alt provider session",
+                    "model": "model-a",
+                    "provider": "alt",
+                    "reasoning_effort": "low",
+                    "bind": False,
+                },
+            )
+            alt_session_id = alt_created["session_id"]
+            self.assertEqual(alt_created["model_provider"], "alt")
+            self.assertEqual(self.bridge.sessions[alt_session_id]["model_provider"], "alt")
+            create_calls = [
+                call
+                for call in self.bridge.calls
+                if call["method"] == "POST" and call["path"] == "/sessions"
+            ]
+            self.assertEqual(create_calls[-1]["body"]["provider"], "alt")
+            self.assertEqual(create_calls[-1]["body"]["reasoning_effort"], "low")
+
+            provider_without_model = self.mcp.call_tool(
+                "dsh_create_session",
+                {"workspace": "C:/workspace/provider", "provider": "alt"},
+            )
+            self.assertEqual(provider_without_model["error"]["code"], -32602)
+        finally:
+            self.bridge.model_catalog = [
+                model
+                for model in self.bridge.model_catalog
+                if not (model["id"] == "model-a" and model["provider"] == "alt")
+            ]
+            for cleanup_id in (session_id, alt_session_id):
+                if cleanup_id is not None:
+                    self.bridge.sessions.pop(cleanup_id, None)
+
+    def test_27_delete_session_guards_and_error_propagation(self) -> None:
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+        created, _ = self._tool_ok(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/delete", "title": "Delete me", "bind": False},
+        )
+        session_id = created["session_id"]
+        bound_session_id: str | None = None
+        try:
+            missing_argument = self.mcp.call_tool("dsh_delete_session", {})
+            self.assertEqual(missing_argument["error"]["code"], -32602)
+
+            payload, text = self._tool_ok("dsh_delete_session", {"session_id": session_id})
+            self.assertEqual(
+                payload,
+                {"ok": True, "session_id": session_id, "deleted_session_ids": [session_id]},
+            )
+            self.assertNotIn(self.token, text)
+            self.assertNotIn(session_id, self.bridge.sessions)
+            delete_calls = [
+                call
+                for call in self.bridge.calls
+                if call["method"] == "DELETE" and call["path"] == f"/sessions/{session_id}"
+            ]
+            self.assertEqual(len(delete_calls), 1)
+            self.assertIsNone(delete_calls[0]["body"])
+
+            missing, missing_text = self._tool_error(
+                "dsh_delete_session", {"session_id": session_id}
+            )
+            self.assertEqual(missing["error"], "SESSION_NOT_FOUND")
+            self.assertIn("HTTP 404", missing["message"])
+            self.assertNotIn(self.token, missing_text)
+
+            busy, busy_text = self._tool_error("dsh_delete_session", {"session_id": "busy"})
+            self.assertEqual(busy["error"], "SESSION_BUSY")
+            self.assertIn("HTTP 409", busy["message"])
+            self.assertNotIn(self.token, busy_text)
+            self.assertIn("busy", self.bridge.sessions)
+
+            bound_created, _ = self._tool_ok(
+                "dsh_create_session",
+                {"workspace": "C:/workspace/delete", "title": "Bound delete target", "bind": False},
+            )
+            bound_session_id = bound_created["session_id"]
+            bound, _ = self._tool_ok("dsh_bind_session", {"session_id": bound_session_id})
+            self.assertEqual(bound["default_session_id"], bound_session_id)
+            bound_error, _ = self._tool_error(
+                "dsh_delete_session", {"session_id": bound_session_id}
+            )
+            self.assertEqual(bound_error["error"], "SESSION_BOUND")
+            self.assertIn("HTTP 409", bound_error["message"])
+            self.assertIn(bound_session_id, self.bridge.sessions)
+
+            self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+            self.bridge.delete_unsupported = True
+            unsupported, _ = self._tool_error(
+                "dsh_delete_session", {"session_id": bound_session_id}
+            )
+            self.assertEqual(unsupported["error"], "SESSION_DELETE_UNSUPPORTED")
+            self.assertIn("HTTP 501", unsupported["message"])
+            self.assertIn(bound_session_id, self.bridge.sessions)
+            self.bridge.delete_unsupported = False
+
+            cleaned, _ = self._tool_ok(
+                "dsh_delete_session", {"session_id": bound_session_id}
+            )
+            self.assertEqual(cleaned["session_id"], bound_session_id)
+            self.assertNotIn(bound_session_id, self.bridge.sessions)
+            bound_session_id = None
+        finally:
+            self.bridge.delete_unsupported = False
+            self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+            if session_id in self.bridge.sessions:
+                self.bridge.sessions.pop(session_id, None)
+            if bound_session_id is not None:
+                self.bridge.sessions.pop(bound_session_id, None)
 
 
 if __name__ == "__main__":

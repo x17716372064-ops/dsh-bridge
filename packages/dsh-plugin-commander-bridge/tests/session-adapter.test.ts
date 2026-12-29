@@ -1,10 +1,13 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BridgeError,
   BridgeSessionAdapter,
   InvalidTitleError,
   MAX_TIMEOUT_SEC,
+  SessionBoundError,
   SessionBusyError,
+  SessionDeleteUnsupportedError,
   SessionNotFoundError,
   WorkspaceNotFoundError,
   extractAssistantMessageText,
@@ -475,4 +478,67 @@ test('adapter: a model switch in flight reserves the session against concurrent 
   const result = await pending;
   assert.equal(result.model, 'model-b');
   assert.equal(fake.promptRequests.length, 0);
+});
+
+test('adapter: deleteSession removes an idle session through the native workspace delete', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('trash');
+  const result = await adapter.deleteSession('trash');
+  assert.deepEqual(result, { ok: true, session_id: 'trash', deleted_session_ids: ['trash'] });
+  assert.equal(fake.sessions.has('trash'), false);
+});
+
+test('adapter: deleteSession rejects running, missing, bound, and unsupported deletions without removing sessions', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('busy', { running: true });
+  await assert.rejects(
+    () => adapter.deleteSession('busy'),
+    (error: unknown) => error instanceof SessionBusyError && error.code === 'SESSION_BUSY',
+  );
+  assert.equal(fake.sessions.has('busy'), true);
+
+  await assert.rejects(
+    () => adapter.deleteSession('missing'),
+    (error: unknown) => error instanceof SessionNotFoundError && error.code === 'SESSION_NOT_FOUND',
+  );
+
+  fake.addSession('bound');
+  await assert.rejects(
+    () => adapter.deleteSession('bound', () => {
+      throw new SessionBoundError('bound');
+    }),
+    (error: unknown) => error instanceof SessionBoundError && error.code === 'SESSION_BOUND',
+  );
+  assert.equal(fake.sessions.has('bound'), true);
+
+  fake.addSession('no-native-delete');
+  Object.defineProperty(workspaces, 'deleteSession', { value: undefined, configurable: true });
+  await assert.rejects(
+    () => adapter.deleteSession('no-native-delete'),
+    (error: unknown) =>
+      error instanceof SessionDeleteUnsupportedError && error.code === 'SESSION_DELETE_UNSUPPORTED',
+  );
+  assert.equal(fake.sessions.has('no-native-delete'), true);
+});
+
+test('adapter: deleteSession maps native errors and refuses an unconfirmed deletion', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('s');
+  workspaces.deleteSession = async () => {
+    const error = new Error('Session deletion is disabled') as Error & { name: string };
+    error.name = 'WorkspaceSessionDeleteUnsupportedError';
+    throw error;
+  };
+  await assert.rejects(
+    () => adapter.deleteSession('s'),
+    (error: unknown) =>
+      error instanceof SessionDeleteUnsupportedError && error.code === 'SESSION_DELETE_UNSUPPORTED',
+  );
+
+  workspaces.deleteSession = async () => [];
+  await assert.rejects(
+    () => adapter.deleteSession('s'),
+    (error: unknown) => error instanceof BridgeError && error.code === 'SESSION_DELETE_FAILED',
+  );
+  assert.equal(fake.sessions.has('s'), true);
 });

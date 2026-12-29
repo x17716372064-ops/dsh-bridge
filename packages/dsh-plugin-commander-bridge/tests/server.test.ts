@@ -730,6 +730,70 @@ test('server: PUT /sessions/:id/model switches only idle sessions to catalog mod
   assert.equal(badMethod.headers.allow, 'PUT');
 });
 
+test('server: DELETE /sessions/:id removes an idle non-bound session', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('keep');
+  fake.addSession('trash');
+  const { port, bindingStore } = await startServer(t, fake);
+
+  const bound = await api(port, 'PUT', '/binding', { body: { session_id: 'keep' } });
+  assert.equal(bound.status, 200);
+
+  const unauthorized = await api(port, 'DELETE', '/sessions/trash', { token: null });
+  assert.equal(unauthorized.status, 401);
+  assert.equal(fake.sessions.has('trash'), true);
+
+  const deleted = await api(port, 'DELETE', '/sessions/trash');
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(deleted.body, {
+    ok: true,
+    session_id: 'trash',
+    deleted_session_ids: ['trash'],
+  });
+  assert.equal(fake.sessions.has('trash'), false);
+  assert.equal(bindingStore.get().default_session_id, 'keep');
+});
+
+test('server: DELETE /sessions/:id refuses running, bound, and missing sessions', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('keep');
+  fake.addSession('busy', { running: true });
+  const { port } = await startServer(t, fake);
+
+  const bound = await api(port, 'PUT', '/binding', { body: { session_id: 'keep' } });
+  assert.equal(bound.status, 200);
+
+  const boundDelete = await api(port, 'DELETE', '/sessions/keep');
+  assert.equal(boundDelete.status, 409);
+  assert.deepEqual(boundDelete.body, { ok: false, error: 'SESSION_BOUND' });
+  assert.equal(fake.sessions.has('keep'), true);
+
+  const busyDelete = await api(port, 'DELETE', '/sessions/busy');
+  assert.equal(busyDelete.status, 409);
+  assert.deepEqual(busyDelete.body, { ok: false, error: 'SESSION_BUSY' });
+  assert.equal(fake.sessions.has('busy'), true);
+
+  const missingDelete = await api(port, 'DELETE', '/sessions/missing');
+  assert.equal(missingDelete.status, 404);
+  assert.deepEqual(missingDelete.body, { ok: false, error: 'SESSION_NOT_FOUND' });
+
+  const badMethod = await api(port, 'GET', '/sessions/busy');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'DELETE');
+});
+
+test('server: DELETE /sessions/:id reports unsupported native deletion without removing the session', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('target');
+  const { port, workspaces } = await startServer(t, fake);
+  Object.defineProperty(workspaces, 'deleteSession', { value: undefined, configurable: true });
+
+  const response = await api(port, 'DELETE', '/sessions/target');
+  assert.equal(response.status, 501);
+  assert.deepEqual(response.body, { ok: false, error: 'SESSION_DELETE_UNSUPPORTED' });
+  assert.equal(fake.sessions.has('target'), true);
+});
+
 test('server: POST /sessions accepts a catalog model and rejects unknown models before creation', async (t) => {
   const fake = new FakeDshController();
   const { port } = await startServer(t, fake);

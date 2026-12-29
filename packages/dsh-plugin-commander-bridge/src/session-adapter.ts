@@ -150,6 +150,12 @@ export interface DshWorkspaceRegistryLike {
   readonly environments?: {
     mainDirectory(id: string): string;
   };
+  /**
+   * Stop, release and erase a stored session (and its owned subagent tree).
+   * Present on newer DSH releases; optional so older hosts still load and can
+   * report SESSION_DELETE_UNSUPPORTED instead of pretending deletion worked.
+   */
+  deleteSession?(sessionId: string): Promise<readonly string[]>;
 }
 
 export interface SessionEventsRequestLike {
@@ -227,6 +233,12 @@ export interface BridgeSetSessionModelResult {
   readonly reasoning_effort: string | null;
 }
 
+export interface BridgeDeleteSessionResult {
+  readonly ok: true;
+  readonly session_id: string;
+  readonly deleted_session_ids: readonly string[];
+}
+
 export interface BridgeWaitResult {
   readonly ok: true;
   readonly session_id: string;
@@ -250,6 +262,20 @@ export class SessionBusyError extends BridgeError {
   constructor(sessionId: string) {
     super('SESSION_BUSY', `Session "${sessionId}" is already running`);
     this.name = 'SessionBusyError';
+  }
+}
+
+export class SessionBoundError extends BridgeError {
+  constructor(sessionId: string) {
+    super('SESSION_BOUND', `Session "${sessionId}" is the current default binding and cannot be deleted`);
+    this.name = 'SessionBoundError';
+  }
+}
+
+export class SessionDeleteUnsupportedError extends BridgeError {
+  constructor(sessionId: string) {
+    super('SESSION_DELETE_UNSUPPORTED', `Session "${sessionId}" cannot be deleted by this DSH runtime`);
+    this.name = 'SessionDeleteUnsupportedError';
   }
 }
 
@@ -282,6 +308,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function errorCode(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
   return typeof error.code === 'string' ? error.code : undefined;
+}
+
+function errorName(error: unknown): string | undefined {
+  if (!isRecord(error)) return undefined;
+  return typeof error.name === 'string' ? error.name : undefined;
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
 }
 
 /**
@@ -381,6 +416,7 @@ export function lastAssistantMessage(records: readonly BridgeHistoryRecordLike[]
 export class BridgeSessionAdapter {
   private readonly active = new Map<string, ActiveTurn>();
   private readonly switchingModels = new Set<string>();
+  private readonly deleting = new Set<string>();
 
   constructor(
     private readonly controller: DshSessionControllerLike,
@@ -390,12 +426,18 @@ export class BridgeSessionAdapter {
   ) {}
 
   isBusy(sessionId: string): boolean {
-    return this.active.has(sessionId) || this.switchingModels.has(sessionId);
+    return this.active.has(sessionId) || this.switchingModels.has(sessionId) || this.deleting.has(sessionId);
+  }
+
+  /** True while a deletion is in flight; binding must not target such a session. */
+  isDeleting(sessionId: string): boolean {
+    return this.deleting.has(sessionId);
   }
 
   dispose(): void {
     this.active.clear();
     this.switchingModels.clear();
+    this.deleting.clear();
   }
 
   /** Desensitized view of DSH's current native model catalog. */
@@ -410,6 +452,28 @@ export class BridgeSessionAdapter {
     if (code === 'session/agent-busy') return new SessionBusyError(sessionId);
     if (code === 'session/title-invalid') return new InvalidTitleError();
     return error;
+  }
+
+  private mapDeleteError(error: unknown, sessionId: string): unknown {
+    if (error instanceof BridgeError) return error;
+    const code = errorCode(error);
+    const name = errorName(error);
+    if (code === 'session/not-found' || name === 'WorkspaceUnknownSessionError') {
+      return new SessionNotFoundError(sessionId);
+    }
+    if (
+      name === 'SessionAlreadyOwnedError' ||
+      name === 'WorkspaceSessionReleaseTimeoutError'
+    ) {
+      return new SessionBusyError(sessionId);
+    }
+    if (
+      name === 'WorkspaceSessionDeleteUnsupportedError' ||
+      name === 'WorkspaceSessionDeleteOriginError'
+    ) {
+      return new SessionDeleteUnsupportedError(sessionId);
+    }
+    return this.mapError(error, sessionId);
   }
 
   async listSessions(signal: AbortSignal = NO_SIGNAL): Promise<readonly SessionListItem[]> {
@@ -645,7 +709,7 @@ export class BridgeSessionAdapter {
     sessionId: string,
     selection: ModelSelectionInput,
   ): Promise<BridgeSetSessionModelResult> {
-    if (this.active.has(sessionId) || this.switchingModels.has(sessionId)) {
+    if (this.isBusy(sessionId)) {
       throw new SessionBusyError(sessionId);
     }
     this.switchingModels.add(sessionId);
@@ -693,12 +757,54 @@ export class BridgeSessionAdapter {
   }
 
   /**
+   * Delete an idle, non-bound session through DSH's native workspace deletion.
+   * The binding guard is supplied by the caller and re-checked after every
+   * await, while the local reservation blocks sends and model switches. Never
+   * reports success unless DSH confirms the root session was removed.
+   */
+  async deleteSession(
+    sessionId: string,
+    assertDeletable: () => void = () => undefined,
+  ): Promise<BridgeDeleteSessionResult> {
+    if (this.isBusy(sessionId)) throw new SessionBusyError(sessionId);
+    this.deleting.add(sessionId);
+    try {
+      try {
+        const state = await this.controller.state({ sessionId }, NO_SIGNAL);
+        if (state.running) throw new SessionBusyError(sessionId);
+      } catch (error: unknown) {
+        throw this.mapError(error, sessionId);
+      }
+      assertDeletable();
+
+      const nativeDelete = this.workspaces.deleteSession;
+      if (typeof nativeDelete !== 'function') throw new SessionDeleteUnsupportedError(sessionId);
+
+      let deleted: unknown;
+      try {
+        deleted = await nativeDelete.call(this.workspaces, sessionId);
+      } catch (error: unknown) {
+        throw this.mapDeleteError(error, sessionId);
+      }
+      if (!isStringArray(deleted) || !deleted.includes(sessionId)) {
+        throw new BridgeError(
+          'SESSION_DELETE_FAILED',
+          `DSH did not confirm deletion of session "${sessionId}"`,
+        );
+      }
+      return { ok: true, session_id: sessionId, deleted_session_ids: deleted };
+    } finally {
+      this.deleting.delete(sessionId);
+    }
+  }
+
+  /**
    * Reserve a turn, record DSH's cursor baseline, and enqueue the prompt.
    * The returned turn_id is the requestId generated here (or supplied by the
    * caller); DSH 0.4.0-rc.2 prompt only returns `{ accepted: true }`.
    */
   async sendPrompt(sessionId: string, prompt: string, requestId?: string): Promise<BridgeSendResult> {
-    if (this.active.has(sessionId) || this.switchingModels.has(sessionId)) {
+    if (this.isBusy(sessionId)) {
       throw new SessionBusyError(sessionId);
     }
 

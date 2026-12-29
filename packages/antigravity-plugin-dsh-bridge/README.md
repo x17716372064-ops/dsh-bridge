@@ -1,6 +1,6 @@
 # antigravity-plugin-dsh-bridge
 
-Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio MCP Server 按项目选择/创建/绑定 DeepSeek Harness 会话、读取 DSH 现有模型目录、为会话选择模型与思考档位、把任务发给指定会话，并由原生后台等待任务在完成后唤醒审查。它是 [`dsh-bridge`](../../README.md) monorepo 的 Antigravity 端；DeepSeek Harness 端位于 `../dsh-plugin-commander-bridge`。
+Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio MCP Server 按项目选择/创建/绑定 DeepSeek Harness 会话、读取 DSH 现有模型目录、为会话选择模型与思考档位（支持跨提供商 `provider` 消歧）、把任务发给指定会话、安全清理空闲且非默认绑定的旧会话，并由原生后台等待任务在完成后唤醒审查。它是 [`dsh-bridge`](../../README.md) monorepo 的 Antigravity 端；DeepSeek Harness 端位于 `../dsh-plugin-commander-bridge`。
 
 ## 内容
 
@@ -11,6 +11,7 @@ Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio 
 | `server/mcp_server.py` | 纯 Python 标准库 MCP Server（零第三方依赖，工具调用并发执行，stdout 写入加锁） |
 | `server/wait_cli.py` | 纯 Python 标准库后台等待 CLI：按 ≤120 秒分段循环等待，单段 `BRIDGE_TIMEOUT` 会在总预算内核对会话后自动续等，直到完成/人工输入/总预算耗尽，只输出脱敏 JSON 摘要 |
 | `skills/dsh-bridge/SKILL.md` | 协同工作流、红队审查与自动返修上限（2 次） |
+| `skills/dsh-bridge/references/model-profiles.md` | 按需读取的九大厂商模型档案：逐型号推理档位、T1/T2/T3 任务选档、缓存防击穿与审查加成 |
 | `tests/` | 单元测试、基于本地 Mock Bridge 的 MCP 端到端测试与 `wait_cli` 分段/超时容错测试 |
 
 ## MCP 工具
@@ -19,13 +20,14 @@ Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio 
 - `dsh_list_workspaces`：聚合已有项目（路径规范化去重）；
 - `dsh_list_sessions(workspace?)`：列出 DSH 会话，可按项目过滤；返回当前模型、推理档位与最近用户任务预览；
 - `dsh_list_models`：读取 DSH 当前真实可用模型目录的脱敏元数据（模型 id/显示名、提供商标识与名称、思考档位列表与默认项）；只读、不读取凭据；
-- `dsh_create_session(workspace, title?, bind=True, model?, reasoning_effort?)`：在指定已有项目内创建会话并设置标题；可从不含目录外模型的现有目录中选模型与思考档位，默认绑定（仅在人类明确授权时使用）；
-- `dsh_set_session_model(session_id?, model, reasoning_effort?)`：为默认绑定的空闲会话或指定空闲会话切换模型与思考档位，绝不发送任务；运行中返回 `SESSION_BUSY`，模型不存在或档位不支持时明确报错；
+- `dsh_create_session(workspace, title?, bind=True, model?, provider?, reasoning_effort?)`：在指定已有项目内创建会话并设置标题；可从不含目录外模型的现有目录中选模型、可选 `provider` 与思考档位，默认绑定（仅在人类明确授权时使用）；
+- `dsh_set_session_model(session_id?, model, provider?, reasoning_effort?)`：为默认绑定的空闲会话或指定空闲会话切换模型、可选 `provider` 与思考档位，绝不发送任务；运行中返回 `SESSION_BUSY`，模型不存在、同名模型无法消歧或档位不支持时明确报错；
+- `dsh_delete_session(session_id)`：永久删除指定的空闲且非当前默认绑定会话（使用 DSH 原生 `workspaceRegistry.deleteSession`，受管子代理树随 DSH 语义清理）；`session_id` 必填且绝不使用默认绑定。运行中返回 `SESSION_BUSY`、当前绑定返回 `SESSION_BOUND`、不存在返回 `SESSION_NOT_FOUND`、运行时无原生删除能力返回 `SESSION_DELETE_UNSUPPORTED`；删除不可撤销，调用前必须确认会话已无用；
 - `dsh_get_binding` / `dsh_bind_session(session_id, workspace?)`：读取/持久化默认绑定；
 - `dsh_send_task(prompt, session_id?, wait=False, timeout_sec=120)`：发送任务；省略 `session_id` 用默认绑定，默认立即返回 `turn_id`，`wait=True` 也只等待一次（最多 120 秒）；
 - `dsh_wait_session(session_id?, timeout_sec=120)`：只继续等待，绝不发送提示词，单次最多 120 秒。
 
-工具返回 JSON 文本。`timed_out: true` 不是错误，应继续等待而不是重发；`input_required: true` 表示 DSH 在等待人工审批，应停下汇报。若发送成功但等待失败，错误结果会带 `send_accepted: true` 与 `turn_id`，提示不要重发；若 `dsh_create_session` 创建成功但设置标题、切换模型或绑定失败，会带 `session_created: true` 与 `session_id`，提示改用 `dsh_set_session_model` / `dsh_bind_session` 或直接使用该会话，不要重复创建。模型相关错误（`MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED`）应先重新调用 `dsh_list_models`；MCP 工具不接受 `provider`，跨提供商同名模型且无法用默认项消歧时需要用户在 DSH 设置面板或 HTTP API 中选择。
+工具返回 JSON 文本。`timed_out: true` 不是错误，应继续等待而不是重发；`input_required: true` 表示 DSH 在等待人工审批，应停下汇报。若发送成功但等待失败，错误结果会带 `send_accepted: true` 与 `turn_id`，提示不要重发；若 `dsh_create_session` 创建成功但设置标题、切换模型或绑定失败，会带 `session_created: true` 与 `session_id`，提示改用 `dsh_set_session_model` / `dsh_bind_session` 或直接使用该会话，不要重复创建。模型相关错误（`MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED`）应先重新调用 `dsh_list_models`；同名模型跨提供商时在 `dsh_create_session` / `dsh_set_session_model` 传返回的 `provider`（`provider` 与 `reasoning_effort` 都需要 `model`）。`dsh_delete_session` 的服务端错误（`SESSION_BUSY` / `SESSION_BOUND` / `SESSION_NOT_FOUND` / `SESSION_DELETE_UNSUPPORTED` 等）原样透传，不复述 Token。
 
 ## 原生后台等待
 
@@ -54,7 +56,7 @@ MCP Server 与 `wait_cli.py` 自动读取 `~/.dsh/commander-bridge.json`，或�
 ## 测试与校验
 
 ```powershell
-python -m unittest discover -s tests -v   # 54 个测试（含模型工具、子进程 MCP 端到端回环、并发与 wait_cli 分段/超时容错）
+python -m unittest discover -s tests -v   # 56 个测试（含模型工具、provider 消歧、会话安全删除、子进程 MCP 端到端回环、并发与 wait_cli 分段/超时容错）
 agy plugin validate .                      # 可选：清单校验
 ```
 

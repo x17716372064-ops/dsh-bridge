@@ -58,4 +58,15 @@ export class FakeWorkspaceRegistry implements DshWorkspaceRegistryLike {
     this.controller?.workspaceDirectories.set(id, normalized);
     return workspace;
   }
+
+  async deleteSession(sessionId: string): Promise<readonly string[]> {
+    const sessions = this.controller?.sessions;
+    if (sessions === undefined || !sessions.has(sessionId)) {
+      const error = new Error(`Unknown session: ${sessionId}`) as Error & { name: string };
+      error.name = 'WorkspaceUnknownSessionError';
+      throw error;
+    }
+    sessions.delete(sessionId);
+    return [sessionId];
+  }
 }

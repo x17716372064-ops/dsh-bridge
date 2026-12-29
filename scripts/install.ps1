@@ -148,6 +148,9 @@ foreach ($requiredPayload in @('cordis.patch.yml', 'client\index.js', 'locale\en
 if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'server\mcp_server.py') -PathType Leaf)) {
     Fail "Antigravity plugin source not found: $AgySource"
 }
+if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'skills\dsh-bridge\references\model-profiles.md') -PathType Leaf)) {
+    Fail 'Antigravity skill reference payload is missing: skills/dsh-bridge/references/model-profiles.md'
+}
 
 if (-not $SkipBuild) {
     $npm = Get-Command 'npm' -ErrorAction SilentlyContinue
