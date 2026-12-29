@@ -13,6 +13,8 @@ import {
 } from '../src/session-adapter.js';
 import { FakeDshController } from './fake-controller.js';
 import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
+import { BridgeModelAdapter } from '../src/model-adapter.js';
+import { ModelNotFoundError, ReasoningEffortNotSupportedError } from '../src/errors.js';
 
 function setup(t: TestContext): {
   fake: FakeDshController;
@@ -21,7 +23,7 @@ function setup(t: TestContext): {
 } {
   const fake = new FakeDshController();
   const workspaces = new FakeWorkspaceRegistry(fake);
-  const adapter = new BridgeSessionAdapter(fake, workspaces);
+  const adapter = new BridgeSessionAdapter(fake, workspaces, new BridgeModelAdapter(fake));
   t.after(() => {
     adapter.dispose();
     fake.dispose();
@@ -46,8 +48,28 @@ test('adapter: listSessions maps DSH summaries to the public shape', async (t) =
   fake.addSession('b', { title: null, updatedAt: 222, running: true });
   const sessions = await adapter.listSessions();
   assert.deepEqual(sessions, [
-    { id: 'a', title: 'Alpha task', workspace: 'C:/alpha', status: 'idle', updated_at: 111 },
-    { id: 'b', title: '', workspace: 'C:/workspace/sample', status: 'running', updated_at: 222 },
+    {
+      id: 'a',
+      title: 'Alpha task',
+      workspace: 'C:/alpha',
+      status: 'idle',
+      updated_at: 111,
+      model: 'model-a',
+      model_provider: 'main',
+      reasoning_effort: null,
+      current_task_preview: '',
+    },
+    {
+      id: 'b',
+      title: '',
+      workspace: 'C:/workspace/sample',
+      status: 'running',
+      updated_at: 222,
+      model: 'model-a',
+      model_provider: 'main',
+      reasoning_effort: null,
+      current_task_preview: '',
+    },
   ]);
 });
 
@@ -77,6 +99,9 @@ test('adapter: createSession without a title leaves the new session title unset'
   assert.equal(result.workspace, 'C:\\work\\plain');
   assert.equal(fake.renameRequests.length, 0);
   assert.equal(fake.session('created-1').title, null);
+  assert.equal(result.model, 'model-a');
+  assert.equal(result.model_provider, 'main');
+  assert.equal(result.reasoning_effort, null);
 });
 
 test('adapter: createSession reports the already-created session when its title is rejected', async (t) => {
@@ -308,4 +333,146 @@ test('adapter: rejects invalid timeout_sec values', async (t) => {
   await assert.rejects(() => adapter.waitForSession('s1', -1), RangeError);
   await assert.rejects(() => adapter.waitForSession('s1', MAX_TIMEOUT_SEC + 1), RangeError);
   await assert.rejects(() => adapter.waitForSession('s1', Number.NaN), RangeError);
+});
+
+test('adapter: listSessions reports selected model, reasoning effort, and newest human task preview', async (t) => {
+  const { fake, adapter } = setup(t);
+  const model = { provider: 'main', model: 'model-a', reasoningEffort: 'low' } as const;
+  fake.addSession('s', { model });
+  fake.seedUserMessage('s', '  first   task  \nsecond line');
+  fake.seedUserMessage('s', 'synthetic prompt', 'automation');
+
+  const [listed] = await adapter.listSessions();
+  assert.equal(listed?.model, 'model-a');
+  assert.equal(listed?.model_provider, 'main');
+  assert.equal(listed?.reasoning_effort, 'low');
+  assert.equal(listed?.current_task_preview, 'first task');
+});
+
+test('adapter: listSessions pages backwards through chronological events for a human task', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('s');
+  fake.seedUserMessage('s', 'older human task');
+  for (let index = 0; index < 101; index += 1) {
+    fake.seedUserMessage('s', `synthetic ${index}`, 'automation');
+  }
+
+  const [listed] = await adapter.listSessions();
+  assert.equal(listed?.current_task_preview, 'older human task');
+});
+
+test('adapter: task preview is single-line and safely truncated', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('s');
+  fake.seedUserMessage('s', `${'x'.repeat(130)}\nsecond line`);
+
+  const [listed] = await adapter.listSessions();
+  assert.equal(listed?.current_task_preview, `${'x'.repeat(119)}…`);
+});
+
+test('adapter: listSessions falls back to exact projections when the summary omits modelSelection', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('s', { model: { provider: 'alt', model: 'model-c', reasoningEffort: 'high' } });
+  const originalList = fake.list.bind(fake);
+  fake.list = async (request, signal) => {
+    const page = await originalList(request, signal);
+    return {
+      items: page.items.map((item) => ({
+        ...item,
+        projections: { values: { title: item.projections?.values?.title } },
+      })),
+    };
+  };
+
+  const [listed] = await adapter.listSessions();
+  assert.equal(listed?.model, 'model-c');
+  assert.equal(listed?.model_provider, 'alt');
+  assert.equal(listed?.reasoning_effort, 'high');
+});
+
+test('adapter: setSessionModel switches an idle session and validates catalog membership', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('s');
+  const changed = await adapter.setSessionModel('s', { model: 'model-a', reasoning_effort: 'low' });
+  assert.deepEqual(changed, {
+    ok: true,
+    session_id: 's',
+    model: 'model-a',
+    model_provider: 'main',
+    reasoning_effort: 'low',
+  });
+  assert.deepEqual(fake.selectModelRequests, [
+    { sessionId: 's', provider: 'main', model: 'model-a', reasoningEffort: 'low' },
+  ]);
+
+  await assert.rejects(
+    () => adapter.setSessionModel('s', { model: 'does-not-exist' }),
+    (error: unknown) => error instanceof ModelNotFoundError && error.code === 'MODEL_NOT_FOUND',
+  );
+  await assert.rejects(
+    () => adapter.setSessionModel('s', { model: 'model-a', reasoning_effort: 'impossible' }),
+    (error: unknown) =>
+      error instanceof ReasoningEffortNotSupportedError && error.code === 'REASONING_EFFORT_NOT_SUPPORTED',
+  );
+  assert.equal(fake.selectModelRequests.length, 1);
+});
+
+test('adapter: setSessionModel refuses a running session before touching the catalog', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('busy', { running: true });
+  await assert.rejects(
+    () => adapter.setSessionModel('busy', { model: 'model-a' }),
+    (error: unknown) => error instanceof SessionBusyError && error.code === 'SESSION_BUSY',
+  );
+  assert.equal(fake.selectModelRequests.length, 0);
+});
+
+test('adapter: createSession applies a validated model and rejects an unknown one before creating', async (t) => {
+  const { fake, adapter } = setup(t);
+  const created = await adapter.createSession('C:/work/model', 'Model task', {
+    model: 'model-a',
+    reasoning_effort: 'low',
+  });
+  assert.equal(created.model, 'model-a');
+  assert.equal(created.model_provider, 'main');
+  assert.equal(created.reasoning_effort, 'low');
+  assert.deepEqual(fake.selectModelRequests, [
+    { sessionId: 'created-1', provider: 'main', model: 'model-a', reasoningEffort: 'low' },
+  ]);
+
+  await assert.rejects(
+    () => adapter.createSession('C:/work/model', 'Should not exist', { model: 'invented-model' }),
+    (error: unknown) => error instanceof ModelNotFoundError && error.code === 'MODEL_NOT_FOUND',
+  );
+  assert.equal(fake.createRequests.length, 1);
+});
+
+test('adapter: a model switch in flight reserves the session against concurrent prompts', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('s');
+  const originalSelect = fake.selectModel.bind(fake);
+  let releaseSelect = (): void => {};
+  let markStarted = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseSelect = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  fake.selectModel = async (request) => {
+    markStarted();
+    await gate;
+    return await originalSelect(request);
+  };
+
+  const pending = adapter.setSessionModel('s', { model: 'model-b' });
+  await started;
+  await assert.rejects(
+    () => adapter.sendPrompt('s', 'must not race the switch'),
+    (error: unknown) => error instanceof SessionBusyError && error.code === 'SESSION_BUSY',
+  );
+  releaseSelect();
+  const result = await pending;
+  assert.equal(result.model, 'model-b');
+  assert.equal(fake.promptRequests.length, 0);
 });

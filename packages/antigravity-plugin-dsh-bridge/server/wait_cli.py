@@ -50,6 +50,9 @@ except ImportError:  # Running as `python server/wait_cli.py`.
 
 
 class WaitClient(Protocol):
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        ...
+
     def wait_session(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
         ...
 
@@ -89,7 +92,31 @@ def wait_for_completion(
             return WaitOutcome(last, 1, segments)
         segment = min(segment_sec, remaining)
         segments += 1
-        last = client.wait_session(session_id, segment)
+        try:
+            last = client.wait_session(session_id, segment)
+        except BridgeRequestError as error:
+            if error.code != "BRIDGE_TIMEOUT":
+                raise
+            # A single long-poll can time out at the HTTP layer while the task is
+            # still healthy. Only swallow it while the overall budget remains,
+            # and only after confirming the session still exists.
+            if clock() >= deadline:
+                raise
+            session = client.get_session(session_id)
+            if session is None:
+                raise BridgeRequestError(
+                    "SESSION_NOT_FOUND",
+                    f"Session '{session_id}' no longer exists; cannot continue waiting.",
+                ) from None
+            status = session.get("status")
+            if status not in {"idle", "running"}:
+                raise BridgeRequestError(
+                    "BRIDGE_PROTOCOL_ERROR",
+                    f"The session list returned an unexpected status for '{session_id}'.",
+                )
+            if clock() >= deadline:
+                raise
+            continue
         if last.get("completed") is True:
             # Completion is only trustworthy when the session is actually idle.
             return WaitOutcome(last, 0 if last.get("status") == "idle" else 1, segments)

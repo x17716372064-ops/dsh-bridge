@@ -1,6 +1,7 @@
 import type {
   BridgeHistoryRecordLike,
   DshSessionControllerLike,
+  SessionProjectionsValueLike,
   SessionEventsPageLike,
   SessionEventsRequestLike,
   SessionListValueLike,
@@ -9,10 +10,17 @@ import type {
   SessionPromptRequestLike,
   SessionRenameRequestLike,
   SessionRenameValueLike,
+  SessionSelectModelRequestLike,
+  SessionSelectModelValueLike,
   SessionStateLike,
   SessionWaitRequestLike,
   SessionWaitValueLike,
 } from '../src/session-adapter.js';
+import type {
+  DshModelCatalogLike,
+  DshModelControllerLike,
+  DshModelSelectionLike,
+} from '../src/model-adapter.js';
 
 export const REMOTE_NOT_FOUND = 'session/not-found';
 export const REMOTE_BUSY = 'session/agent-busy';
@@ -61,6 +69,23 @@ function turnEndRecord(seq: number): BridgeHistoryRecordLike {
   };
 }
 
+function userRecord(seq: number, text: string, sourceKind = 'user'): BridgeHistoryRecordLike {
+  return {
+    type: 'event',
+    event: {
+      type: 'user/message',
+      seq,
+      time: Date.now(),
+      data: {
+        id: `user-${seq}`,
+        role: 'user',
+        source: { kind: sourceKind },
+        content: text === '' ? [] : [{ type: 'text', text }],
+      },
+    },
+  };
+}
+
 export interface FakeSessionOptions {
   readonly title?: string | null;
   readonly cwd?: string;
@@ -68,6 +93,7 @@ export interface FakeSessionOptions {
   readonly updatedAt?: number;
   readonly startDelayMs?: number;
   readonly completeOnPromptWithEmptyTurn?: boolean;
+  readonly model?: DshModelSelectionLike | null;
 }
 
 export interface FakeSession {
@@ -79,6 +105,7 @@ export interface FakeSession {
   running: boolean;
   active: boolean;
   pendingInput: string[];
+  modelSelection: DshModelSelectionLike | null;
   readonly records: BridgeHistoryRecordLike[];
   readonly events: BridgeHistoryRecordLike[];
   readonly startDelayMs: number;
@@ -90,13 +117,42 @@ export interface FakeSession {
  * It mirrors the real wait/observeState contracts: event-driven (no polling),
  * newest-first assistant records after afterSeq, and remote error codes.
  */
-export class FakeDshController implements DshSessionControllerLike {
+export class FakeDshController implements DshSessionControllerLike, DshModelControllerLike {
   readonly sessions = new Map<string, FakeSession>();
   readonly promptRequests: SessionPromptRequestLike[] = [];
   readonly createRequests: SessionCreateRequestLike[] = [];
   readonly renameRequests: SessionRenameRequestLike[] = [];
   readonly waitRequests: SessionWaitRequestLike[] = [];
+  readonly selectModelRequests: SessionSelectModelRequestLike[] = [];
   readonly workspaceDirectories = new Map<string, string>();
+  modelCatalog: DshModelCatalogLike = {
+    default: { provider: 'main', model: 'model-a' },
+    groups: [
+      {
+        id: 'main',
+        name: 'Main Provider',
+        models: [
+          {
+            id: 'model-a',
+            name: 'Alpha',
+            reasoning: {
+              efforts: [
+                { id: 'low', name: 'Low' },
+                { id: 'high', name: 'High' },
+              ],
+              defaultEffort: 'high',
+            },
+          },
+          { id: 'model-b', name: 'Beta' },
+        ],
+      },
+      {
+        id: 'alt',
+        name: 'Alt Provider',
+        models: [{ id: 'model-c', name: 'Gamma' }],
+      },
+    ],
+  };
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly timers = new Set<NodeJS.Timeout>();
   private createdCounter = 0;
@@ -111,6 +167,7 @@ export class FakeDshController implements DshSessionControllerLike {
       running: options.running ?? false,
       active: true,
       pendingInput: [],
+      modelSelection: options.model ?? null,
       records: [],
       events: [],
       startDelayMs: options.startDelayMs ?? 0,
@@ -127,6 +184,15 @@ export class FakeDshController implements DshSessionControllerLike {
     const session = this.require(sessionId);
     session.cursor += 1;
     session.records.push(assistantRecord(session.cursor, text));
+    session.updatedAt += 1;
+    return session.cursor;
+  }
+
+  /** Seed a user-authored task message without starting a turn. */
+  seedUserMessage(sessionId: string, text: string, sourceKind = 'user'): number {
+    const session = this.require(sessionId);
+    session.cursor += 1;
+    session.events.push(userRecord(session.cursor, text, sourceKind));
     session.updatedAt += 1;
     return session.cursor;
   }
@@ -195,9 +261,53 @@ export class FakeDshController implements DshSessionControllerLike {
         running: session.running,
         updatedAt: session.updatedAt,
         cwd: session.cwd,
-        projections: { values: { title: session.title } },
+        projections: {
+          values: {
+            title: session.title,
+            modelSelection: { lastUsed: session.modelSelection, next: session.modelSelection },
+          },
+        },
       })),
     };
+  }
+
+  async projections(
+    request: { readonly sessionId: string },
+    signal: AbortSignal,
+  ): Promise<SessionProjectionsValueLike | null> {
+    throwIfAborted(signal);
+    const session = this.sessions.get(request.sessionId);
+    if (session === undefined) return null;
+    return {
+      kind: 'sequenced',
+      values: {
+        modelSelection: { lastUsed: session.modelSelection, next: session.modelSelection },
+      },
+    };
+  }
+
+  async catalog(): Promise<DshModelCatalogLike> {
+    return this.modelCatalog;
+  }
+
+  async selectModel(request: SessionSelectModelRequestLike): Promise<SessionSelectModelValueLike> {
+    this.selectModelRequests.push(request);
+    const session = this.require(request.sessionId);
+    const model = this.findCatalogModel(request.provider, request.model);
+    if (model === undefined) throw remoteError('session/model-unavailable');
+    if (
+      request.reasoningEffort !== undefined &&
+      !model.reasoning?.efforts.some((effort) => effort.id === request.reasoningEffort)
+    ) {
+      throw remoteError('session/model-unavailable');
+    }
+    session.modelSelection = {
+      provider: request.provider,
+      model: request.model,
+      ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+    };
+    session.updatedAt += 1;
+    return { selected: session.modelSelection };
   }
 
   async state(request: { readonly sessionId: string }, signal: AbortSignal): Promise<SessionStateLike> {
@@ -213,6 +323,13 @@ export class FakeDshController implements DshSessionControllerLike {
     const session = this.require(request.sessionId);
     this.promptRequests.push(request);
     if (session.running) throw remoteError(REMOTE_BUSY);
+
+    const text = request.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n');
+    session.cursor += 1;
+    session.events.push(userRecord(session.cursor, text));
 
     if (session.completeOnPromptWithEmptyTurn) {
       // Simulates a turn that ends without any visible assistant text while the
@@ -292,7 +409,7 @@ export class FakeDshController implements DshSessionControllerLike {
     throwIfAborted(signal);
     const session = this.require(request.address.sessionId);
     const limit = Math.max(1, request.maxMessages ?? 100);
-    let records = [...session.events].sort((left, right) => right.event.seq - left.event.seq);
+    let records = [...session.events].sort((left, right) => left.event.seq - right.event.seq);
     if (request.throughSeq !== undefined) {
       records = records.filter((record) => record.event.seq <= (request.throughSeq ?? 0));
     }
@@ -300,7 +417,7 @@ export class FakeDshController implements DshSessionControllerLike {
       records = records.filter((record) => record.event.seq < (request.beforeSeq ?? 0));
     }
     return {
-      records: records.slice(0, limit),
+      records: records.slice(-limit),
       hasMore: records.length > limit,
       cursor: session.cursor,
     };
@@ -310,6 +427,14 @@ export class FakeDshController implements DshSessionControllerLike {
     const session = this.sessions.get(sessionId);
     if (session === undefined) throw remoteError(REMOTE_NOT_FOUND);
     return session;
+  }
+
+  private findCatalogModel(
+    provider: string,
+    model: string,
+  ): { readonly reasoning?: { readonly efforts: readonly { readonly id: string }[] } } | undefined {
+    const group = this.modelCatalog.groups.find((candidate) => candidate.id === provider);
+    return group?.models.find((candidate) => candidate.id === model);
   }
 
   private snapshot(session: FakeSession): SessionStateLike {

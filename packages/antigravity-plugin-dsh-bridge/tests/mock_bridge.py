@@ -1,8 +1,9 @@
 """Loopback mock of the DSH bridge REST API used by Python tests.
 
 This file is intentionally not named test_*.py so unittest discovery ignores it.
-It validates the Authorization header and exposes the v0.2 bridge routes:
-health, workspaces, sessions (list/filter/create), send, wait, and binding.
+It validates the Authorization header and exposes the v0.3 bridge routes:
+health, models, workspaces, sessions (list/filter/create/set model), send, wait,
+and binding.
 """
 
 from __future__ import annotations
@@ -17,6 +18,31 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 def _workspace_key(value: str) -> str:
     return value.replace("\\", "/").rstrip("/").lower()
+
+
+MODEL_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "model-a",
+        "name": "Alpha",
+        "provider": "main",
+        "provider_name": "Main Provider",
+        "reasoning_efforts": [
+            {"id": "low", "name": "Low"},
+            {"id": "high", "name": "High"},
+        ],
+        "default_reasoning_effort": "high",
+        "is_default": True,
+    },
+    {
+        "id": "model-b",
+        "name": "Beta",
+        "provider": "main",
+        "provider_name": "Main Provider",
+        "reasoning_efforts": [],
+        "default_reasoning_effort": None,
+        "is_default": False,
+    },
+]
 
 
 class _MockHandler(BaseHTTPRequestHandler):
@@ -109,6 +135,10 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "workspace": session["workspace"],
                     "status": "running" if session["running"] else "idle",
                     "updated_at": session["updated_at"],
+                    "model": session.get("model", "model-a"),
+                    "model_provider": session.get("model_provider", "main"),
+                    "reasoning_effort": session.get("reasoning_effort"),
+                    "current_task_preview": self.bridge._preview(session.get("prompt")),
                 }
             )
         return rows
@@ -140,7 +170,19 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     def _handle_get(self, path: str, query: dict[str, str]) -> None:
         if path == "/health":
-            self._send(200, {"ok": True, "version": "0.2.0", "pid": 1234, "uptime_sec": 42})
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "version": "0.3.0",
+                    "pid": 1234,
+                    "port": self.bridge.port,
+                    "uptime_sec": 42,
+                },
+            )
+            return
+        if path == "/models":
+            self._send(200, {"ok": True, "models": MODEL_CATALOG})
             return
         if path == "/workspaces":
             self._send(200, {"ok": True, "workspaces": self._workspaces()})
@@ -172,6 +214,20 @@ class _MockHandler(BaseHTTPRequestHandler):
             if title is not None and (not isinstance(title, str) or not title.strip()):
                 self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
                 return
+            model = body.get("model")
+            reasoning_effort = body.get("reasoning_effort")
+            if model is not None:
+                model_info = self.bridge._find_model(model)
+                if model_info is None:
+                    self._send(404, {"ok": False, "error": "MODEL_NOT_FOUND"})
+                    return
+                effort_ids = {item["id"] for item in model_info["reasoning_efforts"]}
+                if reasoning_effort is not None and reasoning_effort not in effort_ids:
+                    self._send(400, {"ok": False, "error": "REASONING_EFFORT_NOT_SUPPORTED"})
+                    return
+            elif reasoning_effort is not None:
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
             with self.bridge._lock:
                 self.bridge._created_counter += 1
                 session_id = f"created-{self.bridge._created_counter}"
@@ -181,6 +237,9 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "updated_at": 1_700_000_100_000 + self.bridge._created_counter,
                     "prompt": None,
                     "running": False,
+                    "model": "model-a" if model is None else model,
+                    "model_provider": "main",
+                    "reasoning_effort": reasoning_effort,
                 }
                 created = {
                     "ok": True,
@@ -188,6 +247,9 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "title": "" if title is None else title.strip(),
                     "workspace": workspace,
                     "status": "idle",
+                    "model": "model-a" if model is None else model,
+                    "model_provider": "main",
+                    "reasoning_effort": reasoning_effort,
                 }
             if self.bridge.fail_create_title and title is not None:
                 self._send(
@@ -227,6 +289,45 @@ class _MockHandler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "session_id": session_id, "turn_id": turn_id, "status": "running"})
 
     def _handle_put(self, path: str, body: dict[str, Any]) -> None:
+        if path.startswith("/sessions/") and path.endswith("/model"):
+            encoded = path[len("/sessions/") : -len("/model")]
+            session_id = unquote(encoded)
+            session = self.bridge.sessions.get(session_id)
+            if session is None:
+                self._send(404, {"ok": False, "error": "SESSION_NOT_FOUND"})
+                return
+            if session["running"]:
+                self._send(409, {"ok": False, "error": "SESSION_BUSY"})
+                return
+            model = body.get("model")
+            reasoning_effort = body.get("reasoning_effort")
+            if not isinstance(model, str) or not model:
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
+            model_info = self.bridge._find_model(model)
+            if model_info is None:
+                self._send(404, {"ok": False, "error": "MODEL_NOT_FOUND"})
+                return
+            effort_ids = {item["id"] for item in model_info["reasoning_efforts"]}
+            if reasoning_effort is not None and reasoning_effort not in effort_ids:
+                self._send(400, {"ok": False, "error": "REASONING_EFFORT_NOT_SUPPORTED"})
+                return
+            with self.bridge._lock:
+                session["model"] = model
+                session["model_provider"] = model_info["provider"]
+                session["reasoning_effort"] = reasoning_effort
+                session["updated_at"] += 1
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "model": model,
+                    "model_provider": model_info["provider"],
+                    "reasoning_effort": reasoning_effort,
+                },
+            )
+            return
         if path != "/binding":
             self._send(404, {"ok": False, "error": "NOT_FOUND"})
             return
@@ -347,6 +448,23 @@ class MockBridge:
                 "timeouts_before_completion": 1,
             },
         }
+
+    @staticmethod
+    def _find_model(model_id: str) -> dict[str, Any] | None:
+        for model in MODEL_CATALOG:
+            if model["id"] == model_id:
+                return model
+        return None
+
+    @staticmethod
+    def _preview(prompt: Any) -> str:
+        if not isinstance(prompt, str):
+            return ""
+        for line in prompt.splitlines():
+            collapsed = " ".join(line.split())
+            if collapsed:
+                return collapsed[:120] + ("…" if len(collapsed) > 120 else "")
+        return ""
 
     def _record(self, method: str, path: str, query: dict[str, str], body: dict[str, Any] | None) -> None:
         with self._lock:

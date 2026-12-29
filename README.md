@@ -4,6 +4,8 @@
 
 Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单，但默认最多自动返修 **2 次**，仍不通过就停下向人类汇报，严防无限循环。
 
+v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板；会话模型与思考档位严格取自 DSH 当前模型目录；会话列表补充当前模型与最近用户任务预览；后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
+
 > 仅本机回环通信、仅 Bearer Token 鉴权、不读取任何模型 API 凭据文件。适合个人桌面自动化，**不用于公网暴露或多人共享**。
 
 ## 特性
@@ -11,13 +13,16 @@ Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标
 - 📡 纯本地双端：Cordis 插件启动 `127.0.0.1:17890` HTTP API；Antigravity 端是纯 Python 标准库 MCP stdio Server，零第三方依赖。
 - 🔐 默认安全：强随机 256-bit Token；常量时间比对；拒绝任何 `Origin` 头；拒绝非本机 `Host`；Python 客户端禁用系统代理并拒绝 HTTP 重定向。
 - 🗂️ 先选项目再选会话：聚合已有 DSH 项目（Windows 路径规范化去重），按项目过滤会话；可在指定项目内创建带标题的新会话，也可持久化默认项目/会话绑定。
+- 🎛️ DSH 内可视化配置：插件详情「设置」页直接查看桥接监听端口/版本、选择默认项目与会话、在选定项目下新建命名会话；绑定与 `commander-bridge.json` 双向一致，页面与 DOM 永远拿不到 Bearer Token。
+- 🧠 严格基于 DSH 现有模型：`GET /models` 只读 `modelController.catalog()` 并返回脱敏元数据；创建会话可指定模型/思考档位，空闲会话可切换模型，未知模型返回 `MODEL_NOT_FOUND`，运行中会话返回 `409 SESSION_BUSY`。
 - ⏳ 不阻塞 MCP：`dsh_send_task` 默认立即返回 `turn_id`；单次 `dsh_wait_session` 最多 120 秒；长时间等待交给 Antigravity 原生后台任务 `server/wait_cli.py`，完成后再唤醒审查。
+- 🛟 后台等待容错：`wait_cli.py` 单段 `/wait` 偶发 `BRIDGE_TIMEOUT` 时，在总预算未耗尽且会话仍存在的条件下检查状态并自动续等下一段，不把单段超时误报为任务失败。
 - 🧵 不撞车：会话运行中再次 `send` 返回 `409 SESSION_BUSY`；在途等待不轮询、不消耗模型额度。
 - 👀 实时可见：任务直接注入 DeepSeek Harness 会话，桌面 UI 像用户发送一样显示执行过程。
 - ✅ 可靠完成判定：等待基于 DSH 官方 `sessionController` 事件流与游标，不会把上一轮的历史消息误当成本轮回复；超时、等待审批（`input_required`）与真正完成互相区分。
 - 🔁 有限返修：内置 `SKILL.md` 协同纪律与自动返修上限（默认 2 次）。
 - 🧰 Windows 一键脚本：构建、备份、把插件注册为 DSH 本地 bundle 并安全卸载；只维护自己的登记项，不覆盖其他插件配置。
-- 🧪 完整自验：TypeScript 单元测试（51 个）+ Python MCP 单元/端到端回环测试（45 个）+ Windows 安装/卸载脚本测试（87 条断言）；使用本地 Mock Bridge，不需要真实 DSH 会话或真实 Token。
+- 🧪 完整自验：TypeScript 单元测试（74 个）+ Python MCP 单元/端到端回环测试（54 个）+ Windows 安装/卸载脚本测试（92 条断言）；使用本地 Mock Bridge，不需要真实 DSH 会话或真实 Token。
 
 ## 架构
 
@@ -40,14 +45,18 @@ Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标
 ┌──────────────────▼───────────────────┐
 │ dsh-plugin-commander-bridge（Cordis） │
 │ index.ts → server.ts                 │
-│         → session-adapter.ts         │
-│         → config.ts / workspace.ts   │
+│  ├─ session-adapter.ts               │
+│  ├─ model-adapter.ts                 │
+│  ├─ ui-control.ts / remote-service.ts│
+│  └─ config.ts / workspace.ts         │
 │ inject: ['sessionController',         │
-│          'workspaceRegistry']        │
+│  'workspaceRegistry','modelController']│
+│ dsh.client: client/index.js           │
+│  └─ plugins.bundle.settings 设置面板   │
 └──────────────────┬───────────────────┘
-                   │ 官方 Cordis Session Runtime API
+                   │ host 进程内官方服务 + DSH 同源 Remote
 ┌──────────────────▼───────────────────┐
-│ DeepSeek Harness 会话 + 桌面 UI       │
+│ DSH 插件详情「设置」页 + 会话 + 桌面 UI │
 └──────────────────────────────────────┘
 ```
 
@@ -66,16 +75,22 @@ dsh-bridge/
 │   │   ├── tsconfig.json
 │   │   ├── tsconfig.test.json
 │   │   ├── cordis.patch.yml
+│   │   ├── client/index.js                  # dsh.client 设置面板（静态浏览器模块）
 │   │   ├── locale/en.json, locale/zh.json   # DSH 插件列表本地化标题与简介
 │   │   ├── assets/icon.svg                  # DSH 插件列表图标
 │   │   ├── src/
 │   │   │   ├── index.ts                     # Cordis 入口：加载配置、注册 effect、启动回环服务
 │   │   │   ├── server.ts                    # 127.0.0.1 HTTP API + Bearer 鉴权 + 并发保护
 │   │   │   ├── session-adapter.ts           # 封装官方会话枚举/创建/发送/等待完成
+│   │   │   ├── model-adapter.ts             # 读取并校验 DSH 现有模型目录（只读、脱敏）
+│   │   │   ├── ui-control.ts                # 设置面板宿主侧操作（共享同一套适配器）
+│   │   │   ├── remote-service.ts            # 同源 Typert Remote `dshBridge`
+│   │   │   ├── binding-service.ts           # 绑定校验与持久化（HTTP 与面板共用）
+│   │   │   ├── input-validation.ts / errors.ts
 │   │   │   ├── workspace.ts                 # 项目路径规范化、聚合与过滤
 │   │   │   ├── config.ts                    # 配置加载、Token 生成、持久化绑定、安全写入
 │   │   │   └── version.ts
-│   │   └── tests/                           # 鉴权、跨域、409、等待、超时、创建/绑定、项目归一化、元数据等单元测试
+│   │   └── tests/                           # 客户端面板、模型、鉴权、跨域、409、等待、超时、创建/绑定、项目归一化、元数据等单元测试
 │   └── antigravity-plugin-dsh-bridge/       # Antigravity 标准插件
 │       ├── plugin.json                      # 官方合法顶层字段
 │       ├── mcp_config.json                  # 本地 stdio MCP Server 注册
@@ -92,7 +107,7 @@ dsh-bridge/
 
 ## 环境要求
 
-- DeepSeek Harness 桌面版，具备 Cordis profile（desktop）。本插件的类型定义按 **DSH 0.4.0-rc.2 的 `sessionController` 契约**编写；其他版本请先按“兼容性”一节核对。
+- DeepSeek Harness 桌面版，具备 Cordis profile（desktop）。本插件的类型定义按 **DSH 0.4.0-rc.2 的 `sessionController` / `modelController` 契约，以及 `dsh.client` / Typert Remote / slots / locale 客户端接口**编写；其他版本请先按“兼容性”一节核对。
 - Node.js 22+ 与 npm（仅用于构建 TypeScript 插件）。
 - Python 3.10+（MCP Server 只使用标准库）。
 - Antigravity（App / CLI / IDE）支持插件目录与 `mcp_config.json`。
@@ -139,7 +154,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 3. 在备份目录保存原 `package.json`、`cordis.patch.yml`（如存在）以及即将被替换的旧插件目录。
 4. 用原子替换更新 profile `package.json`：把 `dsh-plugin-commander-bridge` 以本地 `file:` 依赖加入 `dependencies`（同盘优先相对路径，跨盘用绝对路径），并把包名加入 `dsh.profile.bundles`；其他依赖、bundle 与字段原样保留。
 5. 若旧版本在 profile 根 `cordis.patch.yml` 留下 `# >>> dsh-bridge managed block >>>` 受管块，只移除该块，其他行原样保留。当前版本由插件包内的 `cordis.patch.yml` 经 DSH bundle 机制加载，不再往 profile 根 patch 新增行，避免重复 `id: dsh-bridge`。
-6. 将构建后的 DSH 插件包（含 `lib`、`locale`、`assets`、`cordis.patch.yml`）复制到 profile 的 `node_modules`，将 Antigravity 插件目录复制到插件目录。
+6. 将构建后的 DSH 插件包（含 `lib`、`client`、`locale`、`assets`、`cordis.patch.yml`）复制到 profile 的 `node_modules`，将 Antigravity 插件目录复制到插件目录。
 7. 写入失败时自动回滚本次修改；不读取、不修改任何凭据文件。
 
 > 若使用官方 **Plugins → Add plugin**（或 `plugin_manager install_bundle`）安装了同名插件，本脚本仅在该依赖已指向当前仓库插件包（可视为重复安装）时才更新登记；非本地 spec 或指向其他位置的本地安装都会在修改文件前中止，不会被覆盖。使用本脚本安装时，不需要也不应该再往 profile 根 `cordis.patch.yml` 手写 `id: dsh-bridge` 行。
@@ -154,6 +169,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
    - `dsh_list_sessions(workspace="<项目 path>")` → 找到指定会话 `id`（同时核对 `title` / `workspace` / `status`）；
    - `dsh_bind_session(session_id="<会话 id>", workspace="<项目 path>")` 持久化绑定；或在用户明确授权时用 `dsh_create_session(workspace="<项目 path>", title="<标题>", bind=true)` 新建并自动绑定；
    - `dsh_send_task(session_id="<会话 id>", prompt="<完整任务单>", wait=false)` → 立即返回 `turn_id`。
+4. 在 DSH 桌面端打开 **插件 → 已安装 → DeepSeek Harness 协同桥 → 设置**，可直接查看桥接监听状态（地址/端口/版本，不展示 Token）、选择默认项目与会话并保存/解除绑定、在选定项目下新建命名会话，以及从 DSH 当前模型目录为会话切换模型与思考档位。面板与 `commander-bridge.json` 共用同一个持久化绑定；运行中会话不能切换模型。
 
 单次 MCP 等待最多 120 秒；不要用 MCP 工具调用硬等一小时。发送后按“原生后台等待”启动 `wait_cli.py`（见下文与 SKILL），由 Antigravity 后台任务在会话完成时自动返回并唤醒审查。`dsh_send_task(wait=true, timeout_sec=120)` 仍可用于短任务，但一次只等待一个不超过 120 秒的区段。DeepSeek Harness 界面会实时显示执行过程。不要让模型自行猜测项目/会话 ID，也不要在归属不确定时更换目标。
 
@@ -228,6 +244,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 - `GET /binding` 读取当前绑定；`PUT /binding` 或 MCP `dsh_bind_session` 校验会话存在并原子持久化；`dsh_create_session(bind=true)` 自动绑定新会话。
 - 绑定是**单机默认目标**，不改变 DSH 会话内容，也不会自动切换正在运行的会话；用户指定别的会话时始终以用户指定为准（可传入 `session_id` 或重新绑定）。
+- 同一绑定也可在 DSH 插件详情「设置」页保存/解除；面板只通过同源 Remote 调用宿主侧 `BridgeControl`，不读取配置文件，也不接收或渲染 Bearer Token。模型与思考档位属于 DSH 会话状态，不写入 `commander-bridge.json`。
 
 ### Antigravity 端（MCP Server）
 
@@ -267,15 +284,19 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /health` | `{ ok: true, version, pid, uptime_sec }` |
+| `GET /models` | `{ ok: true, models: [...] }`，仅返回 DSH 当前真实模型目录的脱敏元数据：`id`、`name`、`provider`、`provider_name`、`reasoning_efforts`、`default_reasoning_effort`、`is_default` |
 | `GET /workspaces` | 聚合已有项目：`{ ok: true, workspaces: [{ path, name, session_count, running_count, last_updated_at }] }`；Windows 路径变体按规范化键去重 |
-| `GET /sessions` | `{ ok: true, sessions: [{ id, title, workspace, status: "idle" \| "running", updated_at }] }`；可加 `?workspace=<项目路径>` 按规范化后的项目路径精确过滤 |
-| `POST /sessions` | 入参 `{ "workspace": "<已有项目目录>", "title"?: "<自定义标题>" }`；在指定项目中创建会话并设置标题，返回 `{ ok: true, session_id, title, workspace, status: "idle" }` |
+| `GET /sessions` | `{ ok: true, sessions: [{ id, title, workspace, status: "idle" \| "running", updated_at, model, model_provider, reasoning_effort, current_task_preview }] }`；可加 `?workspace=<项目路径>` 按规范化后的项目路径精确过滤 |
+| `POST /sessions` | 入参 `{ "workspace": "<已有项目目录>", "title"?: "<自定义标题>", "model"?: "<DSH 模型 id>", "provider"?: "<提供商 id>", "reasoning_effort"?: "<思考档位 id>" }`；在指定项目中创建会话并设置标题/可选模型，返回 `{ ok: true, session_id, title, workspace, status: "idle", model, model_provider, reasoning_effort }` |
+| `PUT /sessions/:id/model` | 入参 `{ "model": "<DSH 模型 id>", "provider"?: "<提供商 id>", "reasoning_effort"?: "<思考档位 id>" }`；仅空闲会话可切换，返回 `{ ok: true, session_id, model, model_provider, reasoning_effort }` |
 | `GET /binding` | 读取持久化默认绑定：`{ ok: true, default_workspace, default_session_id }`（未绑定时为 `null`） |
 | `PUT /binding` | 入参 `{ "session_id": "<id>" \| null, "workspace"?: "<项目路径>" }`；校验会话存在后持久化绑定，返回 `{ ok: true, default_workspace, default_session_id }`；`session_id: null` 表示显式解绑并清除项目 |
 | `POST /sessions/:id/send` | 入参 `{ "prompt": "...", "request_id"?: "..." }`；成功后注入会话并触发执行，返回 `{ ok: true, session_id, turn_id, status: "running" }` |
 | `GET /sessions/:id/wait?timeout_sec=3600` | 阻塞等待会话回到空闲或超时；不发送任何新提示词；`timeout_sec` 默认 3600、最大 86400 |
 
 `GET /sessions?workspace=` 与 `GET /workspaces` 使用同一套路径规范化：Windows 路径统一分隔符、去掉多余/尾随分隔符、盘符大写，比较键忽略大小写；POSIX 路径保留大小写。空 `workspace` 参数返回 `400 INVALID_REQUEST`，不存在的项目只是返回空会话列表。
+
+会话列表中的 `model` / `model_provider` / `reasoning_effort` 优先取 DSH 会话的模型选择投影，读不到时回退到 DSH 目录默认选择，仍不可用则为 `null`；`current_task_preview` 为最近一条人类用户消息的首个非空行，空白折叠为单空格，最多 120 个 Unicode 码点（超出以 `…` 截断），没有用户消息或预览读取失败时为空字符串，且预览读取失败不会让整个列表失败。
 
 `POST /sessions` 语义：
 
@@ -289,6 +310,14 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 - `session_id` 非空时必须存在，否则 `404 SESSION_NOT_FOUND`；传 `workspace` 时必须与该会话所属项目一致，否则 `400 WORKSPACE_MISMATCH`；省略 `workspace` 时由桥接层推导；
 - `session_id: null` 表示显式解绑（此时不允许再传 `workspace`），并把 `default_workspace` 与 `default_session_id` 都写为 `null`；
 - 绑定写入与 Token/端口位于同一个 `commander-bridge.json`，使用原子替换并保留其他字段。
+
+### 模型选择语义（v0.3.0）
+
+- `GET /models` 只调用 DSH `modelController.catalog()`，不读取 `.credentials.yaml` 或任何 API Key；返回的元数据会丢弃模型描述、徽章与目录诊断信息，只保留模型 id/显示名、提供商 id/显示名、思考档位 id/名称/可选描述、默认档位与默认模型标记。
+- 创建/切换会话时，`model` 必须出现在同一份实时 DSH 模型目录中；可选 `provider` 用于区分不同提供商的同名模型，给出时必须匹配。未知模型返回 `404 MODEL_NOT_FOUND`；同名模型跨提供商且未给 `provider` 时返回 `400 MODEL_AMBIGUOUS`；`reasoning_effort` 必须是所选模型 `reasoning_efforts` 中的 id，否则返回 `400 REASONING_EFFORT_NOT_SUPPORTED`。如果传了 `provider` 或 `reasoning_effort` 却没有 `model`，返回 `400 INVALID_REQUEST`。
+- `POST /sessions` 会先校验模型再创建会话；模型无效时不会产生新会话。未传 `model` 时由 DSH 使用默认模型，响应中的模型字段可能反映当前默认选择。
+- `PUT /sessions/:id/model` 只对空闲会话生效：不存在返回 `404 SESSION_NOT_FOUND`；运行中或桥接层有在途轮次返回 `409 SESSION_BUSY`；成功返回 `{ ok: true, session_id, model, model_provider, reasoning_effort }`。切换不会发送新提示词；切换前后会再次核对 DSH 状态，并用本地切换预约关闭并发竞态。
+- MCP 工具 schema 只暴露 `model` / `reasoning_effort`（不含 `provider`）；若 DSH 目录中同一模型 id 出现在多个提供商且无法自动选定唯一默认项，会返回 `MODEL_AMBIGUOUS`，此时应改用 DSH 设置面板或 HTTP 接口显式带 `provider`。
 
 `POST /send` 语义：
 
@@ -310,11 +339,13 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 | 工具 | 参数 | 行为 |
 |---|---|---|
 | `dsh_health` | 无 | 检查本地 bridge 在线与鉴权是否通过。 |
+| `dsh_list_models` | 无 | 返回 DSH 当前真实模型目录的脱敏元数据（模型 id/显示名、提供商、思考档位、默认项等）；只能把返回的 id 用作创建/切换参数。 |
 | `dsh_list_workspaces` | 无 | 聚合已有项目（`path`、`name`、`session_count`、`running_count`、`last_updated_at`），供先选项目。 |
-| `dsh_list_sessions` | `workspace`（可选） | 列出 DSH 会话，可按项目路径精确过滤，供用户选择与绑定。 |
-| `dsh_create_session` | `workspace`（必填）、`title`（可选）、`bind`（默认 `true`） | 在指定项目内创建会话并设置标题；`bind=true` 时自动持久化为默认绑定。仅在用户明确授权时使用。 |
+| `dsh_list_sessions` | `workspace`（可选） | 列出 DSH 会话（含 `model`、`model_provider`、`reasoning_effort` 与最近用户任务预览 `current_task_preview`），可按项目路径精确过滤，供用户选择与绑定。 |
+| `dsh_create_session` | `workspace`（必填）、`title`（可选）、`model`（可选，来自 `dsh_list_models`）、`reasoning_effort`（可选，需匹配所选模型）、`bind`（默认 `true`） | 在指定项目内创建会话并设置标题/可选模型；`bind=true` 时自动持久化为默认绑定。仅在用户明确授权时使用。 |
 | `dsh_get_binding` | 无 | 读取持久化默认绑定。 |
 | `dsh_bind_session` | `session_id`（必填）、`workspace`（可选） | 校验会话存在并持久化默认绑定；省略 `workspace` 时由 bridge 推导项目。 |
+| `dsh_set_session_model` | `session_id`（可选，省略则用默认绑定）、`model`（必填，来自 `dsh_list_models`）、`reasoning_effort`（可选，需匹配所选模型） | 仅对空闲会话切换模型/思考档位，不发送提示词；运行中返回 `SESSION_BUSY`，未知模型返回 `MODEL_NOT_FOUND`。 |
 | `dsh_send_task` | `session_id`（可选，省略则用默认绑定）、`prompt`（必填）、`wait`（默认 `false`）、`timeout_sec`（默认 `120`，最大 `120`） | 发送任务并立即返回 `turn_id`；`wait=true` 也只做一次最多 120 秒的等待。 |
 | `dsh_wait_session` | `session_id`（可选，省略则用默认绑定）、`timeout_sec`（默认 `120`，最大 `120`） | 只继续等待，**绝不发送新提示词**；单次 MCP 调用最多 120 秒。 |
 
@@ -324,6 +355,7 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 
 - `timed_out: true`：轮次尚未完成，**不是失败**；应继续等待（短等待用 `dsh_wait_session`，长时间用后台 `wait_cli.py`），而不是重发任务。
 - `input_required: true`：DSH 在等待桌面端审批/回答；应停下并汇报人类处理，不要绕过或重发。
+- `MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED`：模型或思考档位不在 DSH 当前目录中，或同名模型跨提供商无法唯一确定。先调用 `dsh_list_models` 核对返回的 id 与 `reasoning_efforts`；不要臆造模型 ID，也不要把 MCP 的工具参数当作可自由填写的模型名。
 - `NO_BOUND_SESSION`：省略 `session_id` 且没有可用默认绑定时返回；先 `dsh_list_sessions` + `dsh_bind_session`，或显式传 `session_id`。
 - `dsh_create_session` 创建成功但设置标题或自动绑定失败时，错误结果带 `session_created: true`、`session_id`（以及可用的 `workspace` / `title`），并提示改用 `dsh_bind_session` 完成绑定或直接使用该会话；**不要重复创建**。
 
@@ -338,7 +370,7 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 ```
 
 - 读取同一份 `commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）；`--session` 可省略以使用默认绑定；不会把 Token 放进命令行或输出。
-- 内部按每段最多 120 秒循环调用 `GET /sessions/:id/wait`，直到完成、需要人工输入或总预算耗尽；每段不轮询。
+- 内部按每段最多 120 秒循环调用 `GET /sessions/:id/wait`，直到完成、需要人工输入或总预算耗尽；每段不轮询。单段遇到 HTTP 层 `BRIDGE_TIMEOUT` 且总预算未耗尽时，先检查会话仍存在且状态为 `idle`/`running`，再自动续等下一段，不把单段超时误报为失败；会话消失、状态异常或预算耗尽才按错误退出。
 - 结束时只打印一份脱敏 JSON 摘要（附 `segments` 与 `total_elapsed_sec`）：退出码 `0` = 完成（仍需核对 `completed=true` 且 `status="idle"`）、`1` = 超时/bridge 或协议错误、`2` = `input_required` 需人工审批/回答、`130` = 被中断。
 - 超时或错误时不要重发任务；围绕同一会话继续等待或向人类汇报。
 
@@ -350,6 +382,9 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 | 浏览器跨站调用 | 拒绝任何 `Origin` 头；不返回 CORS 允许头；校验 `Host`。 |
 | 无鉴权/弱鉴权 | 首次启动生成 256-bit 随机 Token；每个请求常量时间比较 `Authorization`；长度不同也做填充比较。 |
 | 凭据泄露到模型或日志 | 从不读取 `.credentials.yaml` 或 API Key；Token 不出现在 HTTP 响应、MCP 文本、stderr 或错误消息中；遥测/调试日志只记录错误类型；服务端响应里的意外 Token 会被 `[REDACTED]`。 |
+| 浏览器端泄露 Token | DSH 设置面板通过同源 Typert Remote `dshBridge` 调用宿主侧操作，客户端只收到状态/模型/会话数据；不接收 Token、监听 URL 或任意 header，不调用回环 HTTP 接口，Token 不进入页面状态或 DOM。 |
+| 伪造模型/读取凭据 | 模型列表只读 `modelController.catalog()` 并脱敏；`model` / `reasoning_effort` 在创建或切换前对照实时目录校验，未知或歧义即拒绝；从不读取 `.credentials.yaml` 或 API Key。 |
+| 模型切换撞车 | 切换前检查 DSH 运行状态与桥接层在途轮次，运行中返回 `409 SESSION_BUSY`；本地切换预约与 active-turn 槽位共同关闭并发竞态。 |
 | 代理/重定向外泄 | 纯 Python 客户端禁用环境代理（`ProxyHandler({})`）并拒绝 HTTP 重定向。 |
 | 并发撞车 | 会话运行中再发送返回 `409 SESSION_BUSY`；桥接层用内存中的 active-turn 槽位防止两个调用方并发注入同一会话。 |
 | 重复施工 | 等待超时只返回运行状态，不自动重发；发送成功但等待失败时带 `send_accepted` 标志，提示用 `dsh_wait_session`。 |
@@ -361,13 +396,13 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 
 ## DeepSeek Harness Cordis API 兼容性
 
-当前实现只依赖 Cordis 服务注入与官方 `sessionController` / `workspaceRegistry` 服务 API，不导入 DSH 私有路径，也不依赖私有包：
+当前实现只依赖 Cordis 服务注入与官方 `sessionController` / `workspaceRegistry` / `modelController` 服务 API，以及 DSH 的客户端扩展接口（`dsh.client` / Typert Remote / slots / locale），不导入 DSH 私有路径，也不依赖私有包：
 
 ```ts
-export const inject = ['sessionController', 'workspaceRegistry'];
+export const inject = ['sessionController', 'workspaceRegistry', 'modelController'];
 ```
 
-运行时用能力检查确认 `sessionController` 具备 `create / rename / list / state / prompt / wait / observeState`，且 `workspaceRegistry.create` 存在；缺少任一服务时插件不会带病启动（真实 DSH 提供这两个服务，测试使用结构兼容的 fake）。使用的契约（按 DSH 0.4.0-rc.2 核实）：
+运行时用能力检查确认 `sessionController` 具备 `create / rename / list / state / prompt / wait / observeState / selectModel`，`workspaceRegistry.create` 与 `modelController.catalog` 存在；缺少任一服务时插件不会带病启动（真实 DSH 提供这些服务，测试使用结构兼容的 fake）。使用的契约（按 DSH 0.4.0-rc.2 核实）：
 
 ```ts
 create({ workspaceId?, cwd?, sessionId?, agentPreset? }):
@@ -383,20 +418,35 @@ wait({ sessionId, timeoutMs?, afterSeq?, maxMessages? }, signal):
 observeState({ sessionId }, signal): AsyncIterable<SessionState>
 events?({ address: { kind: 'session', sessionId }, throughSeq?, maxMessages? }, signal):
   Promise<{ records }>
+selectModel({ sessionId, provider, model, reasoningEffort? }):
+  Promise<{ selected?: { provider?, model?, reasoningEffort? } }>
 
 // workspaceRegistry（用于把新会话挂到项目）
 create(path, title?): Promise<{ id, defaultEnvironmentId?, ... }>
 environments?: { mainDirectory(environmentId): string }
+
+// modelController（DSH 现有模型目录的唯一来源）
+catalog(): Promise<{
+  default?: { provider, model, reasoningEffort? }
+  groups: [{ id, name, models: [{
+    id,
+    name,
+    reasoning?: { efforts: [{ id, name, description? }], defaultEffort? }
+  }] }]
+}>
 ```
 
 其他实现要点：
 
 - DSH `sessionController.create({ cwd })` 只创建会话，不会把会话挂到 Workspace；因此创建流程是 `workspaceRegistry.create(path)` → `sessionController.create({ workspaceId })` → 可选 `rename({ sessionId, title })`。`workspaceRegistry.create` 对已登记目录返回已有项目，对存在但未登记的目录按 DSH 规则首次登记；目录不可访问会映射为 `WORKSPACE_NOT_FOUND`。
 - 插件导出的 `Config` 是原生 Schemastery `z.object({ port, configPath, defaultSessionId })` schema，DSH 配置检查器可以投影这些字段；`defaultSessionId` 只是文件未写入 `default_session_id` 时的回退值。
-- 通过 `ctx.effect(...)` 注册启动逻辑并返回清理函数；卸载/禁用时中止在途等待、关闭监听、清空 active-turn 状态。
+- 通过 `ctx.effect(...)` 注册启动逻辑并返回清理函数；卸载/禁用时中止在途等待、关闭监听、清空 active-turn 状态与模型切换预约。
 - DSH 0.4.0-rc.2 的 `prompt` 只返回 `{ accepted: true }`，所以 `turn_id` 由桥接层在发送时生成/接收 `request_id` 得到，并作为 `requestId` 传给 DSH；后续 `/wait` 的结果会合并回该 `turn_id`。
 - `wait` 是事件驱动阻塞，不使用 `sleep` 轮询；在“提示词刚入队但 agent 仍在维护阶段”的竞态下，桥接层要求看到本轮运行的证据（新的 assistant 记录、观察到 `running`、或基线游标之后的 `turn/end` 事件）才会报告 `completed=true`。
 - `sessionController.rename` 按 DSH 规则规范化标题，规范化后为空会返回 `session/title-invalid`，桥接层映射为 `INVALID_TITLE`。
+- 模型目录只用 `modelController.catalog()` 的 `groups[].models`；`BridgeModelAdapter` 按 `(provider, model)` 定位并校验 `reasoning_effort`，创建/切换最终调用 `sessionController.selectModel({ sessionId, provider, model, reasoningEffort? })`。目录元数据只保留模型/提供商/思考档位等展示字段，模型描述、徽章与目录诊断信息被丢弃；`GET /models`、`dsh_list_models` 与设置面板共用同一适配器。
+- DSH 设置面板通过 `package.json` 的 `dsh.client`（`platform: "web"`、`immediately: true`，并声明依赖 `dsh-api-remotes`、`dsh-client-locale`、`dsh-client-ui-plugin-manager`）与 `exports["./client"]` 加载静态模块 `client/index.js`。模块用 `window.__ModuleLoader__.load({ id, factory })` 注册，工厂内只 `require('react')`；`apply(ctx)` 中用 `ctx.slots.inject('plugins.bundle.settings', ...)` 注册插件详情设置页槽位、`ctx.locale.register('dsh-bridge', { zh, en })` 注册中英文字典，并由 `ctx.effect` 管理生命周期。
+- 宿主侧 `BridgeRemoteService` 以 `@Remote` 注册 Typert Remote 命名空间 `dshBridge`（`getState`、`updateBinding`、`createSession`、`setSessionModel`）；浏览器侧只向该命名空间 `$mount` 带 strict codec 的方法描述符并调用这四个方法。面板经宿主侧 `BridgeControl` 复用 HTTP API 的同一套会话/模型/绑定适配器，不通过回环 HTTP、不接收 Token 或任意 URL/header。
 - 若未来的 DSH 版本改变这些方法签名或返回结构，`session-adapter.ts` 需要同步更新；加载时的能力检查会尽早暴露不兼容。
 
 ## 测试
@@ -409,13 +459,15 @@ npm install
 npm test
 ```
 
-当前覆盖 **51 个**测试（`node:test`）：
+当前覆盖 **74 个**测试（`node:test`）：
 
 - 配置：创建、幂等、端口优先级、自定义路径、非法 JSON/端口/Token、短 Token 轮换、持久化绑定读取/写入/显式解绑、`defaultSessionId` 回退与文件字段保留；
-- 适配器：会话枚举、404/409、发送+等待本轮新回复（不误取旧回复）、超时保持锁、`input_required`、维护阶段竞态、事件 `turn/end`、中止、并发忙；在指定项目中按 `workspaceId` 创建会话并设置标题、无标题创建、目录不可访问的错误映射；
-- HTTP：无 Token/错 Token 401、`Origin` 与非本机 Host 403、404/409、非法超时、405/415/413/400、经 URL 编码的会话 ID、等待被 stop 中止、Token 不回显、会话列表；`/workspaces` 聚合与 Windows 路径去重、`/sessions?workspace=` 过滤、`POST /sessions`、`GET/PUT /binding` 校验与持久化、`WORKSPACE_MISMATCH`；
+- 模型适配器：只暴露脱敏目录、丢弃模型描述/徽章/目录诊断、按 provider 消歧、未知模型/无效思考档位拒绝、目录读取失败不缓存为空列表；
+- 适配器：会话枚举与当前模型/思考档位/最近用户任务预览、404/409、发送+等待本轮新回复（不误取旧回复）、超时保持锁、`input_required`、维护阶段竞态、事件 `turn/end`、中止、并发忙；在指定项目中按 `workspaceId` 创建会话并设置标题、无标题创建、目录不可访问的错误映射；创建带模型、空闲会话切换模型/档位、运行中拒绝切换、模型切换预约与并发提示互斥；
+- HTTP：无 Token/错 Token 401、`Origin` 与非本机 Host 403、404/409、非法超时、405/415/413/400、经 URL 编码的会话 ID、被 stop 中止的等待、Token 不回显、会话列表及模型/任务预览；`/models`、`PUT /sessions/:id/model`、带模型创建会话、非法模型在创建前拒绝、`/workspaces` 聚合与 Windows 路径去重、`/sessions?workspace=` 过滤、`POST /sessions`、`GET/PUT /binding` 校验与持久化、`WORKSPACE_MISMATCH`；
+- 客户端设置面板（`react-test-renderer` + mock DSH slots/locale/remote）：注册 strict Remote 描述符/中英文字典/设置槽位、渲染桥接状态与项目/会话/绑定、只从 DSH 目录渲染模型、新建命名会话并可选模型、空闲会话切换与忙碌禁用、远端错误本地化、Token 不进入渲染结果；
 - 项目模块：Windows/POSIX 路径规范化、聚合计数与最近更新时间、按项目过滤。
-- 元数据：`package.json` 的 `icon` / `locale` / `exports` / `files` 与 bundle patch 结构，并通过 Node 子路径解析服务确认 locale 与 icon 导出可用，保证 DSH 插件列表能读取本地化标题、简介和图标。
+- 元数据：`package.json` 的 `icon` / `locale` / `exports` / `files` / `dsh.client` 与 bundle patch 结构，并通过 Node 子路径解析服务确认 locale、icon 与 `./client` 导出可用，保证 DSH 插件列表与设置面板能加载本地化标题、简介、图标和客户端模块。
 
 ### Python（Antigravity MCP + 回环 E2E）
 
@@ -424,10 +476,10 @@ cd packages/antigravity-plugin-dsh-bridge
 python -m unittest discover -s tests -v
 ```
 
-当前覆盖 **45 个**测试：
+当前覆盖 **54 个**测试：
 
-- 单元：配置加载、路径/环境变量、非回环 host 拒绝、端口/Token 校验、畸形 JSON 不泄露内容；初始化版本协商、8 个工具的目录与参数约束、通知无响应、未知方法/工具错误；超时格式与 Token 脱敏；`wait` 工具参数硬上限 120 秒；`wait_cli` 分段、最终段缩短、停止条件与参数校验；
-- 端到端（子进程 MCP stdio Server + 本地 Mock Bridge）：`initialize` / `notifications/initialized` / `ping` / `tools/list`、8 个工具的成功路径、`wait=false` + `dsh_wait_session`、项目聚合与过滤、创建/绑定/默认绑定发单、创建成功但绑定失败的恢复提示、并发工具调用与 stdout 不交错、超时不是错误、`input_required`、409/404、发送后等待失败带 `send_accepted`、Token 脱敏、配置/鉴权失败、JSON-RPC 错误（-32600/-32601/-32602/-32700）、批量请求、协议错误后连接仍可用、`wait_cli` 后台分段与脱敏。
+- 单元：配置加载、路径/环境变量、非回环 host 拒绝、端口/Token 校验、畸形 JSON 不泄露内容；初始化版本协商、10 个工具的目录与参数约束、通知无响应、未知方法/工具错误；超时格式与 Token 脱敏；模型选择字段约束（`reasoning_effort` 需要 `model`）；`wait` 工具参数硬上限 120 秒；`wait_cli` 分段、最终段缩短、停止条件、参数校验，以及 `BRIDGE_TIMEOUT` 的会话检查/预算耗尽早退/缺口越界；
+- 端到端（子进程 MCP stdio Server + 本地 Mock Bridge）：`initialize` / `notifications/initialized` / `ping` / `tools/list`、10 个工具的成功路径、`wait=false` + `dsh_wait_session`、项目聚合与过滤、创建/绑定/默认绑定发单、创建成功但绑定失败的恢复提示、并发工具调用与 stdout 不交错、超时不是错误、`input_required`、409/404、发送后等待失败带 `send_accepted`、`dsh_list_models` 的脱敏目录、带模型创建/切换绑定会话模型/模型错误、Token 脱敏、配置/鉴权失败、JSON-RPC 错误（-32600/-32601/-32602/-32700）、批量请求、协议错误后连接仍可用、`wait_cli` 后台分段与脱敏。
 
 ### Windows 安装 / 卸载脚本
 
@@ -437,7 +489,7 @@ python -m unittest discover -s tests -v
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\test-install.ps1
 ```
 
-当前覆盖 **87 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、卸载只清理自己的登记并保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
+当前覆盖 **92 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、包含 `client` 的负载复制、`dsh.client` 与 `./client` 导出登记、卸载删除安装目录中的客户端模块并只清理自己的登记，同时保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
 
 ### 插件清单校验（可选）
 
@@ -453,20 +505,23 @@ agy plugin validate .\packages\antigravity-plugin-dsh-bridge
 |---|---|
 | `dsh_health` 返回 `UNAUTHORIZED` / HTTP 401 | 确认 Antigravity 与 DSH 读取同一个 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG` 指向的文件）；如刚轮换 Token，重启 DSH 使其写入新配置。 |
 | HTTP 403 `FORBIDDEN` | 请求带了 `Origin` 头（浏览器/跨站调用），或 `Host` 不是 `127.0.0.1:<port>` / `localhost:<port>`。本桥不开放给浏览器跨域访问，请从 MCP 工具调用。 |
-| `SESSION_BUSY` / 409 | 目标会话已有任务在跑，或桥接层有在途等待。不要重发；先用 `dsh_wait_session`（每次 ≤120 秒）或后台 `wait_cli.py` 等待，仍无法解决就向人类汇报。 |
+| `SESSION_BUSY` / 409 | 目标会话已有任务在跑、桥接层有在途等待，或你正尝试为运行中的会话切换模型。不要重发；先用 `dsh_wait_session`（每次 ≤120 秒）或后台 `wait_cli.py` 等待，仍无法解决就向人类汇报。 |
 | `SESSION_NOT_FOUND` / 404 | 用 `dsh_list_workspaces` + `dsh_list_sessions(workspace=...)` 重新核对项目、会话 ID、标题和工作区；不要猜测或擅自改发到别的会话。 |
 | `WORKSPACE_NOT_FOUND` / 404 | `dsh_list_workspaces` 确认项目路径存在且可访问；创建会话的路径必须在运行 DSH 的机器上真实存在。 |
+| `MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED` | 先调用 `dsh_list_models`，只使用返回的模型 id 与 `reasoning_efforts` 中的档位 id；同名模型跨提供商时优先在 DSH 设置面板或 HTTP 请求中带 `provider`。不要臆造模型或注册不存在的档位。 |
 | `INVALID_TITLE` / 400 | 标题经 DSH 规范化后没有可见字符；换一个包含可见字符的标题，不要用纯空白/不可见字符。若结果同时带 `session_created: true`，新会话已经存在，用其 `session_id` 继续，不要重复创建。 |
 | `NO_BOUND_SESSION` | 省略 `session_id` 但没有默认绑定；先 `dsh_list_sessions` 后用 `dsh_bind_session` 绑定，或在调用中显式传 `session_id`。 |
 | `dsh_create_session` 返回 `session_created: true` 且标题/绑定失败 | 新会话已经存在；用错误里的 `session_id` 调 `dsh_bind_session` 完成绑定或直接使用该会话，**不要再次创建**。 |
 | 工具返回 `timed_out: true` | 任务仍在跑，不是错误。单次 `dsh_wait_session` 最多 120 秒；长时间等待用后台 `wait_cli.py` 循环分段，不要重发。 |
+| 后台 `wait_cli.py` 曾出现单段 `BRIDGE_TIMEOUT` | 总预算未耗尽时会先核对会话仍存在且状态正常，再自动续等下一段；只有会话消失、状态异常或预算耗尽才以错误退出。不要因此重发任务。 |
 | 工具返回 `input_required: true` | DSH 正在等待桌面端审批或回答问题；请人类处理，处理后再继续等待，不要绕过。 |
 | 发送后等待报错且带 `send_accepted: true` | 任务已经被接受；记录 `turn_id`，用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待，不要重发。 |
-| 插件没有启动 / 工具不存在 | 检查 profile `package.json` 的 `dependencies` 是否含 `dsh-plugin-commander-bridge`、`dsh.profile.bundles` 是否含同名项；检查 `node_modules/dsh-plugin-commander-bridge` 是否含 `lib/index.js`、`cordis.patch.yml`、`locale`、`assets/icon.svg`；重启 DSH。旧版本还要确认 profile 根 `cordis.patch.yml` 没有残留的同名未受管行。查看 DSH 日志中是否有 `dsh-bridge failed to start`。 |
+| 插件没有启动 / 工具不存在 | 检查 profile `package.json` 的 `dependencies` 是否含 `dsh-plugin-commander-bridge`、`dsh.profile.bundles` 是否含同名项；检查 `node_modules/dsh-plugin-commander-bridge` 是否含 `lib/index.js`、`client/index.js`、`cordis.patch.yml`、`locale`、`assets/icon.svg`；重启 DSH。旧版本还要确认 profile 根 `cordis.patch.yml` 没有残留的同名未受管行。查看 DSH 日志中是否有 `dsh-bridge failed to start`。 |
+| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.0+ 且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板只在插件详情「设置」页渲染。 |
 | 端口被占用 | 设置插件 `config.port` 或环境变量 `DSH_BRIDGE_PORT`，重启 DSH；确认 `commander-bridge.json` 的 `port` 和 Antigravity 端读取到的配置一致。 |
 | Antigravity 中看不到 `dsh_*` 工具 | 确认插件目录在 `.gemini/config/plugins/dsh-bridge`、MCP 服务器状态为已连接、`python` 在 PATH 中、`mcp_config.json` 的 `${PLUGIN_ROOT}` 能解析到 `server/mcp_server.py`；重新加载 MCP。 |
 | 出现 `[REDACTED]` | 说明服务端响应里意外出现了 Token，已被客户端脱敏。不要追问或复述该值，停止相关操作并向人类汇报。 |
-| DSH 升级后插件不工作 | 对照“DeepSeek Harness Cordis API 兼容性”核对 `sessionController` / `workspaceRegistry` 的方法签名与返回结构；必要时更新 `src/session-adapter.ts` 并重跑测试。 |
+| DSH 升级后插件不工作 | 对照“DeepSeek Harness Cordis API 兼容性”核对 `sessionController` / `workspaceRegistry` / `modelController` 的方法签名与返回结构，以及 `dsh.client` / Remote / slots / locale 契约；必要时更新对应适配器与 `client/index.js` 并重跑测试。 |
 | `npm` / `python` 找不到 | 安装 Node.js 22+ / Python 3.10+ 并加入 PATH；已有构建产物时可使用 `install.ps1 -SkipBuild`。 |
 | `index.ts` 编译失败 | 进入 `packages/dsh-plugin-commander-bridge` 执行 `npm install` 后 `npm run build`，查看 TypeScript 错误。 |
 
@@ -480,13 +535,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1 -RemoveConfig
 ```
 
-卸载脚本只删除自己安装的目录和 profile `package.json` 中的本地 `file:` / `link:` 登记与 bundle 项，并移除旧版受管块；遇到非本地 dependency 安装、未受管的同名 `id: dsh-bridge` 行或不属于本插件的目录会保留并警告，绝不会删除其他插件、其他登记或任何凭据文件。被卸载修改的 `package.json` / `cordis.patch.yml` 会先备份到 `%USERPROFILE%\.dsh\backups\dsh-bridge\uninstall-<timestamp>`。
+卸载脚本只删除自己安装的目录（含 `lib`、`client` 等负载）和 profile `package.json` 中的本地 `file:` / `link:` 登记与 bundle 项，并移除旧版受管块；遇到非本地 dependency 安装、未受管的同名 `id: dsh-bridge` 行或不属于本插件的目录会保留并警告，绝不会删除其他插件、其他登记或任何凭据文件。被卸载修改的 `package.json` / `cordis.patch.yml` 会先备份到 `%USERPROFILE%\.dsh\backups\dsh-bridge\uninstall-<timestamp>`。
 
 ## 设计边界与说明
 
 - 本工具是**单机单用户**的本地协同桥，不是通用远程执行平台；不要把端口或配置暴露到网络。
 - 不会擅自创建新会话，也不会自动切换目标会话；创建仅限人类明确授权、且在选定的已有项目内进行，发送前仍须通过 `dsh_list_workspaces` / `dsh_list_sessions` 核对归属。默认绑定只是单机便捷目标，用户显式指定的 `session_id` 优先。
+- 模型选择只读 DSH 当前真实目录，不内置列表、不允许任意模型 ID；`model` / `reasoning_effort` 在创建或切换前对照目录校验，失败不会悄悄回退。MCP 工具不接受 `provider`，跨提供商同名模型且无法用默认项消歧时会明确返回 `MODEL_AMBIGUOUS`。
+- DSH 设置面板只用于桥接状态、默认绑定、新建命名会话与会话模型/思考档位，不是通用配置编辑器；它不显示 Token，也不通过回环 HTTP 或浏览器存储传递 Token。
 - MCP 工具调用保持轻量：`dsh_send_task` 默认不等待，单次等待类工具最多 120 秒；长时间无人值守等待由 Antigravity 原生后台任务 `wait_cli.py` 分段完成，后台任务结束后再唤醒审查，不占用模型上下文轮询。
+- `wait_cli.py` 的 `BRIDGE_TIMEOUT` 容错只针对 HTTP 层单段超时，且必须具备剩余总预算与会话仍存在两个条件；它不改变完成判定，也不会自动重发任务。
 - 完成判定以 DSH 官方事件/游标证据为准：`completed=true` 且 `status=idle` 才进入审查；`timed_out`、`input_required` 与任何错误都不是完成。
 - 桥接层不替代 Antigravity 的审查责任：施工结果必须由总指挥官基于真实 diff、源码和测试证据做红队审查。
 - `SKILL.md` 的自动返修上限默认 2 次，是人类授权的防死循环护栏；第 2 次返修后仍不通过必须停下汇报，不能擅自继续循环。

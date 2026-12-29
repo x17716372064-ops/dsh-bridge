@@ -271,12 +271,15 @@ function Test-InstallIdempotentAndUninstall {
     Assert-True (-not $patch.Contains('# >>> dsh-bridge managed block >>>')) 'legacy managed markers should be removed'
     Assert-True (-not ($patch -match '(?m)^\s*-\s+id:\s*dsh-bridge\s*$')) 'legacy dsh-bridge row should be removed'
 
-    foreach ($relative in @('package.json', 'cordis.patch.yml', 'lib\index.js', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg', 'README.md')) {
+    foreach ($relative in @('package.json', 'cordis.patch.yml', 'lib\index.js', 'client\index.js', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg', 'README.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "installed DSH payload should include $relative"
     }
     $installedManifest = Read-Json (Join-Path $fixture.Target 'package.json')
     Assert-Equal 'dsh-plugin-commander-bridge' ([string]$installedManifest.name) 'installed package manifest should identify the plugin'
     Assert-Equal './assets/icon.svg' ([string]$installedManifest.icon) 'installed package manifest should keep the icon field'
+    Assert-Equal './client/index.js' ([string]$installedManifest.exports.PSObject.Properties['./client'].Value) 'installed package manifest should expose the client artifact'
+    Assert-Equal 'web' ([string]$installedManifest.dsh.client.platform) 'installed package manifest should declare the web client'
+    Assert-True (@($installedManifest.files) -contains 'client') 'installed package manifest should include the client directory in its files'
     foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\SKILL.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
     }
@@ -309,6 +312,7 @@ function Test-InstallIdempotentAndUninstall {
     Assert-True ($uninstalledPatch.Contains('other-plugin')) 'uninstall should preserve other cordis.patch.yml rows'
     Assert-True (-not ($uninstalledPatch -match '(?m)^\s*-\s+id:\s*dsh-bridge\s*$')) 'uninstall should leave no dsh-bridge patch row'
     Assert-True (-not (Test-Path -LiteralPath $fixture.Target)) 'uninstall should remove the DSH plugin package'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'client\index.js'))) 'uninstall should remove the installed client artifact'
     Assert-True (-not (Test-Path -LiteralPath $fixture.AgyTarget)) 'uninstall should remove the Antigravity plugin directory'
     Assert-True (Test-Path -LiteralPath $fixture.ConfigPath -PathType Leaf) 'uninstall should keep commander-bridge.json by default'
     Assert-Equal $credentialsBefore ([System.IO.File]::ReadAllText($fixture.CredentialsPath)) 'uninstall must not modify credential files'

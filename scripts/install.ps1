@@ -113,6 +113,7 @@ function Copy-DshPayload {
     Copy-Item -LiteralPath (Join-Path $DshSource 'package.json') -Destination (Join-Path $Destination 'package.json') -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'cordis.patch.yml') -Destination (Join-Path $Destination 'cordis.patch.yml') -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'lib') -Destination (Join-Path $Destination 'lib') -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $DshSource 'client') -Destination (Join-Path $Destination 'client') -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'locale') -Destination (Join-Path $Destination 'locale') -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $DshSource 'assets') -Destination (Join-Path $Destination 'assets') -Recurse -Force
     Copy-FileIfExists (Join-Path $DshSource 'README.md') (Join-Path $Destination 'README.md')
@@ -139,7 +140,7 @@ Assert-Profile $ProfileDir
 if (-not (Test-Path -LiteralPath (Join-Path $DshSource 'package.json') -PathType Leaf)) {
     Fail "DSH plugin source not found: $DshSource"
 }
-foreach ($requiredPayload in @('cordis.patch.yml', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg')) {
+foreach ($requiredPayload in @('cordis.patch.yml', 'client\index.js', 'locale\en.json', 'locale\zh.json', 'assets\icon.svg')) {
     if (-not (Test-Path -LiteralPath (Join-Path $DshSource $requiredPayload) -PathType Leaf)) {
         Fail "DSH plugin source is missing required payload: $requiredPayload"
     }

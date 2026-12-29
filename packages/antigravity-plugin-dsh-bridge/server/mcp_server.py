@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 SERVER_NAME = "dsh-bridge"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MIN_TIMEOUT_SEC = 0.1
@@ -273,16 +273,41 @@ class BridgeClient:
     def list_workspaces(self) -> dict[str, Any]:
         return self._request("GET", "/workspaces", timeout=15.0)
 
+    def list_models(self) -> dict[str, Any]:
+        return self._request("GET", "/models", timeout=15.0)
+
     def list_sessions(self, workspace: str | None = None) -> dict[str, Any]:
         path = "/sessions"
         if workspace is not None:
             path += "?" + urllib.parse.urlencode({"workspace": workspace})
         return self._request("GET", path, timeout=15.0)
 
-    def create_session(self, workspace: str, title: str | None = None) -> dict[str, Any]:
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        """Read one session row via the list endpoint, or None when it is gone."""
+        payload = self.list_sessions()
+        sessions = payload.get("sessions")
+        if not isinstance(sessions, list):
+            return None
+        for session in sessions:
+            if isinstance(session, dict) and session.get("id") == session_id:
+                return session
+        return None
+
+    def create_session(
+        self,
+        workspace: str,
+        title: str | None = None,
+        *,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"workspace": workspace}
         if title is not None:
             body["title"] = title
+        if model is not None:
+            body["model"] = model
+            if reasoning_effort is not None:
+                body["reasoning_effort"] = reasoning_effort
         return self._request("POST", "/sessions", body=body, timeout=30.0)
 
     def get_binding(self) -> dict[str, Any]:
@@ -293,6 +318,18 @@ class BridgeClient:
         if workspace is not None:
             body["workspace"] = workspace
         return self._request("PUT", "/binding", body=body, timeout=15.0)
+
+    def set_session_model(
+        self,
+        session_id: str,
+        model: str,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        encoded = urllib.parse.quote(session_id, safe="")
+        body: dict[str, Any] = {"model": model}
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = reasoning_effort
+        return self._request("PUT", f"/sessions/{encoded}/model", body=body, timeout=30.0)
 
     def send_task(self, session_id: str, prompt: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(session_id, safe="")
@@ -342,7 +379,21 @@ TOOLS: list[dict[str, Any]] = [
         "name": "dsh_health",
         "description": (
             "Check whether the local DeepSeek Harness bridge is online and authenticated. "
-            "Returns {ok, version, pid, uptime_sec}. Never exposes the bridge token."
+            "Returns {ok, version, pid, port, uptime_sec}. Never exposes the bridge token."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_list_models",
+        "description": (
+            "List only the models currently configured and available in DeepSeek Harness. "
+            "Returns desensitized metadata: id, name, provider, provider_name, reasoning_efforts, "
+            "default_reasoning_effort, and is_default. Use a returned id (and only a returned reasoning "
+            "effort id) for dsh_create_session or dsh_set_session_model; never invent model ids."
         ),
         "inputSchema": {
             "type": "object",
@@ -353,8 +404,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "dsh_list_sessions",
         "description": (
-            "List DeepSeek Harness sessions (id, title, workspace, status, updated_at), optionally "
-            "filtered to one exact workspace/project. Use dsh_list_workspaces first when choosing a project."
+            "List DeepSeek Harness sessions (id, title, workspace, status, updated_at, model, "
+            "model_provider, reasoning_effort, current_task_preview), optionally filtered to one exact "
+            "workspace/project. Use dsh_list_workspaces first when choosing a project."
         ),
         "inputSchema": {
             "type": "object",
@@ -384,10 +436,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "dsh_create_session",
         "description": (
             "Create a new session inside an existing project directory, optionally with a custom title. "
+            "model must come from dsh_list_models; reasoning_effort requires model and must be a reasoning "
+            "effort that model advertises. "
             "With bind=true (default), persist it as the default session binding. An existing directory "
             "that is not yet registered as a DSH workspace may be registered on first use. If creation "
-            "succeeds but binding fails, the error carries session_created=true and session_id; do not "
-            "create it again, call dsh_bind_session instead."
+            "succeeds but setting the model or binding fails, the error carries session_created=true and "
+            "session_id; do not create it again, call dsh_set_session_model or dsh_bind_session instead."
         ),
         "inputSchema": {
             "type": "object",
@@ -399,6 +453,14 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {
                     "type": "string",
                     "description": "Optional custom session title.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model id from dsh_list_models.",
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort id advertised by the selected model.",
                 },
                 "bind": {
                     "type": "boolean",
@@ -442,6 +504,34 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_set_session_model",
+        "description": (
+            "Switch the model of an idle session, or of the bound default session when session_id is "
+            "omitted. model and reasoning_effort must come from dsh_list_models; reasoning_effort is "
+            "optional. This never sends a prompt. A running session returns SESSION_BUSY and an unknown "
+            "model returns MODEL_NOT_FOUND."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional target session id; omitted means use the bound default session.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Model id from dsh_list_models.",
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort id advertised by the selected model.",
+                },
+            },
+            "required": ["model"],
             "additionalProperties": False,
         },
     },
@@ -540,6 +630,14 @@ def _optional_nonempty_string(arguments: Mapping[str, Any], key: str) -> str | N
     if not isinstance(value, str) or not value.strip():
         raise RpcError(-32602, f'"{key}" must be a non-empty string')
     return value
+
+
+def _model_selection_fields(arguments: Mapping[str, Any], *, required: bool) -> tuple[str | None, str | None]:
+    model = _nonempty_string(arguments, "model") if required else _optional_nonempty_string(arguments, "model")
+    reasoning_effort = _optional_nonempty_string(arguments, "reasoning_effort")
+    if model is None and reasoning_effort is not None:
+        raise RpcError(-32602, '"reasoning_effort" requires "model"')
+    return model, reasoning_effort
 
 
 def _timeout_value(
@@ -664,16 +762,31 @@ def _call_list_sessions(arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _error_result(error.code, error.message, config.token)
 
 
+def _call_list_models() -> dict[str, Any]:
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        return _success_result(client.list_models(), config.token)
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
 def _call_dsh_create_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
     workspace = _nonempty_string(arguments, "workspace")
     title = _optional_nonempty_string(arguments, "title")
+    model, reasoning_effort = _model_selection_fields(arguments, required=False)
     bind = arguments.get("bind", True)
     if not isinstance(bind, bool):
         raise RpcError(-32602, '"bind" must be a boolean')
     config = load_bridge_config()
     client = BridgeClient(config)
     try:
-        created = client.create_session(workspace, title)
+        created = client.create_session(
+            workspace,
+            title,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
         if not bind:
             return _success_result({**created, "bound": False}, config.token)
         session_id = created.get("session_id")
@@ -754,6 +867,23 @@ def _call_dsh_bind_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _error_result(error.code, error.message, config.token)
 
 
+def _call_dsh_set_session_model(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    model, reasoning_effort = _model_selection_fields(arguments, required=True)
+    assert model is not None
+    config = load_bridge_config()
+    client = BridgeClient(config)
+    try:
+        session_id = _resolve_session_argument(arguments, client)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", NO_BOUND_SESSION_MESSAGE, config.token)
+        return _success_result(
+            client.set_session_model(session_id, model, reasoning_effort),
+            config.token,
+        )
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
 def call_tool(name: str, arguments: Any) -> dict[str, Any]:
     """Validate and execute one tool. Protocol errors raise RpcError."""
     if name not in TOOL_NAMES:
@@ -763,6 +893,9 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         if name == "dsh_health":
             _arguments_object(arguments, frozenset())
             return _call_health()
+        if name == "dsh_list_models":
+            _arguments_object(arguments, frozenset())
+            return _call_list_models()
         if name == "dsh_list_workspaces":
             _arguments_object(arguments, frozenset())
             return _call_list_workspaces()
@@ -770,7 +903,10 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
             validated = _arguments_object(arguments, frozenset({"workspace"}))
             return _call_list_sessions(validated)
         if name == "dsh_create_session":
-            validated = _arguments_object(arguments, frozenset({"workspace", "title", "bind"}))
+            validated = _arguments_object(
+                arguments,
+                frozenset({"workspace", "title", "model", "reasoning_effort", "bind"}),
+            )
             return _call_dsh_create_session(validated)
         if name == "dsh_get_binding":
             _arguments_object(arguments, frozenset())
@@ -778,6 +914,12 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         if name == "dsh_bind_session":
             validated = _arguments_object(arguments, frozenset({"session_id", "workspace"}))
             return _call_dsh_bind_session(validated)
+        if name == "dsh_set_session_model":
+            validated = _arguments_object(
+                arguments,
+                frozenset({"session_id", "model", "reasoning_effort"}),
+            )
+            return _call_dsh_set_session_model(validated)
         if name == "dsh_send_task":
             validated = _arguments_object(arguments, frozenset({"session_id", "prompt", "wait", "timeout_sec"}))
             return _call_dsh_send_task(validated)
@@ -811,6 +953,9 @@ def _initialize(params: Any) -> dict[str, Any]:
             "Choose a project with dsh_list_workspaces, then its sessions with "
             "dsh_list_sessions. Bind explicitly with dsh_bind_session or create one with "
             "dsh_create_session(bind=true). Never ask for or print the bridge token. "
+            "Use dsh_list_models for the models currently available in DeepSeek Harness and pass only a "
+            "returned model/reasoning id to dsh_create_session or dsh_set_session_model; never invent "
+            "model ids. Use dsh_set_session_model only for an idle session and never to send a task. "
             "A single dsh_wait_session call is capped at 120 seconds; use wait_cli.py "
             "as a background task for longer work. Check completed/timed_out/input_required "
             "before treating a task as finished, never resend after a timeout, and stop "

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeServer } from '../src/server.js';
 import { BridgeSessionAdapter } from '../src/session-adapter.js';
+import { BridgeModelAdapter } from '../src/model-adapter.js';
 import { FileBindingStore } from '../src/config.js';
 import { FakeDshController } from './fake-controller.js';
 import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
@@ -89,7 +90,7 @@ async function startServer(
   options: { readonly token?: string; readonly maxBodyBytes?: number } = {},
 ): Promise<StartedServer> {
   const workspaces = new FakeWorkspaceRegistry(fake);
-  const adapter = new BridgeSessionAdapter(fake, workspaces);
+  const adapter = new BridgeSessionAdapter(fake, workspaces, new BridgeModelAdapter(fake));
   const directory = mkdtempSync(join(tmpdir(), 'dsh-bridge-server-'));
   const configPath = join(directory, 'commander-bridge.json');
   writeFileSync(
@@ -175,8 +176,28 @@ test('server: GET /sessions lists id, title, workspace, status, updated_at', asy
   assert.equal(response.status, 200);
   assert.equal(response.body.ok, true);
   assert.deepEqual(response.body.sessions, [
-    { id: 'idle', title: 'Idle task', workspace: 'C:/work/one', status: 'idle', updated_at: 123 },
-    { id: 'busy', title: '', workspace: 'C:/workspace/sample', status: 'running', updated_at: 456 },
+    {
+      id: 'idle',
+      title: 'Idle task',
+      workspace: 'C:/work/one',
+      status: 'idle',
+      updated_at: 123,
+      model: 'model-a',
+      model_provider: 'main',
+      reasoning_effort: null,
+      current_task_preview: '',
+    },
+    {
+      id: 'busy',
+      title: '',
+      workspace: 'C:/workspace/sample',
+      status: 'running',
+      updated_at: 456,
+      model: 'model-a',
+      model_provider: 'main',
+      reasoning_effort: null,
+      current_task_preview: '',
+    },
   ]);
   assert.equal(response.raw.includes(TOKEN), false);
 });
@@ -567,7 +588,7 @@ test('server: percent-encoded session ids are decoded exactly once', async (t) =
 test('server: stopping the server aborts pending waits instead of hanging', async () => {
   const fake = new FakeDshController();
   const workspaces = new FakeWorkspaceRegistry(fake);
-  const adapter = new BridgeSessionAdapter(fake, workspaces);
+  const adapter = new BridgeSessionAdapter(fake, workspaces, new BridgeModelAdapter(fake));
   const directory = mkdtempSync(join(tmpdir(), 'dsh-bridge-server-'));
   const configPath = join(directory, 'commander-bridge.json');
   writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 17890, token: TOKEN }), 'utf8');
@@ -607,4 +628,166 @@ test('server: stopping the server aborts pending waits instead of hanging', asyn
     fake.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('server: GET /models returns only sanitized DSH catalog metadata', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake);
+
+  const response = await api(port, 'GET', '/models');
+  assert.equal(response.status, 200);
+  assert.equal(response.body.ok, true);
+  const models = response.body.models;
+  assert.ok(Array.isArray(models));
+  assert.equal(models.length, 3);
+  assert.deepEqual(models[0], {
+    id: 'model-a',
+    name: 'Alpha',
+    provider: 'main',
+    provider_name: 'Main Provider',
+    reasoning_efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'high', name: 'High' },
+    ],
+    default_reasoning_effort: 'high',
+    is_default: true,
+  });
+  assert.equal(response.raw.includes(TOKEN), false);
+  assert.equal(response.raw.includes('description'), false);
+
+  const badMethod = await api(port, 'POST', '/models');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'GET');
+
+  const health = await api(port, 'GET', '/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.port, port);
+});
+
+test('server: PUT /sessions/:id/model switches only idle sessions to catalog models', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('idle');
+  const { port } = await startServer(t, fake);
+
+  const changed = await api(port, 'PUT', '/sessions/idle/model', {
+    body: { model: 'model-a', reasoning_effort: 'low' },
+  });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(changed.body, {
+    ok: true,
+    session_id: 'idle',
+    model: 'model-a',
+    model_provider: 'main',
+    reasoning_effort: 'low',
+  });
+  assert.deepEqual(fake.selectModelRequests, [
+    { sessionId: 'idle', provider: 'main', model: 'model-a', reasoningEffort: 'low' },
+  ]);
+
+  const listed = await api(port, 'GET', '/sessions');
+  assert.deepEqual(listed.body.sessions, [
+    {
+      id: 'idle',
+      title: 'Title idle',
+      workspace: 'C:/workspace/sample',
+      status: 'idle',
+      updated_at: 1_700_000_000_001,
+      model: 'model-a',
+      model_provider: 'main',
+      reasoning_effort: 'low',
+      current_task_preview: '',
+    },
+  ]);
+
+  fake.addSession('busy', { running: true });
+  const busy = await api(port, 'PUT', '/sessions/busy/model', { body: { model: 'model-b' } });
+  assert.equal(busy.status, 409);
+  assert.deepEqual(busy.body, { ok: false, error: 'SESSION_BUSY' });
+
+  const unknownModel = await api(port, 'PUT', '/sessions/idle/model', { body: { model: 'invented' } });
+  assert.equal(unknownModel.status, 404);
+  assert.deepEqual(unknownModel.body, { ok: false, error: 'MODEL_NOT_FOUND' });
+
+  const missing = await api(port, 'PUT', '/sessions/missing/model', { body: { model: 'model-a' } });
+  assert.equal(missing.status, 404);
+  assert.deepEqual(missing.body, { ok: false, error: 'SESSION_NOT_FOUND' });
+
+  const badEffort = await api(port, 'PUT', '/sessions/idle/model', {
+    body: { model: 'model-a', reasoning_effort: 'impossible' },
+  });
+  assert.equal(badEffort.status, 400);
+  assert.deepEqual(badEffort.body, { ok: false, error: 'REASONING_EFFORT_NOT_SUPPORTED' });
+  assert.equal(fake.selectModelRequests.length, 1);
+
+  for (const body of [{}, { model: '' }, { model: 42 }, { reasoning_effort: 'low' }, { model: 'model-a', provider: 5 }]) {
+    const response = await api(port, 'PUT', '/sessions/idle/model', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+
+  const badMethod = await api(port, 'GET', '/sessions/idle/model');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'PUT');
+});
+
+test('server: POST /sessions accepts a catalog model and rejects unknown models before creation', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake);
+
+  const created = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/model', title: 'Model task', model: 'model-a', reasoning_effort: 'low' },
+  });
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.body, {
+    ok: true,
+    session_id: 'created-1',
+    title: 'Model task',
+    workspace: 'C:\\work\\model',
+    status: 'idle',
+    model: 'model-a',
+    model_provider: 'main',
+    reasoning_effort: 'low',
+  });
+  assert.deepEqual(fake.selectModelRequests, [
+    { sessionId: 'created-1', provider: 'main', model: 'model-a', reasoningEffort: 'low' },
+  ]);
+
+  const unknown = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/model', title: 'No session', model: 'invented' },
+  });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(unknown.body, { ok: false, error: 'MODEL_NOT_FOUND' });
+  assert.equal(fake.createRequests.length, 1);
+
+  for (const body of [
+    { workspace: 'C:/work/model', reasoning_effort: 'low' },
+    { workspace: 'C:/work/model', model: '' },
+    { workspace: 'C:/work/model', model: 42 },
+    { workspace: 'C:/work/model', model: 'model-a', provider: 7 },
+  ]) {
+    const response = await api(port, 'POST', '/sessions', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+});
+
+test('server: GET /sessions exposes the newest human task preview after a prompt', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('work');
+  const { port } = await startServer(t, fake);
+
+  const sent = await api(port, 'POST', '/sessions/work/send', {
+    body: { prompt: '  Plan the release   checklist  \nMore detail on the next line' },
+  });
+  assert.equal(sent.status, 200);
+
+  const listed = await api(port, 'GET', '/sessions');
+  const sessions = listed.body.sessions;
+  assert.ok(Array.isArray(sessions));
+  const row = sessions[0];
+  assert.equal(typeof row, 'object');
+  assert.deepEqual(
+    (row as { current_task_preview: string }).current_task_preview,
+    'Plan the release checklist',
+  );
 });

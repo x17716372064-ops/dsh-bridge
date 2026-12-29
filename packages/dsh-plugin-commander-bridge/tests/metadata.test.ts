@@ -12,7 +12,10 @@ interface PackageManifest {
   icon: string;
   exports: Record<string, string>;
   files: string[];
-  dsh: { bundle: { patch: string } };
+  dsh: {
+    bundle: { patch: string };
+    client: { platform: string; immediately: boolean; inject: string[] };
+  };
 }
 
 interface LocaleFile {
@@ -48,10 +51,15 @@ test('metadata: manifest exposes display fields and packable bundle resources', 
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(manifest.exports['./locale/*.json'], './locale/*.json');
   assert.equal(manifest.exports['./icon'], './assets/icon.svg');
+  assert.equal(manifest.exports['./client'], './client/index.js');
   assert.ok(manifest.icon.startsWith('./'), 'icon must be a relative path inside the package');
-  for (const required of ['lib', 'cordis.patch.yml', 'locale', 'assets/icon.svg', 'README.md']) {
+  for (const required of ['lib', 'client', 'cordis.patch.yml', 'locale', 'assets/icon.svg', 'README.md']) {
     assert.ok(manifest.files.includes(required), `package files must include ${required}`);
   }
+  assert.ok(existsSync(join(packageRoot, 'client', 'index.js')), 'client artifact must exist');
+  assert.equal(manifest.dsh.client.platform, 'web');
+  assert.equal(manifest.dsh.client.immediately, true);
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'));
 
   const iconPath = join(packageRoot, manifest.icon);
   assert.ok(existsSync(iconPath), 'icon file must exist');
@@ -102,5 +110,5 @@ test('metadata: version stays in sync between the manifest and health version', 
   const manifest = readJson<PackageManifest>('package.json');
   const versionModule = await import('../src/version.js');
   assert.equal(versionModule.BRIDGE_VERSION, manifest.version);
-  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.version, '0.3.0');
 });

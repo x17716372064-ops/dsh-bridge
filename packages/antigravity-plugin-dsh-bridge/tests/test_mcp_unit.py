@@ -93,10 +93,11 @@ class HelperTests(unittest.TestCase):
     def test_initialize_echoes_supported_version_and_falls_back(self) -> None:
         result = mcp_server._initialize({"protocolVersion": "2025-06-18"})
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.2.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("two automatic repair rounds", result["instructions"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
+        self.assertIn("dsh_list_models", result["instructions"])
         self.assertIn("wait_cli.py", result["instructions"])
 
         fallback = mcp_server._initialize({"protocolVersion": "1999-01-01"})
@@ -110,11 +111,13 @@ class HelperTests(unittest.TestCase):
             [tool["name"] for tool in mcp_server.TOOLS],
             [
                 "dsh_health",
+                "dsh_list_models",
                 "dsh_list_sessions",
                 "dsh_list_workspaces",
                 "dsh_create_session",
                 "dsh_get_binding",
                 "dsh_bind_session",
+                "dsh_set_session_model",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -143,6 +146,20 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(create_schema["required"], ["workspace"])
         self.assertTrue(create_schema["properties"]["bind"]["default"])
         self.assertIn("title", create_schema["properties"])
+        self.assertIn("model", create_schema["properties"])
+        self.assertIn("reasoning_effort", create_schema["properties"])
+        set_model_schema = next(
+            tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_set_session_model"
+        )["inputSchema"]
+        self.assertEqual(set_model_schema["required"], ["model"])
+        self.assertEqual(
+            set(set_model_schema["properties"]),
+            {"session_id", "model", "reasoning_effort"},
+        )
+        self.assertEqual(
+            next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_list_models")["inputSchema"],
+            {"type": "object", "properties": {}, "additionalProperties": False},
+        )
         list_sessions = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_list_sessions")["inputSchema"]
         self.assertIn("workspace", list_sessions["properties"])
         bind_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_bind_session")["inputSchema"]
@@ -170,6 +187,23 @@ class HelperTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(mcp_server.RpcError):
                     mcp_server._optional_nonempty_string({"workspace": value}, "workspace")
+
+    def test_model_selection_fields_require_model_for_reasoning_effort(self) -> None:
+        self.assertEqual(
+            mcp_server._model_selection_fields({"model": "m"}, required=False),
+            ("m", None),
+        )
+        self.assertEqual(
+            mcp_server._model_selection_fields(
+                {"model": "m", "reasoning_effort": "high"},
+                required=False,
+            ),
+            ("m", "high"),
+        )
+        with self.assertRaises(mcp_server.RpcError):
+            mcp_server._model_selection_fields({"reasoning_effort": "high"}, required=False)
+        with self.assertRaises(mcp_server.RpcError):
+            mcp_server._model_selection_fields({}, required=True)
 
     def test_only_tools_call_requests_are_dispatched_to_workers(self) -> None:
         tool_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}

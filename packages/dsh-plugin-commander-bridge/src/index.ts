@@ -1,4 +1,7 @@
+import type { Context } from '@deepseek-ai/cordis';
 import { Config, FileBindingStore, loadOrCreateConfig, type BridgePluginConfig } from './config.js';
+import { BridgeModelAdapter, isDshModelControllerLike } from './model-adapter.js';
+import { BridgeRemoteService } from './remote-service.js';
 import {
   BridgeSessionAdapter,
   isDshSessionControllerLike,
@@ -6,6 +9,8 @@ import {
   type BridgeLogger,
 } from './session-adapter.js';
 import { BridgeServer } from './server.js';
+import { BridgeControl, type BridgeRuntimeStatus } from './ui-control.js';
+import { BRIDGE_VERSION } from './version.js';
 
 export const name = 'dsh-bridge';
 export { Config };
@@ -17,11 +22,12 @@ export { Config };
  * sessions are attached to the chosen project (create({ cwd }) alone does not
  * attach a session to a workspace).
  */
-export const inject = ['sessionController', 'workspaceRegistry'];
+export const inject = ['sessionController', 'workspaceRegistry', 'modelController'];
 
 export interface BridgePluginContext {
   readonly sessionController?: unknown;
   readonly workspaceRegistry?: unknown;
+  readonly modelController?: unknown;
   readonly logger?: BridgeLogger;
   effect(callback: () => (() => void) | void, label?: string): unknown;
 }
@@ -51,37 +57,64 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
       'dsh-bridge requires the DSH workspaceRegistry service (inject: ["sessionController", "workspaceRegistry"])',
     );
   }
+  if (!isDshModelControllerLike(ctx.modelController)) {
+    throw new Error(
+      'dsh-bridge requires the DSH modelController service (inject: ["sessionController", "workspaceRegistry", "modelController"])',
+    );
+  }
   const controller = ctx.sessionController;
   const workspaces = ctx.workspaceRegistry;
+  const modelAdapter = new BridgeModelAdapter(ctx.modelController);
   const settings = loadOrCreateConfig({ config });
+
+  const adapter = new BridgeSessionAdapter(controller, workspaces, modelAdapter, { logger: ctx.logger });
+  const bindingStore = new FileBindingStore({
+    configPath: settings.configPath,
+    fallbackSessionId: settings.defaultSessionId,
+  });
+  const server = new BridgeServer({
+    port: settings.port,
+    token: settings.token,
+    adapter,
+    bindingStore,
+    logger: ctx.logger,
+  });
+  const runtimeStatus: BridgeRuntimeStatus = { listening: false, error: null };
+  const control = new BridgeControl({
+    adapter,
+    bindingStore,
+    port: settings.port,
+    version: BRIDGE_VERSION,
+    status: runtimeStatus,
+  });
+  // `apply` receives the live Cordis Context from DSH. Keep the structural
+  // bridge-facing context narrow for unit tests, and cross to Cordis only at
+  // the point where the Remote service registers itself.
+  new BridgeRemoteService(ctx as unknown as Context, control);
 
   ctx.effect(
     () => {
-      const adapter = new BridgeSessionAdapter(controller, workspaces);
-      const bindingStore = new FileBindingStore({
-        configPath: settings.configPath,
-        fallbackSessionId: settings.defaultSessionId,
-      });
-      const server = new BridgeServer({
-        port: settings.port,
-        token: settings.token,
-        adapter,
-        bindingStore,
-        logger: ctx.logger,
-      });
       let disposed = false;
       void server.start().then(
         () => {
-          if (disposed) void server.stop();
+          if (disposed) {
+            void server.stop();
+            return;
+          }
+          runtimeStatus.listening = true;
+          runtimeStatus.error = null;
         },
         (error: unknown) => {
           if (!disposed) {
+            runtimeStatus.listening = false;
+            runtimeStatus.error = describeError(error);
             ctx.logger?.error?.(`dsh-bridge failed to start on 127.0.0.1:${settings.port}: ${describeError(error)}`);
           }
         },
       );
       return () => {
         disposed = true;
+        runtimeStatus.listening = false;
         adapter.dispose();
         void server.stop();
       };

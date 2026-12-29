@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-commander-bridge",
-  "version": "0.2.0",
-  "description": "Loopback bridge between Antigravity and DeepSeek Harness: browse workspaces, create and bind sessions, send tasks, and wait for completion.",
+  "version": "0.3.0",
+  "description": "Loopback bridge and DSH settings panel between Antigravity and DeepSeek Harness: browse workspaces, bind sessions, select DSH models, send tasks, and wait for completion.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
@@ -12,12 +12,14 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./client/index.js",
     "./icon": "./assets/icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
+    "client",
     "cordis.patch.yml",
     "locale",
     "assets/icon.svg",
@@ -30,6 +32,15 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     }
   },
   "peerDependencies": {
@@ -41,8 +52,13 @@
     }
   },
   "devDependencies": {
+    "@deepseek-ai/cordis": "^4.3.0",
+    "@deepseek-ai/dsh-typert-protocol": "^0.4.0-rc.2",
     "@deepseek-ai/schemastery": "~3.21.0",
     "@types/node": "^22.0.0",
-    "typescript": "^5.6.0"
+    "react": "^19.3.1",
+    "react-test-renderer": "^19.3.1",
+    "typescript": "^5.6.0",
+    "zod": "^4.6.6"
   }
 }

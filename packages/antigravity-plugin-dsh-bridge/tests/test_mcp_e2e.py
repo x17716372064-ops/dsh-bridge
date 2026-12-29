@@ -18,7 +18,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from mock_bridge import MockBridge  # noqa: E402
+from mock_bridge import MODEL_CATALOG, MockBridge  # noqa: E402
 
 SERVER_PATH = TESTS_DIR.parent / "server" / "mcp_server.py"
 
@@ -197,7 +197,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.2.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.0"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
@@ -237,15 +237,16 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.2.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.0"},
             },
         )
         self.assertNotIn("error", response)
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.2.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
+        self.assertIn("dsh_list_models", result["instructions"])
         self.assertIn("wait_cli.py", result["instructions"])
 
         self.mcp.notify("notifications/initialized", {})
@@ -261,11 +262,13 @@ class McpBridgeE2ETests(unittest.TestCase):
             [tool["name"] for tool in tools],
             [
                 "dsh_health",
+                "dsh_list_models",
                 "dsh_list_sessions",
                 "dsh_list_workspaces",
                 "dsh_create_session",
                 "dsh_get_binding",
                 "dsh_bind_session",
+                "dsh_set_session_model",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -285,11 +288,28 @@ class McpBridgeE2ETests(unittest.TestCase):
         wait_schema = next(tool for tool in tools if tool["name"] == "dsh_wait_session")["inputSchema"]
         self.assertNotIn("required", wait_schema)
         self.assertEqual(wait_schema["properties"]["timeout_sec"]["maximum"], 120.0)
+        set_model_schema = next(
+            tool for tool in tools if tool["name"] == "dsh_set_session_model"
+        )["inputSchema"]
+        self.assertEqual(set_model_schema["required"], ["model"])
+        self.assertEqual(
+            set(set_model_schema["properties"]),
+            {"session_id", "model", "reasoning_effort"},
+        )
         self.assertNotIn(self.token, json.dumps(tools, ensure_ascii=False))
 
     def test_03_health(self) -> None:
         payload, text = self._tool_ok("dsh_health")
-        self.assertEqual(payload, {"ok": True, "version": "0.2.0", "pid": 1234, "uptime_sec": 42})
+        self.assertEqual(
+            payload,
+            {
+                "ok": True,
+                "version": "0.3.0",
+                "pid": 1234,
+                "port": self.bridge.port,
+                "uptime_sec": 42,
+            },
+        )
         self.assertNotIn(self.token, text)
         calls = [call for call in self.bridge.calls if call["method"] == "GET" and call["path"] == "/health"]
         self.assertEqual(len(calls), 1)
@@ -301,7 +321,20 @@ class McpBridgeE2ETests(unittest.TestCase):
         self.assertIn("s1", ids)
         self.assertIn("busy", ids)
         for session in payload["sessions"]:
-            self.assertEqual(set(session), {"id", "title", "workspace", "status", "updated_at"})
+            self.assertEqual(
+                set(session),
+                {
+                    "id",
+                    "title",
+                    "workspace",
+                    "status",
+                    "updated_at",
+                    "model",
+                    "model_provider",
+                    "reasoning_effort",
+                    "current_task_preview",
+                },
+            )
             self.assertIn(session["status"], {"idle", "running"})
         self.assertNotIn(self.token, text)
 
@@ -457,11 +490,13 @@ class McpBridgeE2ETests(unittest.TestCase):
             [tool["name"] for tool in batch[1]["result"]["tools"]],
             [
                 "dsh_health",
+                "dsh_list_models",
                 "dsh_list_sessions",
                 "dsh_list_workspaces",
                 "dsh_create_session",
                 "dsh_get_binding",
                 "dsh_bind_session",
+                "dsh_set_session_model",
                 "dsh_send_task",
                 "dsh_wait_session",
             ],
@@ -793,6 +828,160 @@ class McpBridgeE2ETests(unittest.TestCase):
         bound, _ = self._tool_ok("dsh_bind_session", {"session_id": session_id})
         self.assertEqual(bound["default_session_id"], session_id)
         self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+
+    def test_23_list_models_returns_only_bridge_catalog_metadata(self) -> None:
+        payload, text = self._tool_ok("dsh_list_models")
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["models"], MODEL_CATALOG)
+        self.assertEqual([model["id"] for model in payload["models"]], ["model-a", "model-b"])
+        for model in payload["models"]:
+            self.assertEqual(
+                set(model),
+                {
+                    "id",
+                    "name",
+                    "provider",
+                    "provider_name",
+                    "reasoning_efforts",
+                    "default_reasoning_effort",
+                    "is_default",
+                },
+            )
+        self.assertNotIn(self.token, text)
+        model_calls = [
+            call for call in self.bridge.calls if call["method"] == "GET" and call["path"] == "/models"
+        ]
+        self.assertEqual(len(model_calls), 1)
+
+    def test_24_create_with_model_and_switch_bound_session_model(self) -> None:
+        created, created_text = self._tool_ok(
+            "dsh_create_session",
+            {
+                "workspace": "C:/workspace/model-project",
+                "title": "Model selection session",
+                "model": "model-a",
+                "reasoning_effort": "high",
+                "bind": False,
+            },
+        )
+        self.assertEqual(created["model"], "model-a")
+        self.assertEqual(created["model_provider"], "main")
+        self.assertEqual(created["reasoning_effort"], "high")
+        self.assertEqual(created["status"], "idle")
+        self.assertIs(created["bound"], False)
+        self.assertNotIn(self.token, created_text)
+        session_id = created["session_id"]
+        self.assertEqual(self.bridge.sessions[session_id]["model"], "model-a")
+        self.assertEqual(self.bridge.sessions[session_id]["reasoning_effort"], "high")
+        create_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "POST" and call["path"] == "/sessions"
+        ]
+        self.assertEqual(create_calls[-1]["body"]["model"], "model-a")
+        self.assertEqual(create_calls[-1]["body"]["reasoning_effort"], "high")
+
+        bound, _ = self._tool_ok("dsh_bind_session", {"session_id": session_id})
+        self.assertEqual(bound["default_session_id"], session_id)
+        switched, switched_text = self._tool_ok(
+            "dsh_set_session_model",
+            {"model": "model-b"},
+        )
+        self.assertEqual(switched["ok"], True)
+        self.assertEqual(switched["session_id"], session_id)
+        self.assertEqual(switched["model"], "model-b")
+        self.assertEqual(switched["reasoning_effort"], None)
+        self.assertNotIn(self.token, switched_text)
+        self.assertEqual(self.bridge.sessions[session_id]["model"], "model-b")
+        put_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "PUT" and call["path"] == f"/sessions/{session_id}/model"
+        ]
+        self.assertEqual(len(put_calls), 1)
+        self.assertEqual(put_calls[0]["body"], {"model": "model-b"})
+
+        explicit, _ = self._tool_ok(
+            "dsh_set_session_model",
+            {"session_id": session_id, "model": "model-a", "reasoning_effort": "low"},
+        )
+        self.assertEqual(explicit["model"], "model-a")
+        self.assertEqual(explicit["reasoning_effort"], "low")
+        self.assertEqual(self.bridge.sessions[session_id]["reasoning_effort"], "low")
+        self.bridge._binding = {"default_workspace": None, "default_session_id": None}
+
+        listed, _ = self._tool_ok("dsh_list_sessions", {"workspace": "C:/workspace/model-project"})
+        row = next(item for item in listed["sessions"] if item["id"] == session_id)
+        self.assertEqual(row["model"], "model-a")
+        self.assertEqual(row["model_provider"], "main")
+        self.assertEqual(row["reasoning_effort"], "low")
+        self.assertEqual(row["current_task_preview"], "")
+
+        all_sessions, _ = self._tool_ok("dsh_list_sessions")
+        s1_row = next(item for item in all_sessions["sessions"] if item["id"] == "s1")
+        self.assertEqual(s1_row["current_task_preview"], "请实现功能甲")
+
+    def test_25_model_errors_and_argument_validation(self) -> None:
+        busy, busy_text = self._tool_error(
+            "dsh_set_session_model",
+            {"session_id": "busy", "model": "model-a"},
+        )
+        self.assertEqual(busy["error"], "SESSION_BUSY")
+        self.assertIn("HTTP 409", busy["message"])
+        self.assertNotIn(self.token, busy_text)
+        self.assertIsNone(self.bridge.sessions["busy"].get("model"))
+
+        missing_model, missing_model_text = self._tool_error(
+            "dsh_set_session_model",
+            {"session_id": "s1", "model": "does-not-exist"},
+        )
+        self.assertEqual(missing_model["error"], "MODEL_NOT_FOUND")
+        self.assertIn("HTTP 404", missing_model["message"])
+        self.assertNotIn(self.token, missing_model_text)
+
+        missing_session, _ = self._tool_error(
+            "dsh_set_session_model",
+            {"session_id": "does-not-exist", "model": "model-a"},
+        )
+        self.assertEqual(missing_session["error"], "SESSION_NOT_FOUND")
+
+        unsupported_effort, _ = self._tool_error(
+            "dsh_set_session_model",
+            {"session_id": "s1", "model": "model-b", "reasoning_effort": "high"},
+        )
+        self.assertEqual(unsupported_effort["error"], "REASONING_EFFORT_NOT_SUPPORTED")
+        self.assertIn("HTTP 400", unsupported_effort["message"])
+
+        created_before = self.bridge._created_counter
+        unknown_create, unknown_create_text = self._tool_error(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/unknown-model", "model": "does-not-exist"},
+        )
+        self.assertEqual(unknown_create["error"], "MODEL_NOT_FOUND")
+        self.assertNotIn(self.token, unknown_create_text)
+        self.assertEqual(self.bridge._created_counter, created_before)
+
+        effort_without_model = self.mcp.call_tool(
+            "dsh_create_session",
+            {"workspace": "C:/workspace/unknown-model", "reasoning_effort": "high"},
+        )
+        self.assertEqual(effort_without_model["error"]["code"], -32602)
+        missing_required_model = self.mcp.call_tool(
+            "dsh_set_session_model",
+            {"session_id": "s1"},
+        )
+        self.assertEqual(missing_required_model["error"]["code"], -32602)
+
+        invalid_effort_create, _ = self._tool_error(
+            "dsh_create_session",
+            {
+                "workspace": "C:/workspace/unknown-model",
+                "model": "model-b",
+                "reasoning_effort": "high",
+            },
+        )
+        self.assertEqual(invalid_effort_create["error"], "REASONING_EFFORT_NOT_SUPPORTED")
+        self.assertEqual(self.bridge._created_counter, created_before)
 
 
 if __name__ == "__main__":

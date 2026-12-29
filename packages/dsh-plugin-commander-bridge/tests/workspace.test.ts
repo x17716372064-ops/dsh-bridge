@@ -16,6 +16,10 @@ function session(overrides: Partial<SessionListItem> & Pick<SessionListItem, 'id
     workspace: overrides.workspace ?? 'C:/workspace/sample',
     status: overrides.status ?? 'idle',
     updated_at: overrides.updated_at ?? 1,
+    model: overrides.model ?? null,
+    model_provider: overrides.model_provider ?? null,
+    reasoning_effort: overrides.reasoning_effort ?? null,
+    current_task_preview: overrides.current_task_preview ?? '',
   };
 }
 

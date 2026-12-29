@@ -24,16 +24,36 @@ class _Clock:
 
 
 class _FakeWaitClient:
-    def __init__(self, clock: _Clock, responses: list[dict[str, Any]], advance: float = 0.0) -> None:
+    def __init__(
+        self,
+        clock: _Clock,
+        responses: list[dict[str, Any] | wait_cli.BridgeRequestError],
+        advance: float = 0.0,
+        *,
+        session_present: bool = True,
+        session_status: str = "running",
+    ) -> None:
         self.clock = clock
         self.responses = responses
         self.advance = advance
+        self.session_present = session_present
+        self.session_status = session_status
         self.calls: list[tuple[str, float]] = []
+        self.session_queries: list[str] = []
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        self.session_queries.append(session_id)
+        if not self.session_present:
+            return None
+        return {"id": session_id, "status": self.session_status}
 
     def wait_session(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
         self.calls.append((session_id, timeout_sec))
         self.clock.now += self.advance
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, wait_cli.BridgeRequestError):
+            raise response
+        return response
 
 
 class WaitForCompletionTests(unittest.TestCase):
@@ -120,6 +140,84 @@ class WaitForCompletionTests(unittest.TestCase):
         args = parser.parse_args([])
         self.assertIsNone(args.session)
         self.assertEqual(args.timeout, 3600.0)
+
+    def test_bridge_timeout_checks_session_and_continues(self) -> None:
+        for status in ("running", "idle"):
+            with self.subTest(status=status):
+                clock = _Clock()
+                client = _FakeWaitClient(
+                    clock,
+                    [
+                        wait_cli.BridgeRequestError("BRIDGE_TIMEOUT", "one long poll timed out"),
+                        {
+                            "ok": True,
+                            "session_id": "s",
+                            "status": "idle",
+                            "completed": True,
+                            "last_assistant_message": "done",
+                        },
+                    ],
+                    advance=15.0,
+                    session_status=status,
+                )
+                outcome = wait_cli.wait_for_completion(client, "s", 3600.0, clock=clock)
+                self.assertEqual(outcome.exit_code, 0)
+                self.assertEqual(outcome.segments, 2)
+                self.assertEqual(outcome.payload["last_assistant_message"], "done")
+                self.assertEqual(len(client.calls), 2)
+                self.assertEqual(client.session_queries, ["s"])
+
+    def test_bridge_timeout_when_budget_is_exhausted_is_not_hidden(self) -> None:
+        clock = _Clock()
+        client = _FakeWaitClient(
+            clock,
+            [wait_cli.BridgeRequestError("BRIDGE_TIMEOUT", "timed out")],
+            advance=150.0,
+        )
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            wait_cli.wait_for_completion(client, "s", 100.0, clock=clock)
+        self.assertEqual(caught.exception.code, "BRIDGE_TIMEOUT")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.session_queries, [])
+
+    def test_bridge_timeout_for_missing_session_is_not_retried(self) -> None:
+        clock = _Clock()
+        client = _FakeWaitClient(
+            clock,
+            [wait_cli.BridgeRequestError("BRIDGE_TIMEOUT", "timed out")],
+            advance=10.0,
+            session_present=False,
+        )
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            wait_cli.wait_for_completion(client, "s", 3600.0, clock=clock)
+        self.assertEqual(caught.exception.code, "SESSION_NOT_FOUND")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.session_queries, ["s"])
+
+    def test_other_bridge_errors_are_not_swallowed(self) -> None:
+        clock = _Clock()
+        client = _FakeWaitClient(
+            clock,
+            [wait_cli.BridgeRequestError("TEMPORARY_FAILURE", "temporary failure")],
+        )
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            wait_cli.wait_for_completion(client, "s", 3600.0, clock=clock)
+        self.assertEqual(caught.exception.code, "TEMPORARY_FAILURE")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.session_queries, [])
+
+    def test_unexpected_session_status_after_timeout_is_not_retried(self) -> None:
+        clock = _Clock()
+        client = _FakeWaitClient(
+            clock,
+            [wait_cli.BridgeRequestError("BRIDGE_TIMEOUT", "timed out")],
+            advance=10.0,
+            session_status="unknown",
+        )
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            wait_cli.wait_for_completion(client, "s", 3600.0, clock=clock)
+        self.assertEqual(caught.exception.code, "BRIDGE_PROTOCOL_ERROR")
+        self.assertEqual(len(client.calls), 1)
 
 
 if __name__ == "__main__":

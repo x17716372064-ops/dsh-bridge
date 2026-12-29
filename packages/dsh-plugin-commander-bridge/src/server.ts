@@ -1,6 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import {
+  InvalidRequestError,
+  ModelAmbiguousError,
+  ModelNotFoundError,
+  ReasoningEffortNotSupportedError,
+} from './errors.js';
+import { updateBridgeBinding, WorkspaceMismatchError } from './binding-service.js';
+import {
+  parseCreateSessionBody,
+  parseRequiredModelSelection,
+  type CreateSessionInput,
+} from './input-validation.js';
+import type { ModelSelectionInput } from './model-adapter.js';
+import {
   BridgeError,
   InvalidTitleError,
   MAX_TIMEOUT_SEC,
@@ -12,7 +25,7 @@ import {
 } from './session-adapter.js';
 import type { BindingStore } from './config.js';
 import { BRIDGE_VERSION } from './version.js';
-import { aggregateWorkspaces, filterSessionsByWorkspace, normalizeWorkspacePath, sameWorkspace } from './workspace.js';
+import { aggregateWorkspaces, filterSessionsByWorkspace } from './workspace.js';
 
 export const DEFAULT_WAIT_TIMEOUT_SEC = 3600;
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
@@ -32,16 +45,6 @@ export interface BridgeServerOptions {
 interface ParsedSendBody {
   readonly prompt: string;
   readonly requestId?: string;
-}
-
-interface ParsedCreateSessionBody {
-  readonly workspace: string;
-  readonly title?: string;
-}
-
-interface ParsedBindingBody {
-  readonly sessionId: string | null;
-  readonly workspace?: string;
 }
 
 class HttpError extends Error {
@@ -99,48 +102,6 @@ function parseSendBody(body: unknown): ParsedSendBody {
     throw new HttpError(400, 'INVALID_REQUEST', '"request_id" must be a non-empty string of at most 128 characters');
   }
   return { prompt, requestId };
-}
-
-function parseCreateSessionBody(body: unknown): ParsedCreateSessionBody {
-  if (!isRecord(body)) throw new HttpError(400, 'INVALID_REQUEST', 'Request body must be a JSON object');
-  const workspace = body.workspace;
-  if (typeof workspace !== 'string' || workspace.trim() === '') {
-    throw new HttpError(400, 'INVALID_REQUEST', '"workspace" must be a non-empty string');
-  }
-  const title = body.title;
-  if (title === undefined) return { workspace };
-  if (typeof title !== 'string' || title.trim() === '') {
-    throw new HttpError(400, 'INVALID_REQUEST', '"title" must be a non-empty string when provided');
-  }
-  return { workspace, title };
-}
-
-function parseBindingBody(body: unknown): ParsedBindingBody {
-  if (!isRecord(body)) throw new HttpError(400, 'INVALID_REQUEST', 'Request body must be a JSON object');
-  if (!('session_id' in body)) {
-    throw new HttpError(400, 'INVALID_REQUEST', '"session_id" is required (a non-empty string or null)');
-  }
-  const rawSessionId = body.session_id;
-  const rawWorkspace = body.workspace;
-  if (
-    rawWorkspace !== undefined &&
-    rawWorkspace !== null &&
-    (typeof rawWorkspace !== 'string' || rawWorkspace.trim() === '')
-  ) {
-    throw new HttpError(400, 'INVALID_REQUEST', '"workspace" must be a non-empty string when provided');
-  }
-  if (rawSessionId === null) {
-    if (rawWorkspace !== undefined && rawWorkspace !== null) {
-      throw new HttpError(400, 'INVALID_REQUEST', '"workspace" requires a non-empty "session_id"');
-    }
-    return { sessionId: null };
-  }
-  if (typeof rawSessionId !== 'string' || rawSessionId.trim() === '') {
-    throw new HttpError(400, 'INVALID_REQUEST', '"session_id" must be a non-empty string or null');
-  }
-  const sessionId = rawSessionId.trim();
-  if (rawWorkspace === undefined || rawWorkspace === null) return { sessionId };
-  return { sessionId, workspace: rawWorkspace };
 }
 
 function parseTimeoutSec(raw: string | null): number {
@@ -353,8 +314,18 @@ export class BridgeServer {
           ok: true,
           version: this.version,
           pid: process.pid,
+          port: this.boundPort,
           uptime_sec: Math.max(0, Math.round(process.uptime())),
         });
+        return;
+      }
+
+      if (pathname === '/models') {
+        if (method !== 'GET') {
+          this.methodNotAllowed(response, 'GET');
+          return;
+        }
+        this.sendJson(response, 200, { ok: true, models: await this.adapter.listModels() });
         return;
       }
 
@@ -374,7 +345,7 @@ export class BridgeServer {
         }
         if (method === 'POST') {
           const body = parseCreateSessionBody(await this.readJsonBody(request));
-          const result = await this.adapter.createSession(body.workspace, body.title);
+          const result = await this.adapter.createSession(body.workspace, body.title, body.selection);
           this.sendJson(response, 200, result);
           return;
         }
@@ -400,11 +371,27 @@ export class BridgeServer {
           return;
         }
         if (method === 'PUT') {
-          const body = parseBindingBody(await this.readJsonBody(request));
-          this.sendJson(response, 200, await this.updateBinding(body));
+          const binding = await updateBridgeBinding(
+            this.adapter,
+            this.bindingStore,
+            await this.readJsonBody(request),
+          );
+          this.sendJson(response, 200, { ok: true, ...binding });
           return;
         }
         this.methodNotAllowed(response, 'GET, PUT');
+        return;
+      }
+
+      const modelMatch = /^\/sessions\/([^/]+)\/model$/.exec(pathname);
+      if (modelMatch !== null) {
+        if (method !== 'PUT') {
+          this.methodNotAllowed(response, 'PUT');
+          return;
+        }
+        const sessionId = decodeSessionId(modelMatch[1]);
+        const selection = parseRequiredModelSelection(await this.readJsonBody(request));
+        this.sendJson(response, 200, await this.adapter.setSessionModel(sessionId, selection));
         return;
       }
 
@@ -469,6 +456,18 @@ export class BridgeServer {
       this.sendJson(response, 404, { ok: false, error: 'WORKSPACE_NOT_FOUND' });
       return;
     }
+    if (error instanceof ModelNotFoundError) {
+      this.sendJson(response, 404, { ok: false, error: 'MODEL_NOT_FOUND' });
+      return;
+    }
+    if (error instanceof ModelAmbiguousError || error instanceof ReasoningEffortNotSupportedError) {
+      this.sendJson(response, 400, { ok: false, error: error.code });
+      return;
+    }
+    if (error instanceof InvalidRequestError || error instanceof WorkspaceMismatchError) {
+      this.sendJson(response, 400, { ok: false, error: error.code });
+      return;
+    }
     if (error instanceof InvalidTitleError) {
       const payload: Record<string, unknown> = { ok: false, error: 'INVALID_TITLE' };
       if (error.created !== undefined) {
@@ -495,24 +494,4 @@ export class BridgeServer {
     this.sendJson(response, 500, { ok: false, error: 'INTERNAL_ERROR' });
   }
 
-  private async updateBinding(body: ParsedBindingBody): Promise<Record<string, unknown>> {
-    if (body.sessionId === null) {
-      return { ok: true, ...this.bindingStore.update({ default_session_id: null, default_workspace: null }) };
-    }
-    const session = await this.adapter.findSession(body.sessionId);
-    if (session === undefined) throw new SessionNotFoundError(body.sessionId);
-
-    const sessionWorkspace = session.workspace.trim() === '' ? null : normalizeWorkspacePath(session.workspace);
-    let workspace = sessionWorkspace;
-    if (body.workspace !== undefined) {
-      if (sessionWorkspace !== null && !sameWorkspace(body.workspace, sessionWorkspace)) {
-        throw new HttpError(400, 'WORKSPACE_MISMATCH', 'The workspace does not match the target session');
-      }
-      workspace = normalizeWorkspacePath(body.workspace);
-    }
-    return {
-      ok: true,
-      ...this.bindingStore.update({ default_session_id: body.sessionId, default_workspace: workspace }),
-    };
-  }
 }

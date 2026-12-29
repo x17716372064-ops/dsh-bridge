@@ -1,5 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { BridgeError, ModelNotFoundError } from './errors.js';
+import {
+  readModelSelectionProjection,
+  type BridgeModelAdapter,
+  type BridgeModelInfo,
+  type DshModelSelectionLike,
+  type ModelSelectionInput,
+  type ResolvedModelSelection,
+} from './model-adapter.js';
 import { normalizeWorkspacePath } from './workspace.js';
+
+export { BridgeError } from './errors.js';
 
 /** Hard upper bound for a single /wait call, in seconds (24 hours). */
 export const MAX_TIMEOUT_SEC = 86_400;
@@ -11,9 +22,12 @@ const MAX_WAIT_MESSAGES = 8;
 const EVENTS_PAGE_MESSAGES = 20;
 
 const NO_SIGNAL: AbortSignal = new AbortController().signal;
+const USER_TASK_PREVIEW_MAX_LENGTH = 120;
+const TASK_PREVIEW_PAGE_MESSAGES = 100;
+const TASK_PREVIEW_MAX_PAGES = 10;
 
 // ---------------------------------------------------------------------------
-// The subset of the DSH 0.4.0-rc.2 `sessionController` Cordis remote API that
+// The subset of the DSH `sessionController` Cordis remote API that
 // this bridge calls. The shapes below intentionally mirror the verified
 // `dsh-api-session-controller` request/value contracts. They are structural so
 // this open-source package does not depend on a private DSH package path.
@@ -34,6 +48,7 @@ export interface SessionSummaryLike {
   readonly projections?: {
     readonly values?: {
       readonly title?: string | null;
+      readonly modelSelection?: unknown;
     };
   };
 }
@@ -100,6 +115,28 @@ export interface SessionRenameValueLike {
   readonly seq: number;
 }
 
+export interface SessionSelectModelRequestLike {
+  readonly sessionId: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+}
+
+export interface SessionSelectModelValueLike {
+  readonly selected?: {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  };
+}
+
+export interface SessionProjectionsValueLike {
+  readonly kind?: string;
+  readonly values?: {
+    readonly modelSelection?: unknown;
+  };
+}
+
 /** Structural subset of DSH's durable Workspace entity. */
 export interface DshWorkspaceLike {
   readonly id: string;
@@ -136,8 +173,14 @@ export interface DshSessionControllerLike {
   prompt(request: SessionPromptRequestLike, signal: AbortSignal): Promise<{ readonly accepted: true }>;
   wait(request: SessionWaitRequestLike, signal: AbortSignal): Promise<SessionWaitValueLike>;
   observeState(request: { readonly sessionId: string }, signal: AbortSignal): AsyncIterable<SessionStateLike>;
+  selectModel(request: SessionSelectModelRequestLike): Promise<SessionSelectModelValueLike>;
   /** Present on DSH 0.4.0-rc.2; optional so tests can use a smaller fake. */
   events?(request: SessionEventsRequestLike, signal: AbortSignal): Promise<SessionEventsPageLike>;
+  /** Exact projection baseline used only when the list summary omits modelSelection. */
+  projections?(
+    request: { readonly sessionId: string },
+    signal: AbortSignal,
+  ): Promise<SessionProjectionsValueLike | null>;
 }
 
 export interface BridgeLogger {
@@ -152,6 +195,10 @@ export interface SessionListItem {
   readonly workspace: string;
   readonly status: 'idle' | 'running';
   readonly updated_at: number;
+  readonly model: string | null;
+  readonly model_provider: string | null;
+  readonly reasoning_effort: string | null;
+  readonly current_task_preview: string;
 }
 
 export interface BridgeSendResult {
@@ -167,6 +214,17 @@ export interface BridgeCreateSessionResult {
   readonly title: string;
   readonly workspace: string;
   readonly status: 'idle';
+  readonly model: string | null;
+  readonly model_provider: string | null;
+  readonly reasoning_effort: string | null;
+}
+
+export interface BridgeSetSessionModelResult {
+  readonly ok: true;
+  readonly session_id: string;
+  readonly model: string;
+  readonly model_provider: string;
+  readonly reasoning_effort: string | null;
 }
 
 export interface BridgeWaitResult {
@@ -179,16 +237,6 @@ export interface BridgeWaitResult {
   readonly timed_out?: boolean;
   readonly input_required?: boolean;
   readonly pending_input?: readonly string[];
-}
-
-export class BridgeError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'BridgeError';
-  }
 }
 
 export class SessionNotFoundError extends BridgeError {
@@ -236,6 +284,38 @@ function errorCode(error: unknown): string | undefined {
   return typeof error.code === 'string' ? error.code : undefined;
 }
 
+/**
+ * Return the text of a human-authored DSH user message, or undefined for any
+ * other event/synthetic message. An empty string means it was a human message
+ * without text blocks (so preview scanning must not continue to an older turn).
+ */
+export function extractUserTaskText(record: BridgeHistoryRecordLike): string | undefined {
+  if (record.event.type !== 'user/message') return undefined;
+  const data = record.event.data;
+  if (!isRecord(data)) return undefined;
+  const source = data.source;
+  if (!isRecord(source) || source.kind !== 'user') return undefined;
+  const content = data.content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+  }
+  return parts.join('\n');
+}
+
+/** First non-empty line, whitespace-collapsed, with a code-point-safe cap. */
+export function firstLineTaskPreview(text: string): string {
+  const line =
+    text
+      .split(/\r?\n/)
+      .map((candidate) => candidate.replace(/\s+/g, ' ').trim())
+      .find((candidate) => candidate !== '') ?? '';
+  const characters = [...line];
+  if (characters.length <= USER_TASK_PREVIEW_MAX_LENGTH) return line;
+  return `${characters.slice(0, USER_TASK_PREVIEW_MAX_LENGTH - 1).join('').trimEnd()}…`;
+}
+
 function elapsedSeconds(startedAt: number): number {
   return Number(((Date.now() - startedAt) / 1000).toFixed(3));
 }
@@ -250,7 +330,8 @@ export function isDshSessionControllerLike(value: unknown): value is DshSessionC
     typeof value.state === 'function' &&
     typeof value.prompt === 'function' &&
     typeof value.wait === 'function' &&
-    typeof value.observeState === 'function'
+    typeof value.observeState === 'function' &&
+    typeof value.selectModel === 'function'
   );
 }
 
@@ -299,18 +380,27 @@ export function lastAssistantMessage(records: readonly BridgeHistoryRecordLike[]
  */
 export class BridgeSessionAdapter {
   private readonly active = new Map<string, ActiveTurn>();
+  private readonly switchingModels = new Set<string>();
 
   constructor(
     private readonly controller: DshSessionControllerLike,
     private readonly workspaces: DshWorkspaceRegistryLike,
+    private readonly models: BridgeModelAdapter,
+    private readonly options: { readonly logger?: BridgeLogger } = {},
   ) {}
 
   isBusy(sessionId: string): boolean {
-    return this.active.has(sessionId);
+    return this.active.has(sessionId) || this.switchingModels.has(sessionId);
   }
 
   dispose(): void {
     this.active.clear();
+    this.switchingModels.clear();
+  }
+
+  /** Desensitized view of DSH's current native model catalog. */
+  async listModels(): Promise<readonly BridgeModelInfo[]> {
+    return await this.models.listModels();
   }
 
   private mapError(error: unknown, sessionId: string): unknown {
@@ -325,15 +415,118 @@ export class BridgeSessionAdapter {
   async listSessions(signal: AbortSignal = NO_SIGNAL): Promise<readonly SessionListItem[]> {
     try {
       const value = await this.controller.list({}, signal);
-      return value.items.map((item) => ({
-        id: item.sessionId,
-        title: item.projections?.values?.title ?? '',
-        workspace: item.cwd ?? '',
-        status: item.running ? 'running' : 'idle',
-        updated_at: item.updatedAt,
-      }));
+      let fallbackDefault: Promise<DshModelSelectionLike | undefined> | undefined;
+      const defaultSelection = (): Promise<DshModelSelectionLike | undefined> => {
+        fallbackDefault ??= this.defaultModelSelection();
+        return fallbackDefault;
+      };
+      return await Promise.all(
+        value.items.map(async (item) => {
+          const recorded = await this.currentSelectionFor(item, signal);
+          const selection = recorded ?? (await defaultSelection());
+          const currentTaskPreview = await this.currentTaskPreviewFor(item.sessionId, signal);
+          return {
+            id: item.sessionId,
+            title: item.projections?.values?.title ?? '',
+            workspace: item.cwd ?? '',
+            status: item.running ? 'running' : 'idle',
+            updated_at: item.updatedAt,
+            model: selection?.model ?? null,
+            model_provider: selection?.provider ?? null,
+            reasoning_effort: selection?.reasoningEffort ?? null,
+            current_task_preview: currentTaskPreview,
+          };
+        }),
+      );
     } catch (error: unknown) {
       throw this.mapError(error, '');
+    }
+  }
+
+  /**
+   * Read the current model route from DSH's own `modelSelection` projection.
+   * The list summary normally carries it; exact projections are a fallback for
+   * older or migration-cached sessions whose summary omitted the key.
+   */
+  private async currentSelectionFor(
+    item: SessionSummaryLike,
+    signal: AbortSignal,
+  ): Promise<DshModelSelectionLike | undefined> {
+    const values = item.projections?.values;
+    if (values !== undefined && Object.hasOwn(values, 'modelSelection')) {
+      return readModelSelectionProjection(values.modelSelection);
+    }
+    if (this.controller.projections === undefined) return undefined;
+    try {
+      const baseline = await this.controller.projections({ sessionId: item.sessionId }, signal);
+      return readModelSelectionProjection(baseline?.values?.modelSelection);
+    } catch (error: unknown) {
+      if (signal.aborted) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.logger?.warn?.(`dsh-bridge: model projection unavailable for ${item.sessionId}: ${message}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Find the newest human-authored user message without activating the session.
+   * DSH event pages are chronological; scan from the end and page backwards
+   * when a turn produced more records than one page. A preview failure must
+   * not fail the session list.
+   */
+  private async currentTaskPreviewFor(sessionId: string, signal: AbortSignal): Promise<string> {
+    if (this.controller.events === undefined) return '';
+    let beforeSeq: number | undefined;
+    let throughSeq: number | undefined;
+    try {
+      for (let page = 0; page < TASK_PREVIEW_MAX_PAGES; page += 1) {
+        const result = await this.controller.events(
+          {
+            address: { kind: 'session', sessionId },
+            ...(beforeSeq === undefined ? {} : { beforeSeq }),
+            ...(throughSeq === undefined ? {} : { throughSeq }),
+            maxMessages: TASK_PREVIEW_PAGE_MESSAGES,
+          },
+          signal,
+        );
+        // DSH event pages are chronological (oldest -> newest). Scan from the
+        // end so the newest human prompt wins, then page backwards if needed.
+        for (let index = result.records.length - 1; index >= 0; index -= 1) {
+          const record = result.records[index];
+          if (record === undefined) continue;
+          const text = extractUserTaskText(record);
+          if (text !== undefined) return firstLineTaskPreview(text);
+        }
+        if (result.hasMore !== true || result.records.length === 0) break;
+        const oldest = result.records[0];
+        if (oldest === undefined) break;
+        const oldestSeq = oldest.event.seq;
+        if (beforeSeq !== undefined && oldestSeq >= beforeSeq) break;
+        beforeSeq = oldestSeq;
+        throughSeq = result.cursor;
+      }
+    } catch (error: unknown) {
+      if (signal.aborted) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.logger?.warn?.(`dsh-bridge: task preview unavailable for ${sessionId}: ${message}`);
+    }
+    return '';
+  }
+
+  /**
+   * Effective model for a session without a recorded selection: DSH falls back
+   * to the catalog default for unconfigured sessions, so the public list does
+   * the same instead of reporting a misleading null.
+   */
+  private async defaultModelSelection(): Promise<DshModelSelectionLike | undefined> {
+    try {
+      const models = await this.models.listModels();
+      const selected = models.find((model) => model.is_default);
+      return selected === undefined ? undefined : { provider: selected.provider, model: selected.id };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.logger?.warn?.(`dsh-bridge: default model unavailable: ${message}`);
+      return undefined;
     }
   }
 
@@ -350,7 +543,21 @@ export class BridgeSessionAdapter {
    * first use; `sessionController.create({ workspaceId })` then attaches the
    * new Session to that workspace (unlike create({ cwd })).
    */
-  async createSession(workspace: string, title?: string): Promise<BridgeCreateSessionResult> {
+  async createSession(
+    workspace: string,
+    title?: string,
+    selection?: ModelSelectionInput,
+  ): Promise<BridgeCreateSessionResult> {
+    let resolvedSelection: ResolvedModelSelection | undefined;
+    if (selection !== undefined) {
+      try {
+        resolvedSelection = await this.models.resolveSelection(selection);
+      } catch (error: unknown) {
+        throw this.mapError(error, '');
+      }
+    }
+    const reportedSelection = resolvedSelection ?? (await this.defaultModelSelection());
+
     let workspaceEntity: DshWorkspaceLike;
     try {
       workspaceEntity = await this.workspaces.create(workspace);
@@ -390,13 +597,99 @@ export class BridgeSessionAdapter {
         throw mapped;
       }
     }
+
+    let selectedModel: string | null = null;
+    let selectedProvider: string | null = null;
+    let selectedEffort: string | null = null;
+    if (resolvedSelection !== undefined) {
+      try {
+        await this.controller.selectModel({
+          sessionId: created.sessionId,
+          provider: resolvedSelection.provider,
+          model: resolvedSelection.model,
+          ...(resolvedSelection.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: resolvedSelection.reasoningEffort }),
+        });
+      } catch (error: unknown) {
+        if (errorCode(error) === 'session/model-unavailable') {
+          throw new ModelNotFoundError(resolvedSelection.model);
+        }
+        throw this.mapError(error, created.sessionId);
+      }
+      selectedModel = resolvedSelection.model;
+      selectedProvider = resolvedSelection.provider;
+      selectedEffort = resolvedSelection.reasoningEffort ?? null;
+    } else {
+      selectedModel = reportedSelection?.model ?? null;
+      selectedProvider = reportedSelection?.provider ?? null;
+    }
     return {
       ok: true,
       session_id: created.sessionId,
       title: acceptedTitle,
       workspace: canonicalWorkspace,
       status: 'idle',
+      model: selectedModel,
+      model_provider: selectedProvider,
+      reasoning_effort: selectedEffort,
     };
+  }
+
+  /**
+   * Change a session's model only while it is idle. The bridge's local active
+   * turn and model-switch reservations close the in-process races; DSH state
+   * is checked again immediately before the native selectModel call.
+   */
+  async setSessionModel(
+    sessionId: string,
+    selection: ModelSelectionInput,
+  ): Promise<BridgeSetSessionModelResult> {
+    if (this.active.has(sessionId) || this.switchingModels.has(sessionId)) {
+      throw new SessionBusyError(sessionId);
+    }
+    this.switchingModels.add(sessionId);
+    try {
+      try {
+        const state = await this.controller.state({ sessionId }, NO_SIGNAL);
+        if (state.running) throw new SessionBusyError(sessionId);
+      } catch (error: unknown) {
+        throw this.mapError(error, sessionId);
+      }
+
+      let resolved: ResolvedModelSelection;
+      try {
+        resolved = await this.models.resolveSelection(selection);
+      } catch (error: unknown) {
+        throw this.mapError(error, sessionId);
+      }
+
+      try {
+        const state = await this.controller.state({ sessionId }, NO_SIGNAL);
+        if (state.running) throw new SessionBusyError(sessionId);
+        await this.controller.selectModel({
+          sessionId,
+          provider: resolved.provider,
+          model: resolved.model,
+          ...(resolved.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: resolved.reasoningEffort }),
+        });
+      } catch (error: unknown) {
+        if (errorCode(error) === 'session/model-unavailable') throw new ModelNotFoundError(selection.model);
+        throw this.mapError(error, sessionId);
+      }
+
+      return {
+        ok: true,
+        session_id: sessionId,
+        model: resolved.model,
+        model_provider: resolved.provider,
+        reasoning_effort: resolved.reasoningEffort ?? null,
+      };
+    } finally {
+      this.switchingModels.delete(sessionId);
+    }
   }
 
   /**
@@ -405,7 +698,9 @@ export class BridgeSessionAdapter {
    * caller); DSH 0.4.0-rc.2 prompt only returns `{ accepted: true }`.
    */
   async sendPrompt(sessionId: string, prompt: string, requestId?: string): Promise<BridgeSendResult> {
-    if (this.active.has(sessionId)) throw new SessionBusyError(sessionId);
+    if (this.active.has(sessionId) || this.switchingModels.has(sessionId)) {
+      throw new SessionBusyError(sessionId);
+    }
 
     const turnId = requestId ?? randomUUID();
     let resolveReady: (() => void) | undefined;
