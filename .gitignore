@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+lib/
+.test-build/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime state and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

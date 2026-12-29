@@ -1,0 +1,53 @@
+# dsh-plugin-commander-bridge
+
+DeepSeek Harness 原生 Cordis 插件：在 `127.0.0.1` 上提供一个受 Bearer Token 保护的本地 HTTP 桥，让 Antigravity 能列出 DSH 会话、向指定会话注入任务并等待本轮完成。它是 [`dsh-bridge`](../../README.md) monorepo 的 DeepSeek Harness 端；对应的 Antigravity MCP 插件位于 `../antigravity-plugin-dsh-bridge`。
+
+## 功能
+
+- `GET /health`：存活与版本检查；
+- `GET /sessions`：会话列表（`id`、`title`、`workspace`、`status`、`updated_at`）；
+- `POST /sessions/:id/send`：注入 `prompt`（可选 `request_id`），并发忙返回 `409 SESSION_BUSY`；
+- `GET /sessions/:id/wait?timeout_sec=3600`：事件驱动阻塞等待本轮完成，区分完成、超时与需要人工输入。
+
+完整 REST 约定、安全设计与排查见根目录 [README](../../README.md)。
+
+## Cordis 入口
+
+`src/index.ts` 导出标准 Cordis 插件入口：
+
+```ts
+export const name = 'dsh-bridge';
+export const inject = ['sessionController'];
+
+export function apply(ctx, config = {}) { /* load config; ctx.effect(...) starts/stops server */ }
+```
+
+插件只依赖官方 `sessionController` 服务，不导入 DSH 私有模块。启动时校验服务能力（`list / state / prompt / wait / observeState`），并通过 `ctx.effect` 注册清理：停用/卸载时中止在途等待并关闭监听。
+
+当前契约按 DSH `0.4.0-rc.2` 核实。`prompt` 只返回 `{ accepted: true }`，所以 `turn_id` 是桥接层生成/接收的 `request_id`；`wait` 使用发送前捕获的游标基线，避免把旧轮回复误判为完成。
+
+## 构建与测试
+
+```powershell
+npm install
+npm run build   # 输出到 lib/
+npm test        # tsc + node:test，29 个测试
+```
+
+`cordis.patch.yml` 使本包可作为 DSH bundle 被加载；行 id 为 `dsh-bridge`。若用本仓库的 `scripts/install.ps1` 安装，脚本会把本包复制到 desktop profile 的 `node_modules` 并在 `cordis.patch.yml` 中追加受管 `insert` 行。
+
+## 配置
+
+- 默认配置路径 `~/.dsh/commander-bridge.json`（可用插件 `config.configPath` 或环境变量 `DSH_BRIDGE_CONFIG` 覆盖读取端路径）。
+- 端口优先级：`config.port` > `DSH_BRIDGE_PORT` > 已有文件 `port` > `17890`。
+- 首次启动生成 256-bit 随机 Token（64 位 hex）；文件不存在时自动创建。畸形 JSON 不会被覆盖。
+- 仅监听 `127.0.0.1`；拒绝带 `Origin` 的请求与非本机 `Host`；Authorization 使用常量时间比较；Token 不写入日志、响应或错误消息。
+- 插件不读取、不修改 DSH 的 `.credentials.yaml` 或任何模型 API 凭据。
+
+## 安全边界
+
+这是单机本地桥，仅供 Antigravity 与 DeepSeek Harness 在本机协同。不要把监听端口暴露到网络，不要把 `commander-bridge.json` 提交到仓库或粘贴到对话中。轮换 Token 时先停止 DSH，再修改/删除配置中的 `token` 并重启。
+
+## 许可
+
+MIT。

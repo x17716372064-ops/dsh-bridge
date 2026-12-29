@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dsh-bridge": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/server/mcp_server.py"
+      ]
+    }
+  }
+}

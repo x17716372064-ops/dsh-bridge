@@ -1,0 +1,312 @@
+"""Loopback mock of the DSH bridge REST API used by Python E2E tests.
+
+This file is intentionally not named test_*.py so unittest discovery ignores it.
+It validates the Authorization header and exposes only the four bridge routes.
+"""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+class _MockHandler(BaseHTTPRequestHandler):
+    bridge: "MockBridge"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send(self, status: int, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authorized(self) -> bool:
+        if self.headers.get("Authorization") != f"Bearer {self.bridge.token}":
+            self._send(401, {"ok": False, "error": "UNAUTHORIZED"})
+            return False
+        return True
+
+    def _read_json(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("invalid JSON body") from error
+        if not isinstance(parsed, dict):
+            raise ValueError("body must be a JSON object")
+        return parsed
+
+    def do_GET(self) -> None:
+        if not self._authorized():
+            return
+        parsed = urlsplit(self.path)
+        query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+        self.bridge._record("GET", parsed.path, query, None)
+        try:
+            self._handle_get(parsed.path, query)
+        except Exception as error:  # pragma: no cover - defensive mock path
+            self._send(500, {"ok": False, "error": "MOCK_ERROR", "message": str(error)})
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            return
+        parsed = urlsplit(self.path)
+        try:
+            body = self._read_json()
+        except ValueError as error:
+            self._send(400, {"ok": False, "error": "INVALID_JSON", "message": str(error)})
+            return
+        self.bridge._record("POST", parsed.path, {}, body)
+        try:
+            self._handle_post(parsed.path, body)
+        except Exception as error:  # pragma: no cover - defensive mock path
+            self._send(500, {"ok": False, "error": "MOCK_ERROR", "message": str(error)})
+
+    def _handle_get(self, path: str, query: dict[str, str]) -> None:
+        if path == "/health":
+            self._send(200, {"ok": True, "version": "0.1.0", "pid": 1234, "uptime_sec": 42})
+            return
+        if path == "/sessions":
+            sessions = [
+                {
+                    "id": session_id,
+                    "title": session["title"],
+                    "workspace": session["workspace"],
+                    "status": "running" if session["running"] else "idle",
+                    "updated_at": session["updated_at"],
+                }
+                for session_id, session in self.bridge.sessions.items()
+            ]
+            self._send(200, {"ok": True, "sessions": sessions})
+            return
+        session_id = self.bridge._session_from_wait_path(path)
+        if session_id is None:
+            self._send(404, {"ok": False, "error": "NOT_FOUND"})
+            return
+        try:
+            timeout_sec = float(query.get("timeout_sec", "3600"))
+        except ValueError:
+            self._send(400, {"ok": False, "error": "INVALID_TIMEOUT"})
+            return
+        self._send(200, self.bridge._wait_response(session_id, timeout_sec))
+
+    def _handle_post(self, path: str, body: dict[str, Any]) -> None:
+        session_id = self.bridge._session_from_send_path(path)
+        if session_id is None:
+            self._send(404, {"ok": False, "error": "NOT_FOUND"})
+            return
+        session = self.bridge.sessions.get(session_id)
+        if session is None:
+            self._send(404, {"ok": False, "error": "SESSION_NOT_FOUND"})
+            return
+        if session_id == "busy" or session["running"]:
+            self._send(409, {"ok": False, "error": "SESSION_BUSY"})
+            return
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+            return
+        with self.bridge._lock:
+            session["prompt"] = prompt
+            session["running"] = True
+            self.bridge._turn_counter += 1
+            turn_id = f"turn-{session_id}-{self.bridge._turn_counter}"
+        self._send(200, {"ok": True, "session_id": session_id, "turn_id": turn_id, "status": "running"})
+
+
+class MockBridge:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._turn_counter = 0
+        self.port = 0
+        self.sessions: dict[str, dict[str, Any]] = {
+            "s1": {
+                "title": "Feature session",
+                "workspace": "C:/workspace/sample",
+                "updated_at": 1_700_000_000_000,
+                "prompt": None,
+                "running": False,
+            },
+            "quick": {
+                "title": "Quick fire session",
+                "workspace": "C:/workspace/quick",
+                "updated_at": 1_700_000_000_001,
+                "prompt": None,
+                "running": False,
+            },
+            "slow": {
+                "title": "Long running session",
+                "workspace": "C:/workspace/slow",
+                "updated_at": 1_700_000_000_002,
+                "prompt": None,
+                "running": False,
+            },
+            "ask": {
+                "title": "Needs approval session",
+                "workspace": "C:/workspace/ask",
+                "updated_at": 1_700_000_000_003,
+                "prompt": None,
+                "running": False,
+            },
+            "leak": {
+                "title": "Leaky output session",
+                "workspace": "C:/workspace/leak",
+                "updated_at": 1_700_000_000_004,
+                "prompt": None,
+                "running": False,
+            },
+            "flaky": {
+                "title": "Flaky wait session",
+                "workspace": "C:/workspace/flaky",
+                "updated_at": 1_700_000_000_006,
+                "prompt": None,
+                "running": False,
+                "wait_failures": 1,
+            },
+            "busy": {
+                "title": "Busy session",
+                "workspace": "C:/workspace/busy",
+                "updated_at": 1_700_000_000_005,
+                "prompt": None,
+                "running": True,
+            },
+        }
+
+    def _record(self, method: str, path: str, query: dict[str, str], body: dict[str, Any] | None) -> None:
+        with self._lock:
+            self.calls.append({"method": method, "path": path, "query": query, "body": body})
+
+    @staticmethod
+    def _session_from_wait_path(path: str) -> str | None:
+        prefix = "/sessions/"
+        suffix = "/wait"
+        if not path.startswith(prefix) or not path.endswith(suffix):
+            return None
+        encoded = path[len(prefix) : -len(suffix)]
+        if not encoded or "/" in encoded:
+            return None
+        return unquote(encoded)
+
+    @staticmethod
+    def _session_from_send_path(path: str) -> str | None:
+        prefix = "/sessions/"
+        suffix = "/send"
+        if not path.startswith(prefix) or not path.endswith(suffix):
+            return None
+        encoded = path[len(prefix) : -len(suffix)]
+        if not encoded or "/" in encoded:
+            return None
+        return unquote(encoded)
+
+    def _wait_response(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
+        session = self.sessions.get(session_id)
+        if session is None:
+            return {"ok": False, "error": "SESSION_NOT_FOUND"}
+        if session_id == "slow":
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "status": "running",
+                "completed": False,
+                "timed_out": True,
+                "elapsed_sec": timeout_sec,
+            }
+        if session_id == "ask":
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "status": "running",
+                "completed": False,
+                "timed_out": False,
+                "input_required": True,
+                "pending_input": ["approval"],
+                "elapsed_sec": 0.01,
+            }
+        if session_id == "leak":
+            session["running"] = False
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "status": "idle",
+                "completed": True,
+                "elapsed_sec": 0.01,
+                "last_assistant_message": f"FINAL: token={self.token}",
+            }
+        if session_id == "flaky" and session.get("wait_failures", 0) > 0:
+            session["wait_failures"] -= 1
+            return {"ok": False, "error": "TEMPORARY_FAILURE"}
+        if session_id == "busy":
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "status": "running",
+                "completed": False,
+                "timed_out": True,
+                "elapsed_sec": timeout_sec,
+            }
+        if not session["running"]:
+            # Untracked wait on an idle session behaves like DSH: immediate idle.
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "status": "idle",
+                "completed": True,
+                "elapsed_sec": 0.01,
+                "last_assistant_message": "FINAL: (idle)",
+            }
+        session["running"] = False
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "status": "idle",
+            "completed": True,
+            "elapsed_sec": 0.01,
+            "last_assistant_message": f"FINAL: {session['prompt']}",
+        }
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        bridge = self
+        handler = type("BoundMockHandler", (_MockHandler,), {"bridge": bridge})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self.port = int(httpd.server_address[1])
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def stop(self) -> None:
+        httpd = self._httpd
+        thread = self._thread
+        self._httpd = None
+        self._thread = None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if thread is not None:
+            thread.join(timeout=5)
+
+    def __enter__(self) -> "MockBridge":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()

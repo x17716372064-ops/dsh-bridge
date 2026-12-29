@@ -1,0 +1,10 @@
+{
+  "name": "dsh-bridge",
+  "displayName": "DeepSeek Harness Bridge",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to a local DeepSeek Harness session: list sessions, send task tickets, wait for completion, and review results over an authenticated loopback bridge.",
+  "suggestedPrompts": [
+    "先列出可用的 DeepSeek Harness 会话，再把这份任务单发给指定会话并等待完成。",
+    "审查 DeepSeek Harness 的完成结果；不通过时最多自动返修 2 次，仍不通过就停下向我汇报。"
+  ]
+}

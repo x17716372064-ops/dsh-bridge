@@ -1,0 +1,11 @@
+# Bundle patch layer for dsh-plugin-commander-bridge.
+# The real https://github.com/deepseek-ai/deepseek-harness plugin loader reads this
+# row when the package is installed as a DSH bundle (for example through
+# Plugins -> Add plugin or plugin_manager install_bundle).
+#
+# scripts/install.ps1 registers the same row directly in the desktop profile's
+# cordis.patch.yml because it must work without the plugin manager.
+- insert:
+    - id: dsh-bridge
+      name: dsh-plugin-commander-bridge
+      config: {}
