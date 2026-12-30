@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - script execution path
     import codex_bridge  # type: ignore[no-redef]
 
 SERVER_NAME = "dsh-bridge"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MIN_TIMEOUT_SEC = 0.1

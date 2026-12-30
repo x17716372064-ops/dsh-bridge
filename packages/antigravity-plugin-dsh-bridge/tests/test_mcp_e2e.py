@@ -211,7 +211,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.1"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
@@ -251,13 +251,13 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.0"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.1"},
             },
         )
         self.assertNotIn("error", response)
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.4.0"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.4.1"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
         self.assertIn("dsh_list_models", result["instructions"])
@@ -332,7 +332,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             payload,
             {
                 "ok": True,
-                "version": "0.4.0",
+                "version": "0.4.1",
                 "pid": 1234,
                 "port": self.bridge.port,
                 "uptime_sec": 42,
@@ -1252,7 +1252,7 @@ class McpCodexE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-codex-tests", "version": "0.4.0"},
+                "clientInfo": {"name": "dsh-bridge-codex-tests", "version": "0.4.1"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":

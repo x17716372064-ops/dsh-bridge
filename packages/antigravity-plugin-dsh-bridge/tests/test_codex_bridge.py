@@ -92,7 +92,7 @@ if args[:2] == ["exec", "resume"]:
 else:
     kind = "exec"
     thread_id = os.environ.get("FAKE_CODEX_THREAD_ID", "")
-append_log({"kind": kind, "argv": args, "stdin": stdin_text})
+append_log({"kind": kind, "argv": args, "stdin": stdin_text, "cwd": os.getcwd()})
 
 exit_code = int(os.environ.get("FAKE_CODEX_EXIT", "0") or "0")
 if exit_code:
@@ -587,6 +587,7 @@ class CodexBridgeTestCase(unittest.TestCase):
         self.assertEqual(entry["stdin"], prompt)
         self.assertEqual(argv[:2], ["exec", "-C"])
         self.assertEqual(argv[2], created["workspace"])
+        self.assertEqual(Path(str(entry["cwd"])).resolve(), Path(str(created["workspace"])).resolve())
         self.assertEqual(argv[3:5], ["--sandbox", "read-only"])
         self.assertIn("--json", argv)
         self.assertIn("-m", argv)
@@ -631,6 +632,7 @@ class CodexBridgeTestCase(unittest.TestCase):
         argv = log[0]["argv"]
         self.assertEqual(argv[:4], ["exec", "resume", REAL_THREAD, "--json"])
         self.assertNotIn("-C", argv)
+        self.assertEqual(Path(str(log[0]["cwd"])).resolve(), self.workspace.resolve())
         self.assertEqual(argv[argv.index("-m") + 1], SLASH_MODEL)
         effort = [part for part in argv if isinstance(part, str) and part.startswith("model_reasoning_effort=")]
         self.assertEqual(len(effort), 1)

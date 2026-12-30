@@ -1001,7 +1001,7 @@ class CodexBridge:
                 pending_data = pending if isinstance(pending, Mapping) else {}
                 if is_new and not pending_data:
                     raise CodexBridgeError("SESSION_NOT_FOUND", f"Pending session '{session_id}' was not found.")
-                def pick(name: str) -> str | None:
+                def pick(name: str, row_key: str | None = None) -> str | None:
                     value = pending_data.get(name)
                     if isinstance(value, str) and value:
                         return value
@@ -1010,12 +1010,12 @@ class CodexBridge:
                         if isinstance(value, str) and value:
                             return value
                     if row is not None:
-                        key = "sandbox_policy" if name == "sandbox_mode" else name
+                        key = "sandbox_policy" if name == "sandbox_mode" else (row_key or name)
                         value = row.get(key)
                         if isinstance(value, str) and value:
                             return value
                     return None
-                workspace = pick("workspace") or ""
+                workspace = pick("workspace", "cwd") or ""
                 model = pick("model")
                 reasoning_effort = pick("reasoning_effort")
                 sandbox_mode = pick("sandbox_mode")
@@ -1042,7 +1042,7 @@ class CodexBridge:
                     pending["updated_at"] = _now_ms()
             thread = threading.Thread(
                 target=self._run_turn,
-                args=(session_id, turn_id, prompt, args, output_path, is_new, reservation),
+                args=(session_id, turn_id, prompt, args, output_path, is_new, reservation, workspace),
                 name=f"codex-bridge-{session_id[:8]}",
                 daemon=True,
             )
@@ -1114,12 +1114,14 @@ class CodexBridge:
         output_path: Path,
         is_new: bool,
         reservation: _SessionReservation,
+        workspace: str = "",
     ) -> None:
         process: subprocess.Popen[str] | None = None
         failure: str | None = None
         last_item_message = ""
         new_thread_id: str | None = None
         returncode: int | None = None
+        cwd = workspace if workspace and Path(workspace).is_dir() else None
         try:
             process = subprocess.Popen(
                 args,
@@ -1131,6 +1133,7 @@ class CodexBridge:
                 errors="replace",
                 bufsize=1,
                 env=self._subprocess_env(),
+                cwd=cwd,
             )
 
             def write_prompt() -> None:
