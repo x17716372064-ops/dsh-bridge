@@ -1402,6 +1402,7 @@ class CodexBridge:
         try:
             completed = subprocess.run(
                 [codex_bin, "--version"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1449,6 +1450,7 @@ class CodexBridge:
         try:
             completed = subprocess.run(
                 [codex_bin, "delete", session_id],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

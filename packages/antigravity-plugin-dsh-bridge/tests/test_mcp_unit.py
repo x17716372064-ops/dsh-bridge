@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "server"
 if str(SERVER_DIR) not in sys.path:
@@ -93,11 +95,13 @@ class HelperTests(unittest.TestCase):
     def test_initialize_echoes_supported_version_and_falls_back(self) -> None:
         result = mcp_server._initialize({"protocolVersion": "2025-06-18"})
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.3"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.4.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("two automatic repair rounds", result["instructions"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
         self.assertIn("dsh_list_models", result["instructions"])
+        self.assertIn("codex_list_models", result["instructions"])
+        self.assertIn("--backend codex", result["instructions"])
         self.assertIn("wait_cli.py", result["instructions"])
 
         fallback = mcp_server._initialize({"protocolVersion": "1999-01-01"})
@@ -121,6 +125,17 @@ class HelperTests(unittest.TestCase):
                 "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
+                "codex_health",
+                "codex_list_models",
+                "codex_list_sessions",
+                "codex_list_workspaces",
+                "codex_create_session",
+                "codex_get_binding",
+                "codex_bind_session",
+                "codex_set_session_model",
+                "codex_delete_session",
+                "codex_send_task",
+                "codex_wait_session",
             ],
         )
         for tool in mcp_server.TOOLS:
@@ -173,6 +188,55 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(bind_schema["required"], ["session_id"])
         self.assertIn("workspace", bind_schema["properties"])
 
+    def test_codex_tool_schemas_mirror_dsh_contracts(self) -> None:
+        tools = {tool["name"]: tool for tool in mcp_server.TOOLS}
+        for name in (
+            "codex_health",
+            "codex_list_models",
+            "codex_get_binding",
+            "codex_list_workspaces",
+        ):
+            self.assertEqual(
+                tools[name]["inputSchema"],
+                {"type": "object", "properties": {}, "additionalProperties": False},
+            )
+        create_schema = tools["codex_create_session"]["inputSchema"]
+        self.assertEqual(create_schema["required"], ["workspace"])
+        self.assertTrue(create_schema["properties"]["bind"]["default"])
+        self.assertEqual(create_schema["properties"]["sandbox_mode"]["default"], "read-only")
+        self.assertEqual(
+            create_schema["properties"]["sandbox_mode"]["enum"],
+            ["read-only", "workspace-write", "danger-full-access"],
+        )
+        self.assertEqual(
+            set(create_schema["properties"]),
+            {"workspace", "title", "model", "provider", "reasoning_effort", "sandbox_mode", "bind"},
+        )
+        for name in ("codex_send_task", "dsh_send_task"):
+            schema = tools[name]["inputSchema"]
+            self.assertEqual(set(schema["required"]), {"prompt"})
+            self.assertFalse(schema["properties"]["wait"]["default"])
+            self.assertEqual(schema["properties"]["timeout_sec"]["default"], 120.0)
+            self.assertEqual(schema["properties"]["timeout_sec"]["minimum"], 0.1)
+            self.assertEqual(schema["properties"]["timeout_sec"]["maximum"], 120.0)
+        for name in ("codex_wait_session", "dsh_wait_session"):
+            schema = tools[name]["inputSchema"]
+            self.assertNotIn("required", schema)
+            self.assertEqual(schema["properties"]["timeout_sec"]["default"], 120.0)
+            self.assertEqual(schema["properties"]["timeout_sec"]["maximum"], 120.0)
+        self.assertEqual(
+            tools["codex_set_session_model"]["inputSchema"]["required"],
+            ["model"],
+        )
+        self.assertEqual(
+            set(tools["codex_set_session_model"]["inputSchema"]["properties"]),
+            {"session_id", "model", "provider", "reasoning_effort"},
+        )
+        self.assertEqual(tools["codex_delete_session"]["inputSchema"]["required"], ["session_id"])
+        self.assertEqual(set(tools["codex_list_sessions"]["inputSchema"]["properties"]), {"workspace"})
+        self.assertEqual(tools["codex_bind_session"]["inputSchema"]["required"], ["session_id"])
+        self.assertIn("workspace", tools["codex_bind_session"]["inputSchema"]["properties"])
+
     def test_tool_wait_timeout_is_hard_capped_at_120_seconds(self) -> None:
         self.assertEqual(
             mcp_server._timeout_value({}, "timeout_sec", mcp_server.DEFAULT_TOOL_WAIT_TIMEOUT_SEC),
@@ -185,6 +249,8 @@ class HelperTests(unittest.TestCase):
                     mcp_server._timeout_value({"timeout_sec": value}, "timeout_sec", 120.0)
         with self.assertRaises(mcp_server.RpcError):
             mcp_server.call_tool("dsh_wait_session", {"timeout_sec": 121})
+        with self.assertRaises(mcp_server.RpcError):
+            mcp_server.call_tool("codex_wait_session", {"timeout_sec": 121})
 
     def test_optional_workspace_and_session_validation(self) -> None:
         self.assertIsNone(mcp_server._optional_nonempty_string({}, "workspace"))
@@ -232,6 +298,41 @@ class HelperTests(unittest.TestCase):
         with self.assertRaises(mcp_server.RpcError) as extra:
             mcp_server.call_tool("dsh_health", {"unexpected": True})
         self.assertEqual(extra.exception.code, -32602)
+        with self.assertRaises(mcp_server.RpcError) as codex_extra:
+            mcp_server.call_tool("codex_health", {"unexpected": True})
+        self.assertEqual(codex_extra.exception.code, -32602)
+        with self.assertRaises(mcp_server.RpcError) as codex_provider:
+            mcp_server.call_tool("codex_create_session", {"workspace": "C:/work", "provider": "alt"})
+        self.assertEqual(codex_provider.exception.code, -32602)
+        with self.assertRaises(mcp_server.RpcError) as codex_effort:
+            mcp_server.call_tool("codex_set_session_model", {"reasoning_effort": "high"})
+        self.assertEqual(codex_effort.exception.code, -32602)
+        with self.assertRaises(mcp_server.RpcError) as codex_sandbox:
+            mcp_server.call_tool(
+                "codex_create_session",
+                {"workspace": "C:/work", "sandbox_mode": "danger-unknown"},
+            )
+        self.assertEqual(codex_sandbox.exception.code, -32602)
+        with self.assertRaises(mcp_server.RpcError) as codex_wait:
+            mcp_server.call_tool("codex_send_task", {"prompt": "x", "wait": "yes"})
+        self.assertEqual(codex_wait.exception.code, -32602)
+
+    def test_codex_bridge_errors_are_sanitized_tool_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            missing_bin = Path(directory) / "missing-codex"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "DSH_BRIDGE_CODEX_HOME": directory,
+                    "DSH_BRIDGE_CODEX_BIN": str(missing_bin),
+                },
+            ):
+                result = mcp_server.call_tool("codex_health", {})
+        self.assertTrue(result.get("isError"))
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(payload["ok"], False)
+        self.assertEqual(payload["error"], "CODEX_NOT_FOUND")
+        self.assertIn("missing", payload["message"].lower())
 
     def test_tools_call_rejects_bad_envelope(self) -> None:
         for params in (None, [], {"arguments": {}}, {"name": ""}, {"name": 5}):

@@ -1,8 +1,10 @@
 # dsh-bridge
 
-开源的双端协同插件：**Antigravity（总指挥官 / 审查者）↔ DeepSeek Harness（施工执行者）**。
+开源的双端协同插件：**Antigravity（总指挥官 / 裁决者）↔ DeepSeek Harness（施工执行者）**，并可选接入 Codex 作为独立红队审查者，形成三权分立闭环。
 
 Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单，但默认最多自动返修 **2 次**，仍不通过就停下向人类汇报，严防无限循环。
+
+v0.4.0 起，加入 DSH 施工 × Codex 独立红队审查的三权分立闭环：新增 11 个与 `dsh_*` 对称的 `codex_*` 工具（`codex_health` / `codex_list_workspaces` / `codex_list_sessions` / `codex_list_models` / `codex_create_session` / `codex_get_binding` / `codex_bind_session` / `codex_set_session_model` / `codex_send_task` / `codex_wait_session` / `codex_delete_session`），审查会话默认 `sandbox_mode="read-only"`；`wait_cli.py` 新增 `--backend codex`（默认 `dsh` 保持兼容）；`SKILL.md` 7.1 规定新棒开新 Codex 命名会话、同棒复审留在原会话自动 `resume`、合入 `main` 后按规则安全清理旧会话、`CODEX_NOT_FOUND` 时回落总指挥官亲自审查。最小用法：`codex_list_workspaces` → `codex_list_models` 选型 → `codex_create_session(workspace, title, sandbox_mode="read-only")` → `codex_send_task(wait=false)` → `wait_cli.py --backend codex --session <id>` → `codex_wait_session` / 复审 → 合入后按规则 `codex_delete_session`。
 
 v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 | 轨迹 | 上下文 | 用量 | 编队」并排）并复用插件设置页的同一配置面板，同时修复严格 Cordis 注入下打开设置页时报 `cannot get property "remote:dshBridge" without inject` 的故障；v0.3.2 起，Windows 热更新改为原位文件级镜像同步（不再整目录删除可能被占用的插件目录，失败时可原位回滚）、新增 macOS/Linux `bash` 安装/卸载脚本、DSH 设置面板支持二次确认删除空闲且未绑定的会话，并在会话列表只读透传 DSH 原生 Token 占用统计（`token_usage`）；v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_delete_session`，仅限空闲且非当前默认绑定的会话）、MCP 模型选择的可选 `provider` 消歧、跨项目通用协同内核与九大厂商自适应参考手册；v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板，会话模型与思考档位严格取自 DSH 当前模型目录，后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
 
@@ -17,15 +19,16 @@ v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 
 - 🧠 严格基于 DSH 现有模型：`GET /models` 只读 `modelController.catalog()` 并返回脱敏元数据；创建会话可指定模型/思考档位，空闲会话可切换模型，未知模型返回 `MODEL_NOT_FOUND`，运行中会话返回 `409 SESSION_BUSY`。
 - 🧹 安全清理旧会话：`DELETE /sessions/:id`、MCP `dsh_delete_session` 与 DSH 设置面板的删除按钮只删除空闲且不是当前默认绑定的会话；运行中返回 `409 SESSION_BUSY`，当前绑定返回 `409 SESSION_BOUND`，不存在返回 `404 SESSION_NOT_FOUND`；DSH 运行时没有原生删除能力时返回 `501 SESSION_DELETE_UNSUPPORTED`，绝不伪造成功。
 - 🏷️ 模型消歧：MCP `dsh_create_session` / `dsh_set_session_model` 支持把可选 `provider` 透传给 HTTP，解决跨提供商同名模型的歧义。
-- 🧭 跨项目协同内核：`SKILL.md` 沉淀会话归位/命名/安全清理、20% 边界/80% 实现、≤400 行切片、默认 FAIL 验收、四把手术刀审查与 P0/P1/P2 分层裁决；按需读取 `references/model-profiles.md` 的九大厂商逐型号档位、缓存差异与审查加成手册。
-- ⏳ 不阻塞 MCP：`dsh_send_task` 默认立即返回 `turn_id`；单次 `dsh_wait_session` 最多 120 秒；长时间等待交给 Antigravity 原生后台任务 `server/wait_cli.py`，完成后再唤醒审查。
-- 🛟 后台等待容错：`wait_cli.py` 单段 `/wait` 偶发 `BRIDGE_TIMEOUT` 时，在总预算未耗尽且会话仍存在的条件下检查状态并自动续等下一段，不把单段超时误报为任务失败。
+- 🧭 跨项目协同内核：`SKILL.md` 沉淀会话归位/命名/安全清理、20% 边界/80% 实现、≤400 行切片、默认 FAIL 验收、DSH 施工 × Codex 独立红队的三权分立闭环、四把手术刀审查与 P0/P1/P2 分层裁决；按需读取 `references/model-profiles.md` 的九大厂商逐型号档位、缓存差异与审查加成手册。
+- 🛡️ 异构红队：11 个 `codex_*` 工具与 `dsh_*` 语义对称，统一经 `codex_bridge.py` 调用 Codex CLI；审查会话默认 `sandbox_mode="read-only"`；新棒独立审查开新 Codex 命名会话，同棒复审留在原会话自动 `resume` 复用前缀缓存；Codex 离线（`CODEX_NOT_FOUND`）时回落总指挥官亲自审查。
+- ⏳ 不阻塞 MCP：`dsh_send_task` / `codex_send_task` 默认立即返回 `turn_id`；单次 `dsh_wait_session` / `codex_wait_session` 最多 120 秒；长时间等待交给 Antigravity 原生后台任务 `server/wait_cli.py`（`--backend dsh|codex`），完成后再唤醒审查。
+- 🛟 后台等待容错：DSH 后端的 `wait_cli.py` 单段 `/wait` 偶发 `BRIDGE_TIMEOUT` 时，在总预算未耗尽且会话仍存在的条件下检查状态并自动续等下一段，不把单段超时误报为任务失败。
 - 🧵 不撞车：会话运行中再次 `send` 返回 `409 SESSION_BUSY`；在途等待不轮询、不消耗模型额度。
 - 👀 实时可见：任务直接注入 DeepSeek Harness 会话，桌面 UI 像用户发送一样显示执行过程。
 - ✅ 可靠完成判定：等待基于 DSH 官方 `sessionController` 事件流与游标，不会把上一轮的历史消息误当成本轮回复；超时、等待审批（`input_required`）与真正完成互相区分。
 - 🔁 有限返修：内置 `SKILL.md` 协同纪律与自动返修上限（默认 2 次）。
 - 🧰 跨平台一键脚本：Windows（PowerShell）与 macOS/Linux（`bash`）均可构建、备份、把插件注册为 DSH 本地 bundle 并安全卸载；热更新原位同步文件，不删除可能被占用的目标目录，只维护自己的登记项，不覆盖其他插件配置。
-- 🧪 完整自验：TypeScript 单元测试（84 个）+ Python MCP 单元/端到端回环测试（56 个）+ Windows 安装/卸载脚本测试（127 条断言）；使用本地 Mock Bridge，不需要真实 DSH 会话或真实 Token。
+- 🧪 完整自验：TypeScript 单元测试（87 个）+ Python MCP 单元/端到端回环测试（86 个）+ Windows 安装/卸载脚本测试（130 条断言）；使用本地 Mock Bridge 与隔离的假 Codex CLI，不需要真实 DSH 会话、真实 Codex 或真实 Token。
 
 ## 架构
 
@@ -42,6 +45,7 @@ v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 
 │ skills/dsh-bridge/SKILL.md           │
 │ server/mcp_server.py（纯标准库）      │
 │ server/wait_cli.py（原生后台等待）    │
+│ server/codex_bridge.py（Codex 适配）  │
 └──────────────────┬───────────────────┘
                    │ HTTP 127.0.0.1:17890
                    │ Authorization: Bearer <token>
@@ -63,7 +67,9 @@ v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 
 └──────────────────────────────────────┘
 ```
 
-配置发现：DeepSeek Harness 插件首次启动时生成 `~/.dsh/commander-bridge.json`（Windows 下即 `%USERPROFILE%\.dsh\commander-bridge.json`），MCP Server 与 `wait_cli.py` 读取同一文件。Token 与默认绑定只保存在本机配置文件中，Token 不出现在 HTTP 响应、MCP 文本、命令行、日志或仓库里。
+审查侧：`server/codex_bridge.py` 以子进程调用 Codex CLI 的 `codex exec` / `codex exec resume`（默认 `--sandbox read-only`），状态保存在 Codex home 下的 `commander-bridge.json`，与 DSH HTTP 桥相互独立；Codex 不可用时红队回落总指挥官亲自审查。
+
+配置发现：DeepSeek Harness 插件首次启动时生成 `~/.dsh/commander-bridge.json`（Windows 下即 `%USERPROFILE%\.dsh\commander-bridge.json`），MCP Server 与 `wait_cli.py` 读取同一文件。Codex 审查侧使用 Codex home（默认 `~/.codex/`，可用 `DSH_BRIDGE_CODEX_HOME` 隔离）下的 `commander-bridge.json`，由 `codex_*` 工具与 `wait_cli.py --backend codex` 自动读写；Codex CLI 的认证文件不由本桥读取。Token 与默认绑定只保存在本机配置文件中，Token 不出现在 HTTP 响应、MCP 文本、命令行、日志或仓库里。
 
 ## 仓库结构
 
@@ -97,12 +103,13 @@ dsh-bridge/
 │   └── antigravity-plugin-dsh-bridge/       # Antigravity 标准插件
 │       ├── plugin.json                      # 官方合法顶层字段
 │       ├── mcp_config.json                  # 本地 stdio MCP Server 注册
-│       ├── server/mcp_server.py             # 纯 Python 标准库 MCP stdio Server（并发工具调用）
-│       ├── server/wait_cli.py               # 后台分段等待 CLI（每段 ≤120 秒，总预算可配）
+│       ├── server/mcp_server.py             # 纯 Python 标准库 MCP stdio Server（22 个工具：11 dsh_* + 11 codex_*，并发调用）
+│       ├── server/codex_bridge.py           # Codex CLI 适配与独立审查状态（默认只读、自动 resume）
+│       ├── server/wait_cli.py               # 后台等待 CLI（--backend dsh|codex，每段 ≤120 秒）
 │       ├── skills/dsh-bridge/
 │       │   ├── SKILL.md                     # 跨项目协同内核、审查与返修护栏
 │       │   └── references/model-profiles.md # 九大厂商逐型号档位/缓存/审查手册
-│       └── tests/                           # MCP 协议、并发、绑定、项目过滤与 wait_cli 测试
+│       └── tests/                           # MCP 协议、22 工具、并发、绑定、项目过滤与 wait_cli 双后端测试
 └── scripts/
     ├── install.ps1                          # Windows 一键安装（构建、备份、注册 bundle、原位热更新、迁移旧 patch）
     ├── uninstall.ps1                        # Windows 一键卸载清理
@@ -118,6 +125,7 @@ dsh-bridge/
 - DeepSeek Harness 桌面版，具备 Cordis profile（desktop）。本插件的类型定义按 **DSH 0.4.0-rc.2 的 `sessionController` / `modelController` 契约，以及 `dsh.client` / Typert Remote / slots / locale 客户端接口**编写；其他版本请先按“兼容性”一节核对。
 - Node.js 22+ 与 npm（仅用于构建 TypeScript 插件）。
 - Python 3.10+（MCP Server 只使用标准库）。
+- 可选：Codex CLI（`codex` 在 PATH 中，或用 `DSH_BRIDGE_CODEX_BIN` 指向可执行文件），用于三权分立独立红队审查；未安装/不可用时回落总指挥官亲自审查。
 - Antigravity（App / CLI / IDE）支持插件目录与 `mcp_config.json`。
 - Windows PowerShell 5.1+ 或 PowerShell 7+（Windows 一键脚本）；macOS/Linux 使用 `bash` 与 Node.js 22+（`install.sh` / `uninstall.sh`）。
 - 可选：`agy` CLI（本机验证插件清单，例如 `agy plugin validate`）。
@@ -213,11 +221,17 @@ cd dsh-bridge
   → DSH 桌面端实时执行
   → Antigravity 原生后台任务：wait_cli.py --session <id> --timeout 3600
   → 后台任务退出码 0 且 completed=true / status=idle
-  → Antigravity 红队审查真实 diff / 源码 / 测试证据
-      ├─ 通过 → 记录 turn_id 与审查结论，推进下一棒
-      └─ 不通过 → 发送返修单（单任务自动返修最多 2 次）
+  → 新棒异构红队：codex_list_models → codex_create_session(workspace, title,
+        sandbox_mode="read-only") → codex_send_task(..., wait=false)
+        → wait_cli.py --backend codex --session <codex_id> --timeout 3600
+    同棒复审：留在原 Codex 会话，codex_send_task(..., wait=false) 自动 resume
+  → 总指挥官结合 Codex 独立审查结论，对真实 diff / 源码 / 测试证据做 P0/P1/P2 裁决
+      ├─ 通过并合入 main → 按规则安全清理已完结的 DSH 与 Codex 旧会话
+      └─ 不通过 → 向 DSH 发送返修单（单任务自动返修最多 2 次）
                     └─ 第 2 次返修后仍不通过 → 停止自动循环，向人类汇报
 ```
+
+Codex 离线或返回 `CODEX_NOT_FOUND` 时，不重试，优雅回落由总指挥官亲自审查并向人类说明。
 
 完整工作流与停止条件见 [`packages/antigravity-plugin-dsh-bridge/skills/dsh-bridge/SKILL.md`](packages/antigravity-plugin-dsh-bridge/skills/dsh-bridge/SKILL.md)。
 
@@ -375,6 +389,8 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 
 ## MCP 工具
 
+工具全集共 **22 个**：11 个 `dsh_*`（DSH 施工）与 11 个 `codex_*`（Codex 独立审查）。两者参数与校验语义对称，`dsh_*` 保持 100% 向后兼容；`codex_*` 统一经 `server/codex_bridge.py` 调用 Codex CLI，先读 `codex_health` / `codex_list_models`。
+
 | 工具 | 参数 | 行为 |
 |---|---|---|
 | `dsh_health` | 无 | 检查本地 bridge 在线与鉴权是否通过。 |
@@ -388,6 +404,17 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 | `dsh_delete_session` | `session_id`（必填，绝不省略或隐式使用默认绑定） | 永久删除空闲且非当前默认绑定的会话；运行中 `SESSION_BUSY`，当前绑定 `SESSION_BOUND`，不存在 `SESSION_NOT_FOUND`，运行时无原生删除能力 `SESSION_DELETE_UNSUPPORTED`。必须先确认无用。 |
 | `dsh_send_task` | `session_id`（可选，省略则用默认绑定）、`prompt`（必填）、`wait`（默认 `false`）、`timeout_sec`（默认 `120`，最大 `120`） | 发送任务并立即返回 `turn_id`；`wait=true` 也只做一次最多 120 秒的等待。 |
 | `dsh_wait_session` | `session_id`（可选，省略则用默认绑定）、`timeout_sec`（默认 `120`，最大 `120`） | 只继续等待，**绝不发送新提示词**；单次 MCP 调用最多 120 秒。 |
+| `codex_health` | 无 | 检查 Codex CLI 是否可用（`version` / `codex_home` / `db_readable`）；`CODEX_NOT_FOUND` 表示离线，应回落总指挥官亲自审查。 |
+| `codex_list_models` | 无 | 实时读取 Codex 当前模型目录（`id`/`name`/`provider`/`reasoning_efforts`/`default_reasoning_effort`/`is_default`）；只能使用返回的 id 与思考档位。 |
+| `codex_list_workspaces` | 无 | 从 Codex 本机状态聚合已有项目（`path`/`name`/`session_count`/`running_count`/`last_updated_at`）。 |
+| `codex_list_sessions` | `workspace`（可选） | 列出 Codex 审查会话（`id`/`title`/`workspace`/`status`/`model`/`model_provider`/`reasoning_effort`/`sandbox_mode`/`current_task_preview`/`token_usage`），可按项目路径过滤。 |
+| `codex_create_session` | `workspace`（必填）、`title`（可选；省略时默认 `Codex <项目名>`）、`model`（可选，来自 `codex_list_models`）、`provider`（可选）、`reasoning_effort`（可选，需匹配所选模型）、`sandbox_mode`（默认 `"read-only"`，可选 `"workspace-write"`/`"danger-full-access"`）、`bind`（默认 `true`） | 在指定项目创建 Codex 命名审查会话，默认只读；新棒异构红队审查先按难度选模型与思考档位。 |
+| `codex_get_binding` | 无 | 读取 Codex 默认绑定（`default_workspace`/`default_session_id`）。 |
+| `codex_bind_session` | `session_id`（必填）、`workspace`（可选） | 校验会话归属并持久化 Codex 默认绑定；省略 `workspace` 时由 Codex bridge 推导项目。 |
+| `codex_set_session_model` | `session_id`（可选，省略用 Codex 默认绑定）、`model`（必填，来自 `codex_list_models`）、`provider`（可选）、`reasoning_effort`（可选，需匹配所选模型） | 仅对空闲 Codex 会话切换模型/思考档位；运行中 `SESSION_BUSY`，未知模型 `MODEL_NOT_FOUND`。 |
+| `codex_delete_session` | `session_id`（必填，绝不省略） | 永久删除空闲且非当前默认绑定的 Codex 会话；运行中 `SESSION_BUSY`、当前绑定 `SESSION_BOUND`、不存在 `SESSION_NOT_FOUND`、CLI 不支持 `SESSION_DELETE_UNSUPPORTED`。清理旧审查会话前必须确认已完结并合入 `main`。 |
+| `codex_send_task` | `session_id`（可选，省略用 Codex 默认绑定）、`prompt`（必填）、`wait`（默认 `false`）、`timeout_sec`（默认 `120`，最大 `120`） | 发送审查/复审提示词；首次以 `codex exec` 启动，后续与同棒复审自动 `codex exec resume` 复用该会话前缀缓存；`wait=false` 立即返回 `turn_id`。 |
+| `codex_wait_session` | `session_id`（可选，省略用 Codex 默认绑定）、`timeout_sec`（默认 `120`，最大 `120`） | 只等待/读取当前 Codex 轮次结果，**绝不发送新提示词**；单次最多 120 秒；`timed_out` 不是失败。 |
 
 工具返回正文是 JSON 文本。工具级失败带 `isError: true` 和 `{ "ok": false, "error": "...", "message": "..." }`；协议层参数错误（例如缺少必填参数）以 JSON-RPC error 返回。
 
@@ -399,21 +426,36 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 - `SESSION_BOUND` / `SESSION_DELETE_UNSUPPORTED`：前者是当前默认绑定受保护，后者是当前 DSH 运行时没有原生删除能力；都必须如实向人类汇报，不得用解绑绕过保护，也不得伪造删除成功。`SESSION_DELETE_FAILED` 等未确认删除会映射为 `500 INTERNAL_ERROR`。
 - `NO_BOUND_SESSION`：省略 `session_id` 且没有可用默认绑定时返回；先 `dsh_list_sessions` + `dsh_bind_session`，或显式传 `session_id`。
 - `dsh_create_session` 创建成功但设置标题或自动绑定失败时，错误结果带 `session_created: true`、`session_id`（以及可用的 `workspace` / `title`），并提示改用 `dsh_bind_session` 完成绑定或直接使用该会话；**不要重复创建**。
+- `codex_*` 的 `CODEX_NOT_FOUND`：Codex CLI 不在 PATH、`DSH_BRIDGE_CODEX_BIN` 指向不可用路径，或 Codex 离线/不可执行；**不要重试或反复探测**，应优雅回落由总指挥官亲自审查并向人类如实说明。`codex_health` 会返回 `version` / `codex_home` / `db_readable` 便于排查。
+- `codex_*` 的 `WORKSPACE_NOT_FOUND` / `SESSION_NOT_FOUND` / `MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED` / `SESSION_BUSY` / `SESSION_BOUND` / `SESSION_DELETE_UNSUPPORTED`：语义与对应的 `dsh_*` 错误一致；先用 `codex_list_workspaces` → `codex_list_sessions(workspace)` → `codex_list_models` 核对真实值；删除受保护会话前必须由人类明确指示并先切换/建立新默认会话，绝不隐式解绑或伪造成功。
+- `codex_wait_session` 与 `dsh_wait_session` 一样只等待、绝不发送新提示词；`codex_wait_session` 的 `timed_out: true` 不是失败，其结果不包含 `turn_id`（以 `codex_send_task` 返回值或会话记录为准）；长时间等待用 `wait_cli.py --backend codex` 分段继续。
 
-如果 `dsh_send_task(wait=true)` 已经成功把任务交给 DSH，但随后的等待请求失败，工具错误结果会附加 `send_accepted: true`、`session_id`、`turn_id`，并明确提示不要重发；此时改用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待。这条保护避免“等待失败 → 重发 → 重复施工”。
+如果 `dsh_send_task(wait=true)` 或 `codex_send_task(wait=true)` 已经成功把任务交给后端，但随后的等待请求失败，工具错误结果会附加 `send_accepted: true`、`session_id`、`turn_id`（若有），并明确提示不要重发；此时改用对应的 `dsh_wait_session` / `codex_wait_session` 或后台 `wait_cli.py`（`--backend dsh|codex`）继续等待。这条保护避免“等待失败 → 重发 → 重复施工/重复审查”。
+
+### 三权分立异构红队闭环（v0.4.0）
+
+- **施工权（DSH）**：总指挥官通过 `dsh_*` 工具把任务单/返修单发给 DSH 并记录 `turn_id`；DSH 在桌面端实时执行，回传真实 diff、源码与测试证据。
+- **审查权（Codex）**：新棒审查开**新的 Codex 命名会话**并归位到对应项目，默认 `sandbox_mode="read-only"`（例如 `审查 M9-2 梦境与演进提案`）；先调用 `codex_list_models` 实时读取模型目录，按难度（T1/T2/T3）选择模型与思考档位，再 `codex_send_task(wait=false)` + 后台 `wait_cli.py --backend codex` 等待。**同棒复审留在原 Codex 会话**，由 `codex_bridge` 自动 `codex exec resume` 复用该会话前缀缓存，不另开会话。
+- **裁决权（总指挥官）**：总指挥官结合 Codex 独立审查结论，对真实 diff / 源码 / 测试证据做 P0/P1/P2 分层裁决。审查通过并合入 `main` 后，按规则安全清理已完结且无用的 DSH 与 Codex 旧会话；Codex 删除同样受 `SESSION_BOUND` 保护，必须先切到新默认并取得人类明确指示，绝不隐式解绑或伪造删除。
+- **离线回落**：若 `codex_health` 或任意 `codex_*` 返回 `CODEX_NOT_FOUND`，视为 Codex 离线/不可用，不重试，优雅回落由总指挥官亲自审查，并向人类说明回落原因；DSH 施工链路不受影响。
+- 完整规则、四把手术刀与自动返修上限（默认 2 次）见 SKILL.md「七、顶级审查」7.1–7.3。
 
 ### 原生后台等待 CLI
 
 `server/wait_cli.py` 是纯 Python 标准库脚本，供 Antigravity 以原生后台任务运行，不占用 MCP 工具调用：
 
 ```text
+# 施工侧（默认 --backend dsh，100% 兼容）
 python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 3600
+
+# 审查侧（v0.4.0，Codex 独立审查会话）
+python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_session_id>" --timeout 3600
 ```
 
-- 读取同一份 `commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）；`--session` 可省略以使用默认绑定；不会把 Token 放进命令行或输出。
-- 内部按每段最多 120 秒循环调用 `GET /sessions/:id/wait`，直到完成、需要人工输入或总预算耗尽；每段不轮询。单段遇到 HTTP 层 `BRIDGE_TIMEOUT` 且总预算未耗尽时，先检查会话仍存在且状态为 `idle`/`running`，再自动续等下一段，不把单段超时误报为失败；会话消失、状态异常或预算耗尽才按错误退出。
-- 结束时只打印一份脱敏 JSON 摘要（附 `segments` 与 `total_elapsed_sec`）：退出码 `0` = 完成（仍需核对 `completed=true` 且 `status="idle"`）、`1` = 超时/bridge 或协议错误、`2` = `input_required` 需人工审批/回答、`130` = 被中断。
-- 超时或错误时不要重发任务；围绕同一会话继续等待或向人类汇报。
+- `--backend dsh|codex`，默认 `dsh`；DSH 后端读取 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG` 指向的文件），Codex 后端通过薄适配器调用 `codex_bridge.CodexBridge` 并读取 Codex home 下的 `commander-bridge.json`。两个后端都支持省略 `--session` 自动使用各自默认绑定（Codex 读取 `codex_bridge.get_binding()["default_session_id"]`）；不会把 Token 放进命令行或输出。
+- DSH 后端内部按每段最多 120 秒循环调用 `GET /sessions/:id/wait`，直到完成、需要人工输入或总预算耗尽；每段不轮询。单段遇到 HTTP 层 `BRIDGE_TIMEOUT` 且总预算未耗尽时，先检查会话仍存在且状态为 `idle`/`running`，再自动续等下一段，不把单段超时误报为失败；会话消失、状态异常或预算耗尽才按错误退出。Codex 后端按 `--timeout` 总预算等待 Codex 当前轮次，**绝不发送新提示词**。
+- 结束时只打印一份脱敏 JSON 摘要（附 `segments` 与 `total_elapsed_sec`）：退出码 `0` = 完成（仍需核对 `completed=true` 且 `status="idle"`）、`1` = 超时/bridge 或协议错误（含 Codex 后端超时/错误）、`2` = `input_required` 需人工审批/回答（当前由 DSH 后端产生）、`130` = 被中断；Codex 后端输出字段与退出码语义与 DSH 一致。
+- 超时或错误时不要重发任务；围绕同一会话继续等待或向人类汇报；Codex 离线（`CODEX_NOT_FOUND`）则回落总指挥官亲自审查。
 
 ## 安全设计摘要
 
@@ -502,7 +544,7 @@ npm install
 npm test
 ```
 
-当前覆盖 **80 个**测试（`node:test`）：
+当前覆盖 **87 个**测试（`node:test`）：
 
 - 配置：创建、幂等、端口优先级、自定义路径、非法 JSON/端口/Token、短 Token 轮换、持久化绑定读取/写入/显式解绑、`defaultSessionId` 回退与文件字段保留；
 - 模型适配器：只暴露脱敏目录、丢弃模型描述/徽章/目录诊断、按 provider 消歧、未知模型/无效思考档位拒绝、目录读取失败不缓存为空列表；
@@ -519,10 +561,10 @@ cd packages/antigravity-plugin-dsh-bridge
 python -m unittest discover -s tests -v
 ```
 
-当前覆盖 **56 个**测试：
+当前覆盖 **86 个**测试：
 
-- 单元：配置加载、路径/环境变量、非回环 host 拒绝、端口/Token 校验、畸形 JSON 不泄露内容；初始化版本协商、11 个工具的目录与参数约束（含 `provider` 消歧与 `dsh_delete_session` schema）、通知无响应、未知方法/工具错误；超时格式与 Token 脱敏；模型选择字段约束（`provider` / `reasoning_effort` 均需要 `model`）；`wait` 工具参数硬上限 120 秒；`wait_cli` 分段、最终段缩短、停止条件、参数校验，以及 `BRIDGE_TIMEOUT` 的会话检查/预算耗尽早退/缺口越界；
-- 端到端（子进程 MCP stdio Server + 本地 Mock Bridge）：`initialize` / `notifications/initialized` / `ping` / `tools/list`、11 个工具的成功路径、`wait=false` + `dsh_wait_session`、项目聚合与过滤、创建/绑定/默认绑定发单、创建成功但绑定失败的恢复提示、并发工具调用与 stdout 不交错、超时不是错误、`input_required`、409/404、发送后等待失败带 `send_accepted`、`dsh_list_models` 的脱敏目录、带模型创建/切换绑定会话模型/模型错误、跨提供商同名模型的 `provider` 消歧、`dsh_delete_session` 成功/忙碌/绑定/不存在/不支持与错误透传、Token 脱敏、配置/鉴权失败、JSON-RPC 错误（-32600/-32601/-32602/-32700）、批量请求、协议错误后连接仍可用、`wait_cli` 后台分段与脱敏。
+- 单元：配置加载、路径/环境变量、非回环 host 拒绝、端口/Token 校验、畸形 JSON 不泄露内容；初始化版本 0.4.0 协商、**22 个工具**（11 个 `dsh_*` + 11 个 `codex_*`，含对称 schema、`codex_create_session` 默认 `read-only` 与 `dsh_delete_session` 强制 `session_id`）的目录与参数约束、通知无响应、未知方法/工具错误；超时格式与 Token 脱敏；模型选择字段约束（`provider` / `reasoning_effort` 均需要 `model`）；`wait` 工具参数硬上限 120 秒（两个后端）；`CodexBridgeError` 工具错误脱敏（`CODEX_NOT_FOUND`）；`wait_cli` 分段、最终段缩短、停止条件、参数校验、`--backend dsh|codex`，以及 `BRIDGE_TIMEOUT` 的会话检查/预算耗尽早退/缺口越界；
+- 端到端（子进程 MCP stdio Server + 本地 Mock Bridge）：`initialize` / `notifications/initialized` / `ping` / `tools/list`（22 个工具）、11 个 `dsh_*` 工具的成功路径、`wait=false` + `dsh_wait_session`、项目聚合与过滤、创建/绑定/默认绑定发单、创建成功但绑定失败的恢复提示、并发工具调用与 stdout 不交错、超时不是错误、`input_required`、409/404、发送后等待失败带 `send_accepted`、`dsh_list_models` 的脱敏目录、带模型创建/切换绑定会话模型/模型错误、跨提供商同名模型的 `provider` 消歧、`dsh_delete_session` 成功/忙碌/绑定/不存在/不支持与错误透传、Token 脱敏、配置/鉴权失败、JSON-RPC 错误（-32600/-32601/-32602/-32700）、批量请求、协议错误后连接仍可用、`wait_cli` 后台分段与脱敏；Codex 侧使用隔离的 `DSH_BRIDGE_CODEX_HOME` 与假 `DSH_BRIDGE_CODEX_BIN`：`codex_health`、`codex_list_models`、`codex_create_session` 默认 `sandbox_mode="read-only"` 并验证假 Codex 实际收到 `read-only` 参数、`codex_send_task(wait=false)` + `codex_wait_session`、`codex_delete_session` 与 `SESSION_BOUND` 保护、`bind`/默认标题/切换模型、缺失会话/项目/模型等工具级错误、JSON-RPC 参数错误，以及 `wait_cli.py --backend codex` 读取默认绑定并完成等待。
 
 ### Windows 安装 / 卸载脚本
 
@@ -532,7 +574,7 @@ python -m unittest discover -s tests -v
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\test-install.ps1
 ```
 
-当前覆盖 **127 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、包含 `client` 的负载复制、`dsh.client` 与 `./client` 导出登记、`skills/dsh-bridge/references/model-profiles.md` 随 `skills` 递归复制、原位文件级热更新（目标父目录被占用时仍保留目录、覆写文件并清理过期旧文件）、热更新失败时原位回滚、卸载删除安装目录中的客户端模块并只清理自己的登记，同时保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
+当前覆盖 **130 条断言**：本地 bundle 登记与旧 patch 迁移、重复安装幂等、非受管 patch / 非本地或指向其他位置的本地 dependency 冲突时不改任何文件、备份、包含 `client` 的负载复制、`server/codex_bridge.py` 随 `server` 目录复制并在热更新后与源文件哈希一致、`dsh.client` 与 `./client` 导出登记、`skills/dsh-bridge/references/model-profiles.md` 随 `skills` 递归复制、原位文件级热更新（目标父目录被占用时仍保留目录、覆写文件并清理过期旧文件）、热更新失败时原位回滚、卸载删除安装目录中的客户端模块并只清理自己的登记，同时保留其他插件与凭据文件、非本地安装的保留等。测试脚本默认使用 `powershell.exe`（Windows PowerShell 5.1）作为子进程，也可用 `-PowerShellExe pwsh` 指定。
 
 POSIX 脚本可用以下命令做语法检查（需要本机有 `bash`）：
 
@@ -566,9 +608,15 @@ agy plugin validate .\packages\antigravity-plugin-dsh-bridge
 | 工具返回 `timed_out: true` | 任务仍在跑，不是错误。单次 `dsh_wait_session` 最多 120 秒；长时间等待用后台 `wait_cli.py` 循环分段，不要重发。 |
 | 后台 `wait_cli.py` 曾出现单段 `BRIDGE_TIMEOUT` | 总预算未耗尽时会先核对会话仍存在且状态正常，再自动续等下一段；只有会话消失、状态异常或预算耗尽才以错误退出。不要因此重发任务。 |
 | 工具返回 `input_required: true` | DSH 正在等待桌面端审批或回答问题；请人类处理，处理后再继续等待，不要绕过。 |
-| 发送后等待报错且带 `send_accepted: true` | 任务已经被接受；记录 `turn_id`，用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待，不要重发。 |
+| 发送后等待报错且带 `send_accepted: true` | 任务已经被接受；记录 `turn_id`，用对应的 `dsh_wait_session` / `codex_wait_session` 或后台 `wait_cli.py`（`--backend dsh|codex`）继续等待，不要重发。 |
+| `codex_health` 返回 `CODEX_NOT_FOUND` | Codex CLI 不在 PATH，或 `DSH_BRIDGE_CODEX_BIN` 指向不可用路径。不要重试或反复探测；优雅回落由总指挥官亲自审查并向人类说明。需要恢复时确认 `codex --version` 可运行后重载 MCP；不影响 `dsh_*` 工具。 |
+| `codex_*` 返回 `WORKSPACE_NOT_FOUND` / `SESSION_NOT_FOUND` / `MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED` | 先用 `codex_list_workspaces` → `codex_list_sessions(workspace=...)` → `codex_list_models` 核对真实项目、会话 ID、模型 id、`provider` 与 `reasoning_efforts`；不要猜测或把不存在的模型/档位传给 `codex_create_session` / `codex_set_session_model`。 |
+| `codex_delete_session` 返回 `SESSION_BOUND` / `SESSION_BUSY` / `SESSION_DELETE_UNSUPPORTED` | `SESSION_BOUND` 表示当前 Codex 默认绑定受保护：先建立/切换到新默认会话并取得人类明确指示，再删除旧会话；`SESSION_BUSY` 等待当前轮次结束；`SESSION_DELETE_UNSUPPORTED` 如实汇报，绝不伪造删除成功。 |
+| `codex_wait_session` 返回 `timed_out: true` 或 `wait_cli.py --backend codex` 退出码 1 | 轮次仍在运行，不是失败；不要重发提示词。继续对同一 Codex 会话调用 `codex_wait_session` 或后台 `wait_cli.py --backend codex`；省略 `--session` 时需要 Codex 默认绑定（否则 `NO_BOUND_SESSION`）。 |
+| `wait_cli.py --backend codex` 报 `NO_BOUND_SESSION` | 未传 `--session` 且 Codex 没有默认绑定；先用 `codex_list_sessions` 核对，再 `codex_bind_session` 或在命令中显式传 `--session <codex_id>`。 |
+| Antigravity 中看不到 `codex_*` 工具 | 确认安装目录含 `server/codex_bridge.py`、MCP Server 已重载（工具全集应为 22 个）；`codex_*` 需要本机 Codex CLI 可用，离线时工具仍会注册但调用返回 `CODEX_NOT_FOUND`。 |
 | 插件没有启动 / 工具不存在 | 检查 profile `package.json` 的 `dependencies` 是否含 `dsh-plugin-commander-bridge`、`dsh.profile.bundles` 是否含同名项；检查 `node_modules/dsh-plugin-commander-bridge` 是否含 `lib/index.js`、`client/index.js`、`cordis.patch.yml`、`locale`、`assets/icon.svg`；重启 DSH。旧版本还要确认 profile 根 `cordis.patch.yml` 没有残留的同名未受管行。查看 DSH 日志中是否有 `dsh-bridge failed to start`。 |
-| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.3 或更高版本，且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板在插件详情「设置」页与会话顶部「桥接 / Bridge」标签页均可使用。 |
+| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.4.0 或更高版本（设置面板自 0.3.3 起引入），且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板在插件详情「设置」页与会话顶部「桥接 / Bridge」标签页均可使用。 |
 | 端口被占用 | 设置插件 `config.port` 或环境变量 `DSH_BRIDGE_PORT`，重启 DSH；确认 `commander-bridge.json` 的 `port` 和 Antigravity 端读取到的配置一致。 |
 | Antigravity 中看不到 `dsh_*` 工具 | 确认插件目录在 `.gemini/config/plugins/dsh-bridge`、MCP 服务器状态为已连接、`python` 在 PATH 中、`mcp_config.json` 的 `${PLUGIN_ROOT}` 能解析到 `server/mcp_server.py`；重新加载 MCP。 |
 | 出现 `[REDACTED]` | 说明服务端响应里意外出现了 Token，已被客户端脱敏。不要追问或复述该值，停止相关操作并向人类汇报。 |
@@ -600,13 +648,14 @@ POSIX 卸载脚本同样只移除本插件的登记和确认归属的目录，�
 ## 设计边界与说明
 
 - 本工具是**单机单用户**的本地协同桥，不是通用远程执行平台；不要把端口或配置暴露到网络。
-- 不会擅自创建、删除或自动切换目标会话；创建仅限人类明确授权、且在选定的已有项目内进行；删除仅在确认会话无用、空闲且非当前默认绑定后执行，运行时无原生删除能力时如实报错。发送前仍须通过 `dsh_list_workspaces` / `dsh_list_sessions` 核对归属。默认绑定只是单机便捷目标，用户显式指定的 `session_id` 优先，`dsh_delete_session` 也绝不使用隐式默认绑定。
-- 模型选择只读 DSH 当前真实目录，不内置列表、不允许任意模型 ID；`model` / `provider` / `reasoning_effort` 在创建或切换前对照目录校验，失败不会悄悄回退。MCP `dsh_create_session` / `dsh_set_session_model` 接受可选 `provider` 解决跨提供商同名模型歧义；省略且无法用默认项唯一确定时返回 `MODEL_AMBIGUOUS`。
+- DSH 与 Codex 两个后端都不会擅自创建、删除或自动切换目标会话；创建仅限人类明确授权、且在选定的已有项目内进行；删除仅在确认会话无用、空闲且非当前默认绑定后执行，运行时/CLI 无原生删除能力时如实报错。发送前仍须通过各自 `*_list_workspaces` / `*_list_sessions` 核对归属。默认绑定只是单机便捷目标，用户显式指定的 `session_id` 优先，`dsh_delete_session` / `codex_delete_session` 也绝不使用隐式默认绑定。
+- 模型选择只读当前真实目录（DSH 的模型目录或 `codex_list_models` 返回的 Codex 目录），不内置列表、不允许任意模型 ID；`model` / `provider` / `reasoning_effort` 在创建或切换前对照目录校验，失败不会悄悄回退。MCP `dsh_create_session` / `codex_create_session` / `dsh_set_session_model` / `codex_set_session_model` 接受可选 `provider` 解决跨提供商同名模型歧义；省略且无法用默认项唯一确定时返回 `MODEL_AMBIGUOUS`。
 - DSH 设置面板只用于桥接状态、默认绑定、新建命名会话、会话模型/思考档位与安全删除空闲非绑定会话，不是通用配置编辑器；它会只读展示桥接状态并按需展示 DSH 原生返回的会话信息，不显示 Token，也不通过回环 HTTP 或浏览器存储传递 Token。
-- MCP 工具调用保持轻量：`dsh_send_task` 默认不等待，单次等待类工具最多 120 秒；长时间无人值守等待由 Antigravity 原生后台任务 `wait_cli.py` 分段完成，后台任务结束后再唤醒审查，不占用模型上下文轮询。
-- `wait_cli.py` 的 `BRIDGE_TIMEOUT` 容错只针对 HTTP 层单段超时，且必须具备剩余总预算与会话仍存在两个条件；它不改变完成判定，也不会自动重发任务。
-- 完成判定以 DSH 官方事件/游标证据为准：`completed=true` 且 `status=idle` 才进入审查；`timed_out`、`input_required` 与任何错误都不是完成。
-- 桥接层不替代 Antigravity 的审查责任：施工结果必须由总指挥官基于真实 diff、源码和测试证据做红队审查。
+- MCP 工具调用保持轻量：`dsh_send_task` / `codex_send_task` 默认不等待，单次等待类工具最多 120 秒；长时间无人值守等待由 Antigravity 原生后台任务 `wait_cli.py --backend dsh|codex` 分段完成，后台任务结束后再唤醒总指挥官审查，不占用模型上下文轮询。`codex_wait_session` 绝不发送新提示词。
+- `wait_cli.py` 的 `BRIDGE_TIMEOUT` 容错只针对 DSH 后端的 HTTP 层单段超时，且必须具备剩余总预算与会话仍存在两个条件；Codex 后端按 `--timeout` 等待 Codex 当前轮次，超时/错误同样不重发任务；它不改变完成判定。
+- 完成判定以官方会话事件/游标证据为准（DSH 与 Codex 相同）：`completed=true` 且 `status=idle` 才进入审查；`timed_out`、`input_required` 与任何错误都不是完成。
+- 桥接层不替代总指挥官的审查责任：施工结果必须由总指挥官基于真实 diff、源码和测试证据做最终裁决；v0.4.0 起可由只读 Codex 命名会话提供独立红队审查，Codex 离线时总指挥官亲自审查。
+- 三权分立异构红队的边界：Codex 只作为独立审查者（默认 `sandbox_mode="read-only"`），不拥有施工与最终裁决权；DSH 施工、Codex 审查、总指挥官裁决三者职责分离。同棒复审必须留在原 Codex 会话以复用前缀缓存。
 - `SKILL.md` 的自动返修上限默认 2 次，是人类授权的防死循环护栏；第 2 次返修后仍不通过必须停下汇报，不能擅自继续循环。
 
 ## 许可

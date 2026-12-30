@@ -1,6 +1,6 @@
 ---
 name: dsh-bridge
-description: 跨项目协同内核：通过本地回环桥接选择/创建/绑定/安全清理 DeepSeek Harness 会话，按任务难度与所选模型自适应选择推理档位，发送任务单并使用后台等待；用于总指挥官与施工执行者之间的无人值守协同、默认 FAIL 验收、四把手术刀审查、有限返修与下一棒推进。
+description: 跨项目协同内核：通过本地回环桥接选择/创建/绑定/安全清理 DeepSeek Harness 会话，按任务难度与所选模型自适应选择推理档位，发送任务单并使用后台等待；用于总指挥官与施工执行者之间的无人值守协同、DSH 施工 × Codex 独立红队审查的三权分立闭环、默认 FAIL 验收、四把手术刀审查、有限返修与下一棒推进。
 ---
 
 # 跨项目协同内核（dsh-bridge）
@@ -11,7 +11,7 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 
 ## 一、不可协商的红线
 
-1. **只走本地 bridge**：只使用 `dsh_*` 工具与插件自带 `server/wait_cli.py`；不访问外部网络，不读取 `~/.dsh/.credentials.yaml` 或任何 API 密钥，不索要、不打印、不写入 Token。
+1. **只走本地 bridge**：只使用 `dsh_*` / `codex_*` 工具与插件自带 `server/wait_cli.py`；不访问外部网络，不读取 `~/.dsh/.credentials.yaml`、`~/.codex/` 的认证/凭据文件或任何 API 密钥，不索要、不打印、不写入 Token。
 2. **先归位，再发单**：先 `dsh_list_workspaces` 让人类选项目，再 `dsh_list_sessions(workspace=...)` 核对 `session_id`、标题、工作区、状态；已有绑定用 `dsh_get_binding` 复核。身份不符或不存在时停下确认，**绝不擅自改发到另一个会话**。
 3. **模型只选 DSH 实时目录**：用 `dsh_list_models` 读取当前真实可用的模型、`provider`、`reasoning_efforts` 与默认项；只传返回的 id。绝不硬编码、猜测或拼接不存在的模型/档位。跨提供商同名模型用 `provider` 消歧，不擅自挑一个。
 4. **不撞车**：发单前确认目标 `status === "idle"`。`SESSION_BUSY`、运行中或已有在途轮次时，不重复发送、不并发塞任务、不强切模型，先等待。同一会话的返修优先于排队的新任务。
@@ -42,6 +42,8 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 - `SESSION_DELETE_UNSUPPORTED`（HTTP 501）：当前 DSH 运行时没有原生删除能力；如实汇报，**绝不伪造删除成功**。
 - 删除不可撤销；不要删除近期仍需审查、可能作为缓存复用或归属不确定的会话。删除后记录会话 id、标题与确认依据。
 
+Codex 审查会话同样遵守本节：清理前必须获得人类确认“此会话确认无用，删除后不可恢复”；仅当旧 Codex 会话 `status === "idle"` 且不是当前 Codex 默认绑定时，才调用 `codex_delete_session(session_id)`。`SESSION_BUSY` / `SESSION_BOUND` / `SESSION_NOT_FOUND` / `SESSION_DELETE_UNSUPPORTED` 的处理与上列 DSH 语义一致；旧 Codex 会话仍是默认绑定时，先确认新的默认审查会话并取得人类明确指示后再删旧会话，不为删除而擅自解绑。
+
 ## 三、任务书：20% 边界 / 80% 实现
 
 每张任务单先花约 20% 精力把**边界**钉死，再交付 80% 实现与证据。边界不清时先问人类或先做只读探路，不要靠大范围盲搜和试错假装推进。
@@ -58,10 +60,10 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 ## 四、模型与推理档位自适应
 
 1. **先判任务难度**：T1 极简修补（约单点、单文件小改，≤30 行有效改动）→ 默认 L1；T2 常规切片（已知契约、常规实现/测试，≤400 行）→ 默认 L2；T3 复杂架构与疑难排障（跨模块不变量、并发、缓存、权限/安全、迁移、根因未知）→ 默认 L3。拿不准向上取一档，但写明理由；不得为追求“最强”把 T1 标成 T3。
-2. **再读模型手册**：以 `dsh_list_models` 实际返回为唯一可执行事实，按 [`references/model-profiles.md`](references/model-profiles.md) 对应厂商/型号行选择档位。**最优档是满足质量门槛的最低档**；目录缺少推荐档时按手册“相邻档回退”。
+2. **再读模型手册**：DSH 施工以 `dsh_list_models`、Codex 独立审查以 `codex_list_models` 的实际返回为唯一可执行事实，按 [`references/model-profiles.md`](references/model-profiles.md) 对应厂商/型号行选择档位。**最优档是满足质量门槛的最低档**；目录缺少推荐档时按手册“相邻档回退”。
 3. **升高档的门槛**：T3 首次 L3；只有手册列出的 L4 条件（超复杂架构、深层不变量、首次 L3 失败等）才升 L4。T1 不用 L4；Flash/mini/nano/快速线只用于其能力范围内的有界切片。
 4. **中途换档尊重缓存差异**：同一执行轮次不改档；返修默认保持同 `model/provider/effort`。换档只在轮次边界，并先写紧凑交接（目标、已完成、剩余、坐标、失败证据）。Anthropic、Google 等缓存高度敏感线优先新会话交接；其他线也不得在长循环中反复高低切档。
-5. **`provider` 消歧**：MCP 的 `dsh_create_session` 与 `dsh_set_session_model` 已支持可选 `provider`；同名模型跨提供商时传 `dsh_list_models` 返回的 `provider`。`provider` 必须与 `model` 同时出现，不要只传 provider。
+5. **`provider` 消歧**：MCP 的 `dsh_create_session` / `dsh_set_session_model` 与 `codex_create_session` / `codex_set_session_model` 均支持可选 `provider`；同名模型跨提供商时传对应 `*_list_models` 返回的 `provider`。`provider` 必须与 `model` 同时出现，不要只传 provider。
 
 ## 五、工具与返回语义
 
@@ -77,6 +79,17 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 | `dsh_get_binding` / `dsh_bind_session` | 读取/持久化默认绑定；绑定前校验会话存在并推导或核对项目。 |
 | `dsh_send_task` | `prompt` 必填；可选 `session_id`、`wait=False`、`timeout_sec=120`。默认立即返回 `turn_id`。 |
 | `dsh_wait_session` | 只继续等待，**绝不发送新提示词**；单次最多 120 秒。 |
+| `codex_health` | 检查 Codex CLI 是否可用、版本与 `codex_home` / `db_readable`；离线时走 7.1 的回落。 |
+| `codex_list_workspaces` | 列出 Codex 已有项目目录与会话计数，供审查会话归位。 |
+| `codex_list_sessions(workspace?)` | 列出 Codex 会话（含 `status`、`sandbox_mode`、模型/档位与当前任务摘要），可按项目精确过滤。 |
+| `codex_list_models` | 返回 Codex 侧当前真实模型目录、`provider`、`reasoning_efforts` 与默认项；审查选型只读它。 |
+| `codex_create_session` | `workspace` 必填；可选 `title`（省略时自动命名）、`model`、`provider`、`reasoning_effort`、`sandbox_mode`（默认 `"read-only"`）、`bind`（默认 true）。 |
+| `codex_get_binding` | 读取 Codex 默认项目/会话绑定。 |
+| `codex_bind_session(session_id, workspace?)` | 绑定已有 Codex 会话为默认审查目标；先核对工作区与归属。 |
+| `codex_set_session_model` | `model` 必填；可选 `session_id`（省略用默认 Codex 绑定）、`provider`、`reasoning_effort`；只对空闲 Codex 会话，不发任务。 |
+| `codex_send_task` | `prompt` 必填；可选 `session_id`、`wait=False`、`timeout_sec`（默认/硬顶 120）；默认立即返回 `turn_id`，已有会话自动 `resume`。 |
+| `codex_wait_session` | 只继续等待，**绝不发送新提示词**；单次最多 120 秒。 |
+| `codex_delete_session` | `session_id` 必填；只删空闲且非当前默认绑定的 Codex 会话；先取得人类确认。 |
 
 工具返回正文为 JSON 文本；工具级失败带 `isError: true` 与 `{ok:false, error, message}`，协议参数错误是 JSON-RPC error。
 
@@ -85,8 +98,12 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 - `SESSION_NOT_FOUND` / `WORKSPACE_NOT_FOUND`：回到列表重新核对，不猜测替代。
 - `MODEL_NOT_FOUND` / `MODEL_AMBIGUOUS` / `REASONING_EFFORT_NOT_SUPPORTED`：重新 `dsh_list_models`，只使用真实 id；同名模型跨提供商时带 `provider`。
 - `timed_out: true`：仍在跑，不是失败；续等，不重发。`input_required: true`：停下汇报人类处理，不绕过。
-- `send_accepted: true`：任务已投递但等待失败；记录 `turn_id`，用 `dsh_wait_session` 或 `wait_cli.py` 续等，**不得重发**。
+- `send_accepted: true`：任务已投递但等待失败；记录 `session_id` 与 `turn_id`，用对应后端的 `dsh_wait_session` / `codex_wait_session` 或 `wait_cli.py --backend dsh|codex` 续等，**不得重发**。
 - `dsh_create_session` 带 `session_created: true`：不要重复创建，用返回的 `session_id` 收尾。
+- `CODEX_NOT_FOUND`（或 Codex CLI 不可用 / 版本探测超时）：Codex 红队离线，记录原因后由总指挥官亲自审查（见 7.1），不得伪造 Codex 审查已执行。
+- `NO_BOUND_SESSION`：`codex_wait_session` / `codex_set_session_model` 省略 `session_id` 时没有默认 Codex 绑定；先创建/绑定或显式传 `session_id`。
+- `WORKSPACE_MISMATCH`：Codex 会话与指定工作区不符；停下复核，不猜测替代。
+- `INVALID_TITLE`：标题为空或不可见；创建时给可见标题（MCP 未传 `title` 时会自动补默认标题）。
 
 ### 原生后台等待
 
@@ -95,6 +112,14 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 ```text
 python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 3600
 ```
+
+Codex 独立审查会话使用同一脚本的 Codex 后端：
+
+```text
+python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_session_id>" --timeout 3600
+```
+
+`--backend` 可选 `dsh` / `codex`，默认 `dsh`（完全向后兼容）。`--backend codex` 且省略 `--session` 时自动读取 Codex 默认绑定；完成的会话不会自动切回 DSH。两种后端共用同一脱敏 JSON 摘要与退出码语义。
 
 `--timeout` 是总预算（默认 3600，最大 86400）；内部每段最多 120 秒。单段 `BRIDGE_TIMEOUT` 且预算未耗尽时，先核对会话仍存在且状态正常，再续等下一段；此容错不改变完成判定。结束只输出脱敏 JSON 摘要。退出码：`0` 完成、`1` 超时/错误、`2` 需人工输入、`130` 被中断。不要用 MCP 循环硬等长任务，也不要因单段超时重发。完整判定：退出码 `2` 或 `input_required=true` → 汇报人类停机；退出码 `1` → 依据状态续等或汇报，绝不重发。
 
@@ -106,19 +131,34 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 4. **发任务单**：确认 `status === "idle"` 后 `dsh_send_task(wait=False)`，显式传 `session_id` 防串会话，记录 `turn_id`。
 5. **后台等待**：启动 `wait_cli.py`；期间不轮询、不重发。
 6. **判定**：退出码 0 且 `completed=true`、`status="idle"` 才进入审查；超时/人工输入/错误按上文处理。
-7. **红队审查**：见下一节。默认 FAIL；只有亲自重跑全量必需回归并核验证据后才可 PASS。
-8. **返修或推进**：不通过则用同一 `session_id`、同一模型/档位发聚焦返修单（引用上一 `turn_id` 与失败证据），再启动后台等待；通过则记录 `turn_id`、摘要、审查结论、测试证据，推进下一棒并释放排队任务。
+7. **红队审查**：见下一节；优先按 7.1 交独立 Codex 红队审查（DSH 施工 × Codex 独立审查），Codex 离线时回落总指挥官亲自审查。默认 FAIL；只有亲自重跑全量必需回归并核验证据后才可 PASS。
+8. **返修或推进**：不通过则用同一 DSH `session_id`、同一模型/档位发聚焦返修单（引用上一 `turn_id` 与失败证据），再启动后台等待；若问题来自 Codex 红队审查，DSH 返修完成后回原 Codex 审查会话复审。通过则记录 `turn_id`、摘要、审查结论、测试证据，推进下一棒并释放排队任务。
 
 ## 七、顶级审查：四把手术刀
 
 审查不是读施工者摘要，而是以反方立场攻击真实证据。每条问题给 `文件:行`、可复现反例、风险等级与最干净修法。
+
+### 7.1 三权分立异构红队审查（DSH 施工 × Codex 独立审查）
+
+默认由 **DSH 施工（执行权）× Codex 独立红队（审查权）× 总指挥官（裁决与放行权）** 形成三权分立；合并 `main`、删除会话等不可逆动作仍须人类明确确认。Codex 只做独立审查，不代替 DSH 施工，也不得在审查会话里写仓库。
+
+1. **新棒审查开新 Codex 命名会话**：先用 `codex_list_workspaces` 按真实项目归位（不臆造路径），再用 `codex_create_session(workspace, title, sandbox_mode="read-only", bind=true, ...)` 开独立审查会话；标题为可见可识别的 `<棒次/主题> 审查`，例如 `审查 M9-2 梦境与演进提案`。`sandbox_mode` 保持默认 `"read-only"`；不要为“方便验证”升级为可写权限。
+2. **实时按难度选型**：调用 `codex_list_models` 读取 Codex 当前真实目录，结合 `references/model-profiles.md` 的档位原则按 T1/T2/T3 选择满足质量门槛的最低模型与思考档位；只使用目录返回的 `model`、`provider`、`reasoning_efforts`，跨提供商同名时带 `provider`，记录选型理由。
+3. **独立送审与等待**：确认审查会话 `status === "idle"` 后，用 `codex_send_task(session_id=<review_id>, prompt=<任务边界 + DSH 自验证据 + 真实 diff/测试输出 + 审查要求>, wait=false)` 投递并记录 `turn_id`；用 `codex_wait_session` 或 `wait_cli.py --backend codex --session <review_id> --timeout 3600` 等待。审查要求 Codex 以默认 FAIL 立场给出 `文件:行`、可复现反例、P0/P1/P2 分级与最干净修法。
+4. **同棒复审留在原 Codex 会话**：Codex 发现问题时，总指挥官向原 DSH 施工会话发聚焦返修单；DSH 返修完成后，回**原 Codex 审查会话**用 `codex_send_task` 投递增量证据复审，不新建 Codex 会话。桥接会自动 `resume` 原会话以复用前缀缓存；复审保持同一 `model` / `provider` / `reasoning_effort`，只在轮次边界换档。
+5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 用 `dsh_delete_session`，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
+6. **Codex 离线优雅回落**：若 Codex 侧返回 `CODEX_NOT_FOUND`（或 CLI 不可用 / 版本探测超时），记录不可用原因，不循环重试、不伪造 Codex 审查；由总指挥官亲自按 7.2 四把手术刀完成审查，并在审查结论中明确标注“Codex 离线，已回落总指挥官亲自审查”。`NO_BOUND_SESSION`、`SESSION_BUSY` 等可修复错误按错误语义先创建/绑定、等待或换显式 `session_id`，不要误判为离线。
+
+异构红队是独立证据来源，不替代总指挥官的裁决；Codex 审查 PASS 不等于验收 PASS，仍须亲自核对 diff、重跑测试并确认红线未破。
+
+### 7.2 四把手术刀
 
 1. **守系统不变量**：找出契约、并发/竞态、状态机、权限/安全边界、幂等/重试、顺序、事务、资源上限与错误恢复；检查调用方、失败路径与卸载清理，而不只看新增函数。任何“为了过测试而破坏不变量”直接阻断。
 2. **找缺失代码**：从需求反推**应该存在但 diff 里没有**的东西：缺失校验、错误分支、清理/回滚、迁移兼容、失败测试、旧调用方适配、文档/导出登记。只实现 happy path 或漏掉拒绝路径，按缺失代码处理。
 3. **破 AI 测试剧场**：警惕自证式断言（把实现照抄成期望）、mock 掉真实不变量、只测 happy path、弱化/删除既有强断言、快照吞掉差异、测试根本没跑或只跑子集、“全绿”但无新增边界。要求失败路径/边界/并发测试与真实命令输出；禁止通过改测试降低标准来让实现通过。
 4. **Ousterhout 复杂度三标尺 & 深模块**：审查变更放大、认知负荷、未知的未知（辅看依赖/晦涩/行数）；优先简单接口隐藏复杂实现（深模块）。反套壳：拒绝只转发、只改名、只加层的薄包装；反重复造轮子：优先使用已有能力/依赖/测试夹具，不复制粘贴再包装。复杂度上升而无明显收益，按设计债处理。
 
-### 分层裁决与熔断
+### 7.3 分层裁决与熔断
 
 - **P0（立即阻断）**：数据丢失/不可逆误删、安全或凭据风险、伪造完成/伪造测试、绕过系统保护、让生产/仓库不可用。立刻停止推进并汇报人类；不得以“后续再修”通过。
 - **P1（阻断）**：正确性/契约/兼容性/竞态/边界/权限缺陷，缺失关键测试，显著破坏不变量，或引入真实回归。必须清零后才可 PASS。
@@ -128,8 +168,8 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 
 ## 八、Token 与敏感信息
 
-- `dsh_*` 与 `wait_cli.py` 自动读取 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）；你不需要也不应该读取该文件。
-- `wait_cli.py` 命令行只传 `--session` 与 `--timeout`；Token 绝不进命令行、任务单、日志或对话。
+- `dsh_*` 与 `wait_cli.py --backend dsh` 自动读取 `~/.dsh/commander-bridge.json`（或 `DSH_BRIDGE_CONFIG`）；`codex_*` 与 `wait_cli.py --backend codex` 自动读取 Codex home（默认 `~/.codex/`，可用 `DSH_BRIDGE_CODEX_HOME` 隔离）下的桥接状态；你不需要也不应该读取这些桥接状态/配置文件。
+- `wait_cli.py` 命令行只传 `--backend`、`--session` 与 `--timeout`；Token 绝不进命令行、任务单、日志或对话。
 - 设置面板通过原生插件 Remote 通道读写绑定与会话；Token 不出现在浏览器页面、DOM 或页面状态。不要从页面、浏览器存储或开发者工具索取 Token。
 - Bridge 只监听 `127.0.0.1`；拒绝绕过认证、跨 Origin 访问或把端口暴露公网。
 - 输出出现 `[REDACTED]` 或疑似凭据：不要复述或传播，停止相关操作并汇报人类。
@@ -151,4 +191,4 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --session "<session_id>" --timeout 360
 
 ## 十、向人类回复
 
-PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、实际模型与档位、审查结论、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、删除不可恢复的事实或需要人类做的决定。
+PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、实际模型与档位、审查结论（含 Codex 红队通过或离线回落说明）、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、删除不可恢复的事实或需要人类做的决定。

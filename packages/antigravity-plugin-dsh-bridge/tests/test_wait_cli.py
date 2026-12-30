@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "server"
 if str(SERVER_DIR) not in sys.path:
@@ -140,6 +146,11 @@ class WaitForCompletionTests(unittest.TestCase):
         args = parser.parse_args([])
         self.assertIsNone(args.session)
         self.assertEqual(args.timeout, 3600.0)
+        self.assertEqual(args.backend, "dsh")
+        self.assertEqual(parser.parse_args(["--backend", "codex"]).backend, "codex")
+        self.assertEqual(parser.parse_args(["--backend", "dsh"]).backend, "dsh")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--backend", "other"])
 
     def test_bridge_timeout_checks_session_and_continues(self) -> None:
         for status in ("running", "idle"):
@@ -218,6 +229,129 @@ class WaitForCompletionTests(unittest.TestCase):
             wait_cli.wait_for_completion(client, "s", 3600.0, clock=clock)
         self.assertEqual(caught.exception.code, "BRIDGE_PROTOCOL_ERROR")
         self.assertEqual(len(client.calls), 1)
+
+
+class CodexWaitClientTests(unittest.TestCase):
+    def test_adapter_get_session_and_error_translation(self) -> None:
+        class FakeBridge:
+            def list_sessions(self) -> list[dict[str, Any]]:
+                return [{"id": "codex-a", "status": "running"}]
+
+            def wait_session(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
+                raise wait_cli.codex_bridge.CodexBridgeError(
+                    "SESSION_NOT_FOUND", f"Session '{session_id}' was not found."
+                )
+
+        client = wait_cli.CodexWaitClient(FakeBridge())
+        self.assertEqual(client.get_session("codex-a"), {"id": "codex-a", "status": "running"})
+        self.assertIsNone(client.get_session("missing"))
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            client.wait_session("codex-a", 1.0)
+        self.assertEqual(caught.exception.code, "SESSION_NOT_FOUND")
+        self.assertIn("was not found", caught.exception.message)
+
+    def test_adapter_get_session_translates_errors(self) -> None:
+        class BrokenBridge:
+            def list_sessions(self) -> list[dict[str, Any]]:
+                raise wait_cli.codex_bridge.CodexBridgeError("STATE_CORRUPT", "Bridge state is not valid JSON.")
+
+        client = wait_cli.CodexWaitClient(BrokenBridge())
+        with self.assertRaises(wait_cli.BridgeRequestError) as caught:
+            client.get_session("codex-a")
+        self.assertEqual(caught.exception.code, "STATE_CORRUPT")
+
+
+class CodexBackendMainTests(unittest.TestCase):
+    session_id = "codex-session"
+
+    def _write_state(
+        self,
+        home: Path,
+        *,
+        turn_status: str,
+        message: str = "",
+        bind: bool = True,
+    ) -> None:
+        state = {
+            "version": 1,
+            "default_workspace": None,
+            "default_session_id": self.session_id if bind else None,
+            "pending_sessions": {
+                self.session_id: {
+                    "session_id": self.session_id,
+                    "title": "Codex wait test",
+                    "workspace": str(home),
+                }
+            },
+            "session_models": {},
+            "last_turn": {
+                self.session_id: {
+                    "turn_id": "turn-1",
+                    "status": turn_status,
+                    "started_at": 1,
+                    "finished_at": 2 if turn_status != "running" else None,
+                    "last_assistant_message": message,
+                    "error": None,
+                    "returncode": 0,
+                }
+            },
+            "aliases": {},
+            "deleted_sessions": {},
+        }
+        (home / "commander-bridge.json").write_text(
+            json.dumps(state, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def _run(self, home: Path, argv: list[str]) -> tuple[int, dict[str, Any]]:
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_HOME": str(home)}):
+            with contextlib.redirect_stdout(output):
+                code = wait_cli.main(argv)
+        return code, json.loads(output.getvalue())
+
+    def test_codex_backend_completes_from_default_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._write_state(home, turn_status="completed", message="codex done")
+            code, payload = self._run(home, ["--backend", "codex", "--timeout", "5"])
+        self.assertEqual(code, 0)
+        self.assertIs(payload["completed"], True)
+        self.assertEqual(payload["status"], "idle")
+        self.assertEqual(payload["session_id"], self.session_id)
+        self.assertEqual(payload["last_assistant_message"], "codex done")
+        self.assertGreaterEqual(payload["segments"], 1)
+        self.assertNotIn("token", payload)
+
+    def test_codex_backend_running_session_times_out_with_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._write_state(home, turn_status="running")
+            code, payload = self._run(home, ["--backend", "codex", "--timeout", "0.3"])
+        self.assertEqual(code, 1)
+        self.assertIs(payload["timed_out"], True)
+        self.assertIs(payload["completed"], False)
+        self.assertEqual(payload["status"], "running")
+        self.assertEqual(payload["session_id"], self.session_id)
+        self.assertGreater(payload["total_elapsed_sec"], 0)
+
+    def test_codex_backend_without_binding_is_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self._write_state(home, turn_status="completed", bind=False)
+            code, payload = self._run(home, ["--backend", "codex", "--timeout", "5"])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["ok"], False)
+        self.assertEqual(payload["error"], "NO_BOUND_SESSION")
+
+    def test_codex_backend_binding_failure_is_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            error = wait_cli.codex_bridge.CodexBridgeError("STATE_READ_FAILED", "Unable to read bridge state.")
+            with mock.patch.object(wait_cli.codex_bridge, "get_binding", side_effect=error):
+                code, payload = self._run(home, ["--backend", "codex", "--timeout", "5"])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["ok"], False)
+        self.assertEqual(payload["error"], "STATE_READ_FAILED")
 
 
 if __name__ == "__main__":

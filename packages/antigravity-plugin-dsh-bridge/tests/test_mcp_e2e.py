@@ -19,6 +19,14 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from mock_bridge import MODEL_CATALOG, MockBridge  # noqa: E402
+from test_codex_bridge import (  # noqa: E402
+    ALT_MODEL,
+    DEFAULT_CATALOG,
+    DEFAULT_CONFIG,
+    FAKE_CODEX,
+    REAL_THREAD,
+    SLASH_MODEL,
+)
 
 SERVER_PATH = TESTS_DIR.parent / "server" / "mcp_server.py"
 
@@ -26,7 +34,11 @@ SERVER_PATH = TESTS_DIR.parent / "server" / "mcp_server.py"
 class McpSession:
     """Interactive JSON-RPC client around the stdio server subprocess."""
 
-    def __init__(self, config_path: Path | str | None) -> None:
+    def __init__(
+        self,
+        config_path: Path | str | None,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -34,6 +46,8 @@ class McpSession:
             env.pop("DSH_BRIDGE_CONFIG", None)
         else:
             env["DSH_BRIDGE_CONFIG"] = str(config_path)
+        if extra_env:
+            env.update({key: str(value) for key, value in extra_env.items()})
         self.process = subprocess.Popen(
             [sys.executable, str(SERVER_PATH)],
             stdin=subprocess.PIPE,
@@ -197,7 +211,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.3"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.0"},
             },
         )
         if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
@@ -237,16 +251,18 @@ class McpBridgeE2ETests(unittest.TestCase):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.3.3"},
+                "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.0"},
             },
         )
         self.assertNotIn("error", response)
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
-        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.3.3"})
+        self.assertEqual(result["serverInfo"], {"name": "dsh-bridge", "version": "0.4.0"})
         self.assertFalse(result["capabilities"]["tools"]["listChanged"])
         self.assertIn("dsh_list_workspaces", result["instructions"])
         self.assertIn("dsh_list_models", result["instructions"])
+        self.assertIn("codex_list_models", result["instructions"])
+        self.assertIn("--backend codex", result["instructions"])
         self.assertIn("wait_cli.py", result["instructions"])
 
         self.mcp.notify("notifications/initialized", {})
@@ -272,6 +288,17 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
+                "codex_health",
+                "codex_list_models",
+                "codex_list_sessions",
+                "codex_list_workspaces",
+                "codex_create_session",
+                "codex_get_binding",
+                "codex_bind_session",
+                "codex_set_session_model",
+                "codex_delete_session",
+                "codex_send_task",
+                "codex_wait_session",
             ],
         )
         for tool in tools:
@@ -305,7 +332,7 @@ class McpBridgeE2ETests(unittest.TestCase):
             payload,
             {
                 "ok": True,
-                "version": "0.3.3",
+                "version": "0.4.0",
                 "pid": 1234,
                 "port": self.bridge.port,
                 "uptime_sec": 42,
@@ -501,6 +528,17 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_delete_session",
                 "dsh_send_task",
                 "dsh_wait_session",
+                "codex_health",
+                "codex_list_models",
+                "codex_list_sessions",
+                "codex_list_workspaces",
+                "codex_create_session",
+                "codex_get_binding",
+                "codex_bind_session",
+                "codex_set_session_model",
+                "codex_delete_session",
+                "codex_send_task",
+                "codex_wait_session",
             ],
         )
 
@@ -1168,6 +1206,283 @@ class McpBridgeE2ETests(unittest.TestCase):
                 self.bridge.sessions.pop(session_id, None)
             if bound_session_id is not None:
                 self.bridge.sessions.pop(bound_session_id, None)
+
+
+class McpCodexE2ETests(unittest.TestCase):
+    """Real stdio MCP subprocess over an isolated Codex home and fake CLI."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="codex-mcp-e2e-")
+        cls.root = Path(cls._tmp.name)
+        cls.home = cls.root / "codex-home"
+        cls.home.mkdir()
+        cls.workspace = cls.root / "Project Alpha"
+        cls.workspace.mkdir()
+        cls.log_path = cls.root / "fake-codex.jsonl"
+        cls.fake_script = cls.root / "fake_codex.py"
+        cls.fake_script.write_text(
+            "#!" + sys.executable + "\n" + FAKE_CODEX,
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            cls.fake_bin = cls.root / "fake_codex.cmd"
+            cls.fake_bin.write_text(
+                '@echo off\r\n"' + sys.executable + '" "' + str(cls.fake_script) + '" %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            cls.fake_bin = cls.fake_script
+            cls.fake_script.chmod(0o755)
+        (cls.home / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
+        (cls.home / "cc-switch-model-catalog.json").write_text(
+            json.dumps(DEFAULT_CATALOG, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        cls.codex_env = {
+            "DSH_BRIDGE_CODEX_HOME": str(cls.home),
+            "DSH_BRIDGE_CODEX_BIN": str(cls.fake_bin),
+            "FAKE_CODEX_LOG": str(cls.log_path),
+            "FAKE_CODEX_THREAD_ID": REAL_THREAD,
+            "PYTHONIOENCODING": "utf-8",
+        }
+        cls.mcp = McpSession(None, extra_env=cls.codex_env)
+        init = cls.mcp.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "dsh-bridge-codex-tests", "version": "0.4.0"},
+            },
+        )
+        if "error" in init or init.get("result", {}).get("protocolVersion") != "2025-06-18":
+            raise AssertionError(f"initialize failed: {init}")
+        cls.mcp.notify("notifications/initialized", {})
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.mcp.close()
+        cls._tmp.cleanup()
+
+    def _tool_ok(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+        response = self.mcp.call_tool(name, arguments)
+        self.assertNotIn("error", response, f"Unexpected JSON-RPC error: {response}")
+        result = response["result"]
+        self.assertFalse(result.get("isError", False), f"Unexpected tool error: {result}")
+        text = result["content"][0]["text"]
+        self.assertIsInstance(text, str)
+        return json.loads(text), text
+
+    def _tool_error(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+        response = self.mcp.call_tool(name, arguments)
+        self.assertNotIn("error", response, f"Expected a tool result, got JSON-RPC error: {response}")
+        result = response["result"]
+        self.assertTrue(result.get("isError"), f"Expected isError=true, got: {result}")
+        text = result["content"][0]["text"]
+        self.assertIsInstance(text, str)
+        return json.loads(text), text
+
+    def _codex_log(self) -> list[dict[str, Any]]:
+        if not self.log_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_01_health_models_and_empty_listings(self) -> None:
+        health, health_text = self._tool_ok("codex_health")
+        self.assertIs(health["ok"], True)
+        self.assertEqual(health["version"], "codex-cli 0.123.4")
+        self.assertEqual(health["codex_home"], str(self.home))
+        self.assertIs(health["db_readable"], False)
+        self.assertNotIn("catalog-secret-key", health_text)
+
+        models, models_text = self._tool_ok("codex_list_models")
+        self.assertIs(models["ok"], True)
+        self.assertEqual([model["id"] for model in models["models"]], [SLASH_MODEL, ALT_MODEL])
+        first = models["models"][0]
+        self.assertEqual(first["provider"], "ccs")
+        self.assertEqual(
+            [effort["id"] for effort in first["reasoning_efforts"]],
+            ["low", "medium", "high"],
+        )
+        self.assertIs(first["is_default"], True)
+        self.assertNotIn("catalog-secret-key", models_text)
+        self.assertNotIn("config-secret-key", models_text)
+
+        workspaces, _ = self._tool_ok("codex_list_workspaces")
+        self.assertEqual(workspaces, {"ok": True, "workspaces": []})
+        sessions, _ = self._tool_ok("codex_list_sessions")
+        self.assertEqual(sessions, {"ok": True, "sessions": []})
+
+    def test_02_create_send_wait_and_delete_roundtrip(self) -> None:
+        created, created_text = self._tool_ok(
+            "codex_create_session",
+            {
+                "workspace": str(self.workspace),
+                "title": "Codex E2E review",
+                "model": SLASH_MODEL,
+                "provider": "ccs",
+                "reasoning_effort": "high",
+                "bind": False,
+            },
+        )
+        self.assertEqual(created["sandbox_mode"], "read-only")
+        self.assertIs(created["bound"], False)
+        self.assertEqual(created["model"], SLASH_MODEL)
+        self.assertEqual(created["model_provider"], "ccs")
+        self.assertEqual(created["reasoning_effort"], "high")
+        session_id = created["session_id"]
+        self.assertTrue(session_id.startswith("codex-pending-"))
+        self.assertNotIn("api_key", created_text)
+
+        listed, _ = self._tool_ok("codex_list_sessions", {"workspace": str(self.workspace)})
+        row = next(item for item in listed["sessions"] if item["id"] == session_id)
+        self.assertEqual(row["sandbox_mode"], "read-only")
+        self.assertEqual(row["status"], "idle")
+
+        sent, _ = self._tool_ok(
+            "codex_send_task",
+            {"session_id": session_id, "prompt": "review this diff"},
+        )
+        self.assertIs(sent["ok"], True)
+        self.assertEqual(sent["status"], "running")
+        self.assertIsInstance(sent["turn_id"], str)
+
+        waited, _ = self._tool_ok(
+            "codex_wait_session",
+            {"session_id": sent["session_id"], "timeout_sec": 15},
+        )
+        self.assertIs(waited["completed"], True)
+        self.assertEqual(waited["status"], "idle")
+        self.assertEqual(waited["last_assistant_message"], "Final answer from fake.")
+
+        exec_entries = [entry for entry in self._codex_log() if entry["kind"] == "exec"]
+        self.assertEqual(len(exec_entries), 1)
+        self.assertIn("read-only", exec_entries[0]["argv"])
+        self.assertEqual(exec_entries[0]["stdin"], "review this diff")
+
+        deleted, _ = self._tool_ok("codex_delete_session", {"session_id": waited["session_id"]})
+        self.assertEqual(deleted["session_id"], waited["session_id"])
+        after, _ = self._tool_ok("codex_list_sessions")
+        self.assertNotIn(waited["session_id"], [item["id"] for item in after["sessions"]])
+
+        # SESSION_BOUND protects the default binding until the binding moves on.
+        bound_created, _ = self._tool_ok(
+            "codex_create_session",
+            {"workspace": str(self.workspace), "title": "Bound review"},
+        )
+        self.assertIs(bound_created["bound"], True)
+        bound_id = bound_created["session_id"]
+        bound_error, bound_text = self._tool_error("codex_delete_session", {"session_id": bound_id})
+        self.assertEqual(bound_error["error"], "SESSION_BOUND")
+        self.assertIn("default binding", bound_error["message"])
+        self.assertNotIn("catalog-secret-key", bound_text)
+
+        new_bound, _ = self._tool_ok(
+            "codex_create_session",
+            {"workspace": str(self.workspace), "title": "New bound review"},
+        )
+        self.assertEqual(new_bound["default_session_id"], new_bound["session_id"])
+        cleaned, _ = self._tool_ok("codex_delete_session", {"session_id": bound_id})
+        self.assertEqual(cleaned["session_id"], bound_id)
+        binding, _ = self._tool_ok("codex_get_binding")
+        self.assertEqual(binding["default_session_id"], new_bound["session_id"])
+
+    def test_03_bind_set_model_default_title_and_errors(self) -> None:
+        created, _ = self._tool_ok(
+            "codex_create_session",
+            {"workspace": str(self.workspace), "bind": False},
+        )
+        self.assertEqual(created["title"], "Codex Project Alpha")
+        self.assertEqual(created["sandbox_mode"], "read-only")
+        session_id = created["session_id"]
+
+        bound, _ = self._tool_ok("codex_bind_session", {"session_id": session_id})
+        self.assertEqual(bound["default_session_id"], session_id)
+        binding, _ = self._tool_ok("codex_get_binding")
+        self.assertEqual(binding["default_session_id"], session_id)
+
+        switched, _ = self._tool_ok(
+            "codex_set_session_model",
+            {"model": ALT_MODEL, "reasoning_effort": "high"},
+        )
+        self.assertEqual(switched["session_id"], session_id)
+        self.assertEqual(switched["model"], ALT_MODEL)
+        self.assertEqual(switched["model_provider"], "openai")
+        self.assertEqual(switched["reasoning_effort"], "high")
+        listed, _ = self._tool_ok("codex_list_sessions", {"workspace": str(self.workspace)})
+        row = next(item for item in listed["sessions"] if item["id"] == session_id)
+        self.assertEqual(row["model"], ALT_MODEL)
+        self.assertEqual(row["reasoning_effort"], "high")
+
+        missing_session, _ = self._tool_error(
+            "codex_send_task", {"session_id": "missing-session", "prompt": "x"}
+        )
+        self.assertEqual(missing_session["error"], "SESSION_NOT_FOUND")
+        missing_workspace, _ = self._tool_error(
+            "codex_create_session",
+            {"workspace": str(self.root / "no-such-dir"), "title": "nope"},
+        )
+        self.assertEqual(missing_workspace["error"], "WORKSPACE_NOT_FOUND")
+        missing_model, _ = self._tool_error(
+            "codex_set_session_model", {"session_id": session_id, "model": "not-a-model"}
+        )
+        self.assertEqual(missing_model["error"], "MODEL_NOT_FOUND")
+        missing_delete, _ = self._tool_error(
+            "codex_delete_session", {"session_id": "missing-session"}
+        )
+        self.assertEqual(missing_delete["error"], "SESSION_NOT_FOUND")
+
+        for name, arguments in (
+            ("codex_create_session", {}),
+            ("codex_create_session", {"workspace": str(self.workspace), "provider": "ccs"}),
+            ("codex_create_session", {"workspace": str(self.workspace), "sandbox_mode": "bogus"}),
+            ("codex_wait_session", {"timeout_sec": 121}),
+            ("codex_delete_session", {}),
+        ):
+            with self.subTest(name=name, arguments=arguments):
+                response = self.mcp.call_tool(name, arguments)
+                self.assertEqual(response.get("error", {}).get("code"), -32602, response)
+
+    def test_04_wait_cli_codex_backend_uses_default_binding(self) -> None:
+        created, _ = self._tool_ok(
+            "codex_create_session",
+            {"workspace": str(self.workspace), "title": "wait_cli codex"},
+        )
+        bound, _ = self._tool_ok("codex_bind_session", {"session_id": created["session_id"]})
+        self.assertEqual(bound["default_session_id"], created["session_id"])
+        sent, _ = self._tool_ok(
+            "codex_send_task",
+            {"session_id": created["session_id"], "prompt": "cli wait test"},
+        )
+        self.assertEqual(sent["status"], "running")
+
+        env = os.environ.copy()
+        env.update(self.codex_env)
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(SERVER_PATH.parent / "wait_cli.py"),
+                "--backend",
+                "codex",
+                "--timeout",
+                "30",
+            ],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            timeout=40,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertIs(payload["completed"], True)
+        self.assertEqual(payload["status"], "idle")
+        self.assertEqual(payload["last_assistant_message"], "Final answer from fake.")
+        self.assertEqual(payload["session_id"], REAL_THREAD)
 
 
 if __name__ == "__main__":

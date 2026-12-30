@@ -31,8 +31,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+try:  # Support both package import and `python server/mcp_server.py`.
+    from . import codex_bridge
+except ImportError:  # pragma: no cover - script execution path
+    import codex_bridge  # type: ignore[no-redef]
+
 SERVER_NAME = "dsh-bridge"
-SERVER_VERSION = "0.3.3"
+SERVER_VERSION = "0.4.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MIN_TIMEOUT_SEC = 0.1
@@ -651,6 +656,288 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "codex_health",
+        "description": (
+            "Check whether the local Codex CLI backend is usable. Runs 'codex --version' and reports "
+            "whether the Codex state database is readable. Returns {ok, version, codex_home, db_readable}; "
+            "ok=false carries error/message for version failures, and a missing executable is a tool "
+            "error CODEX_NOT_FOUND. Never exposes credentials."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_list_models",
+        "description": (
+            "List only the models currently configured in the local Codex catalog (config.toml "
+            "model_catalog_json or the model-catalogs directory). Returns desensitized metadata: id, "
+            "name, provider, provider_name, reasoning_efforts, default_reasoning_effort, and is_default. "
+            "Use a returned id (and only a returned reasoning effort id) for codex_create_session or "
+            "codex_set_session_model; never invent model ids. When the same model id appears under "
+            "several providers, pass the returned provider to disambiguate it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_list_sessions",
+        "description": (
+            "List Codex sessions (id, title, workspace, status, updated_at, model, model_provider, "
+            "reasoning_effort, sandbox_mode, current_task_preview, token_usage), optionally filtered to "
+            "one exact workspace/project. Use codex_list_workspaces first when choosing a project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional exact project directory path (normalized by the bridge).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_list_workspaces",
+        "description": (
+            "Aggregate Codex projects discovered from sessions: path, name, session_count, "
+            "running_count, and last_updated_at. Windows path variants are deduplicated by the bridge. "
+            "Use a returned path as the workspace argument for codex_list_sessions or "
+            "codex_create_session."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_create_session",
+        "description": (
+            "Create a new named Codex session inside an existing project directory, optionally with a "
+            "custom title (when omitted, 'Codex <workspace folder name>' is used). The session is held "
+            "locally as a pending bridge session until its first task. model, optional provider, and "
+            "reasoning_effort must come from codex_list_models; provider requires model, while "
+            "reasoning_effort requires model and must be an effort that model advertises. sandbox_mode "
+            "defaults to 'read-only' and may be 'read-only', 'workspace-write', or "
+            "'danger-full-access'; use read-only for review sessions. With bind=true (default), persist "
+            "it as the default binding. CodexBridge needs no interactive CLI bootstrap here, so no "
+            "partial-creation recovery call is required; the session and binding are persisted atomically."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Existing project directory path (normally from codex_list_workspaces).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional custom session title.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model id from codex_list_models.",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": (
+                        "Optional provider id from codex_list_models; use it with model when the same "
+                        "model id exists under more than one provider."
+                    ),
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort id advertised by the selected model.",
+                },
+                "sandbox_mode": {
+                    "type": "string",
+                    "enum": list(codex_bridge.SANDBOX_MODES),
+                    "default": codex_bridge.DEFAULT_SANDBOX_MODE,
+                    "description": (
+                        "Codex sandbox for this session (default read-only). Use read-only for review "
+                        "sessions, workspace-write for construction, and danger-full-access only when "
+                        "the human explicitly authorizes it."
+                    ),
+                },
+                "bind": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Persist the new session as the default binding (default true).",
+                },
+            },
+            "required": ["workspace"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_get_binding",
+        "description": (
+            "Read the persistent Codex default binding: {ok, default_workspace, default_session_id}. "
+            "A null default_session_id means no session is bound."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_bind_session",
+        "description": (
+            "Manually bind a Codex session as the default target and persist default_workspace/default_session_id "
+            "in the local Codex bridge state. The bridge verifies the session exists in Codex's database or "
+            "pending state and derives its workspace when workspace is omitted; a supplied workspace must "
+            "match the session."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Codex session id to bind.",
+                },
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional project path; must match the session when supplied.",
+                },
+            },
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_set_session_model",
+        "description": (
+            "Switch the model of an idle Codex session, or of the bound default session when session_id is "
+            "omitted. model, optional provider, and reasoning_effort must come from codex_list_models; "
+            "provider requires model, while reasoning_effort is optional. The override is applied on the "
+            "next turn and never edits config.toml. This never sends a prompt. A running session returns "
+            "SESSION_BUSY and an unknown model returns MODEL_NOT_FOUND."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional target session id; omitted means use the bound default session.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Model id from codex_list_models.",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": (
+                        "Optional provider id from codex_list_models; use it with model when the same "
+                        "model id exists under more than one provider."
+                    ),
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort id advertised by the selected model.",
+                },
+            },
+            "required": ["model"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_delete_session",
+        "description": (
+            "Permanently delete an idle Codex session that is not the current default binding, using "
+            "'codex delete' for sessions that codex knows about. session_id is required: this tool never "
+            "targets the binding. A running session returns SESSION_BUSY, the bound session returns "
+            "SESSION_BOUND, an unknown session returns SESSION_NOT_FOUND, and a CLI without native delete "
+            "returns SESSION_DELETE_UNSUPPORTED. Confirm the session is no longer needed first; deletion "
+            "cannot be undone."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Id of the idle, non-bound session to delete permanently.",
+                },
+            },
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_send_task",
+        "description": (
+            "Send a task prompt to a Codex session, or to the bound session when session_id is omitted. "
+            "By default wait=false: it returns immediately with turn_id so Antigravity can start the "
+            "background wait_cli.py --backend codex. wait=true is still accepted but is bounded to a "
+            "single wait of at most 120 seconds. A timeout is not an error: inspect completed/timed_out "
+            "and continue with codex_wait_session or wait_cli.py, never by resending the task. If the "
+            "prompt was accepted but waiting failed, the error result carries send_accepted=true and "
+            "turn_id. New sessions are executed with exec and resumed sessions with exec resume, so the "
+            "Codex session cache is reused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional target session id; omitted means use the bound default session.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "The complete task ticket or repair instruction to inject into the session.",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, block for one bounded wait (max 120s) and return the summary; default false.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "default": DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
+                    "minimum": MIN_TIMEOUT_SEC,
+                    "maximum": MAX_TOOL_WAIT_TIMEOUT_SEC,
+                    "description": "Maximum seconds to wait when wait=true (default 120, hard max 120).",
+                },
+            },
+            "required": ["prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_wait_session",
+        "description": (
+            "Continue waiting for a Codex session that is already running, or for the bound session when "
+            "session_id is omitted. This never sends a prompt. One call is a single bounded wait of at "
+            "most 120 seconds; use wait_cli.py --backend codex as a native background task for longer "
+            "waits. Use it after timed_out=true, when a session is busy, or when a send result has "
+            "send_accepted=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session id; omitted means use the bound default session.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "default": DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
+                    "minimum": MIN_TIMEOUT_SEC,
+                    "maximum": MAX_TOOL_WAIT_TIMEOUT_SEC,
+                    "description": "Maximum seconds for this one wait (default 120, hard max 120).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 TOOL_NAMES = frozenset(tool["name"] for tool in TOOLS)
@@ -951,10 +1238,164 @@ def _call_dsh_delete_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _error_result(error.code, error.message, config.token)
 
 
+CODEX_NO_BOUND_SESSION_MESSAGE = (
+    "No session_id was supplied and no default Codex session is bound. "
+    "Call codex_list_workspaces then codex_list_sessions, create or bind a session, and retry."
+)
+
+CODEX_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
+    "codex_health": frozenset(),
+    "codex_list_models": frozenset(),
+    "codex_list_sessions": frozenset({"workspace"}),
+    "codex_list_workspaces": frozenset(),
+    "codex_create_session": frozenset(
+        {"workspace", "title", "model", "provider", "reasoning_effort", "sandbox_mode", "bind"}
+    ),
+    "codex_get_binding": frozenset(),
+    "codex_bind_session": frozenset({"session_id", "workspace"}),
+    "codex_set_session_model": frozenset({"session_id", "model", "provider", "reasoning_effort"}),
+    "codex_delete_session": frozenset({"session_id"}),
+    "codex_send_task": frozenset({"session_id", "prompt", "wait", "timeout_sec"}),
+    "codex_wait_session": frozenset({"session_id", "timeout_sec"}),
+}
+
+
+def _default_codex_title(workspace: str) -> str:
+    """CodexBridge requires a visible title; derive one when the caller omits it."""
+    name = codex_bridge.workspace_name(codex_bridge.normalize_workspace_path(workspace))
+    return f"Codex {name}" if name else "Codex session"
+
+
+def _resolve_codex_session(arguments: Mapping[str, Any], bridge: codex_bridge.CodexBridge) -> str | None:
+    raw = arguments.get("session_id")
+    if raw is None:
+        binding = bridge.get_binding()
+        value = binding.get("default_session_id")
+        return value if isinstance(value, str) and value.strip() else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise RpcError(-32602, '"session_id" must be a non-empty string')
+    return raw
+
+
+def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute one codex_* tool. CodexBridgeError is mapped by call_tool."""
+    bridge = codex_bridge.CodexBridge()
+    if name == "codex_health":
+        return _success_result(bridge.health(), None)
+    if name == "codex_list_models":
+        return _success_result({"ok": True, "models": bridge.list_models()}, None)
+    if name == "codex_list_workspaces":
+        return _success_result({"ok": True, "workspaces": bridge.list_workspaces()}, None)
+    if name == "codex_list_sessions":
+        workspace = _optional_nonempty_string(arguments, "workspace")
+        return _success_result({"ok": True, "sessions": bridge.list_sessions(workspace)}, None)
+    if name == "codex_create_session":
+        workspace = _nonempty_string(arguments, "workspace")
+        title = _optional_nonempty_string(arguments, "title")
+        if title is None:
+            title = _default_codex_title(workspace)
+        model, provider, reasoning_effort = _model_selection_fields(arguments, required=False)
+        sandbox_mode = arguments.get("sandbox_mode", codex_bridge.DEFAULT_SANDBOX_MODE)
+        if not isinstance(sandbox_mode, str) or sandbox_mode not in codex_bridge.SANDBOX_MODES:
+            raise RpcError(
+                -32602,
+                '"sandbox_mode" must be one of: ' + ", ".join(codex_bridge.SANDBOX_MODES),
+            )
+        bind = arguments.get("bind", True)
+        if not isinstance(bind, bool):
+            raise RpcError(-32602, '"bind" must be a boolean')
+        created = bridge.create_session(
+            workspace,
+            title,
+            model=model,
+            provider=provider,
+            reasoning_effort=reasoning_effort,
+            sandbox_mode=sandbox_mode,
+            bind=bind,
+        )
+        return _success_result(created, None)
+    if name == "codex_get_binding":
+        return _success_result(bridge.get_binding(), None)
+    if name == "codex_bind_session":
+        session_id = _nonempty_string(arguments, "session_id")
+        workspace = _optional_nonempty_string(arguments, "workspace")
+        return _success_result(bridge.bind_session(session_id, workspace), None)
+    if name == "codex_set_session_model":
+        model, provider, reasoning_effort = _model_selection_fields(arguments, required=True)
+        assert model is not None
+        session_id = _resolve_codex_session(arguments, bridge)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
+        return _success_result(
+            bridge.set_session_model(session_id, model=model, provider=provider, reasoning_effort=reasoning_effort),
+            None,
+        )
+    if name == "codex_delete_session":
+        session_id = _nonempty_string(arguments, "session_id")
+        return _success_result(bridge.delete_session(session_id), None)
+    if name == "codex_send_task":
+        prompt = _nonempty_string(arguments, "prompt")
+        wait = arguments.get("wait", False)
+        if not isinstance(wait, bool):
+            raise RpcError(-32602, '"wait" must be a boolean')
+        timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
+        session_id = _resolve_codex_session(arguments, bridge)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
+        sent = bridge.send_task(prompt, session_id, wait=False)
+        if not wait:
+            return _success_result(sent, None)
+        accepted_id = sent.get("session_id")
+        wait_id = accepted_id if isinstance(accepted_id, str) and accepted_id else session_id
+        accepted_turn = sent.get("turn_id")
+        try:
+            waited = bridge.wait_session(wait_id, timeout_sec)
+        except codex_bridge.CodexBridgeError as error:
+            extra: dict[str, Any] = {"send_accepted": True, "session_id": wait_id}
+            if isinstance(accepted_turn, str):
+                extra["turn_id"] = accepted_turn
+            return _error_result(
+                error.code,
+                f"The task was already accepted by session '{wait_id}' "
+                f"(turn_id: {accepted_turn if isinstance(accepted_turn, str) else 'unknown'}), "
+                f"but waiting for completion failed: {error.message} "
+                "Do not send the task again; call codex_wait_session with the same session_id "
+                "to continue waiting.",
+                None,
+                extra,
+            )
+        if isinstance(accepted_turn, str):
+            waited = {**waited, "turn_id": accepted_turn}
+        return _success_result(waited, None)
+    if name == "codex_wait_session":
+        timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
+        session_id = _resolve_codex_session(arguments, bridge)
+        if session_id is None:
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
+        return _success_result(bridge.wait_session(session_id, timeout_sec), None)
+    raise RpcError(-32602, f"Unknown tool: {name}")
+
+
 def call_tool(name: str, arguments: Any) -> dict[str, Any]:
     """Validate and execute one tool. Protocol errors raise RpcError."""
     if name not in TOOL_NAMES:
         raise RpcError(-32602, f"Unknown tool: {name}")
+
+    if name in CODEX_TOOL_ARGUMENTS:
+        try:
+            validated = _arguments_object(arguments, CODEX_TOOL_ARGUMENTS[name])
+            return _call_codex_tool(name, validated)
+        except RpcError:
+            raise
+        except codex_bridge.CodexBridgeError as error:
+            return _error_result(error.code, error.message, None, error.payload)
+        except Exception as error:  # noqa: BLE001 - do not leak internals or a token
+            _log(f"unexpected codex tool error type={type(error).__name__}")
+            return _error_result(
+                "CODEX_CLIENT_ERROR",
+                "The Codex bridge client hit an unexpected local error; no task state was changed by this failure decision.",
+                None,
+            )
 
     try:
         if name == "dsh_health":
@@ -1029,8 +1470,16 @@ def _initialize(params: Any) -> dict[str, Any]:
             "When a model id exists under several providers, pass the provider returned by "
             "dsh_list_models. Delete sessions only after confirming they are no longer needed: "
             "dsh_delete_session requires an explicit session_id and refuses running or bound sessions. "
+            "Codex CLI sessions use the symmetric codex_* tools (codex_health, codex_list_workspaces, "
+            "codex_list_sessions, codex_list_models, codex_create_session, codex_get_binding, "
+            "codex_bind_session, codex_set_session_model, codex_delete_session, codex_send_task, "
+            "codex_wait_session) with the same project-to-session workflow and model catalog discipline; "
+            "codex_create_session defaults to sandbox_mode=read-only, so use that for independent review "
+            "sessions. Codex errors such as CODEX_NOT_FOUND mean the Codex backend is offline: fall back "
+            "gracefully to reviewing personally instead of retrying. "
             "A single dsh_wait_session call is capped at 120 seconds; use wait_cli.py "
-            "as a background task for longer work. Check completed/timed_out/input_required "
+            "as a background task for longer work (--backend codex for Codex sessions). "
+            "A single codex_wait_session call is likewise capped at 120 seconds. Check completed/timed_out/input_required "
             "before treating a task as finished, never resend after a timeout, and stop "
             "after at most two automatic repair rounds."
         ),

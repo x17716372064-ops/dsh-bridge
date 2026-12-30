@@ -309,7 +309,7 @@ function Test-InstallIdempotentAndUninstall {
     Assert-Equal './client/index.js' ([string]$installedManifest.exports.PSObject.Properties['./client'].Value) 'installed package manifest should expose the client artifact'
     Assert-Equal 'web' ([string]$installedManifest.dsh.client.platform) 'installed package manifest should declare the web client'
     Assert-True (@($installedManifest.files) -contains 'client') 'installed package manifest should include the client directory in its files'
-    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md')) {
+    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
     }
 
@@ -395,9 +395,12 @@ function Test-HotUpdateInPlace {
         foreach ($relative in @('package.json', 'lib\index.js', 'client\index.js', 'locale\zh.json')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "hot update should install DSH payload $relative"
         }
-        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'skills\dsh-bridge\references\model-profiles.md')) {
+        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'skills\dsh-bridge\references\model-profiles.md')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "hot update should install Antigravity payload $relative"
         }
+        $sourceCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge\server\codex_bridge.py') -Algorithm SHA256).Hash
+        $installedCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget 'server\codex_bridge.py') -Algorithm SHA256).Hash
+        Assert-Equal $sourceCodexBridgeHash $installedCodexBridgeHash 'hot update should sync codex_bridge.py byte-for-byte'
         $sourceDsh = Read-Json (Join-Path $DshSource 'package.json')
         $installedDsh = Read-Json (Join-Path $fixture.Target 'package.json')
         Assert-Equal ([string]$sourceDsh.version) ([string]$installedDsh.version) 'the DSH package should be replaced with the current build'

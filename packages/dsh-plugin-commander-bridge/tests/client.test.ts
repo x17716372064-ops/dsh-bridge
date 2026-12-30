@@ -318,7 +318,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
       calls.push({ method: 'getState' });
       const value: Record<string, unknown> = {
         ok: true,
-        status: { host: '127.0.0.1', port: 17890, version: '0.3.3', listening: true, error: null },
+        status: { host: '127.0.0.1', port: 17890, version: '0.4.0', listening: true, error: null },
         binding: { ...binding.current },
         workspaces: workspaces.map((workspace) => ({ ...workspace })),
         sessions: sessions.map((session) => ({ ...session })),
@@ -673,7 +673,7 @@ test('client: renders status, binding, scoped sessions, and only catalog models 
   assert.match(statusText, /Bridge runtime/);
   assert.match(statusText, /Host: 127\.0\.0\.1/);
   assert.match(statusText, /Port: 17890/);
-  assert.match(statusText, /Version: 0\.3\.3/);
+  assert.match(statusText, /Version: 0\.4\.0/);
   assert.match(statusText, /Running/);
 
   assert.equal(renderer.root.findByProps({ name: 'bridge-workspace' }).props.value, 'C:\\work\\a');

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Background waiter for one DeepSeek Harness session.
+"""Background waiter for one DeepSeek Harness or Codex session.
 
 The MCP tool dsh_wait_session performs one bounded wait (at most 120 seconds),
 so a model tool call never sits past Antigravity's MCP timeout. This CLI is the
@@ -12,7 +12,9 @@ segments until the session is complete, input is required, or the overall
     2  input_required=true; a human must approve/answer in DeepSeek Harness
 
 `--session` is optional; without it the persisted default session binding is
-used. The bridge token stays in the config file and is redacted from stdout.
+used. `--backend codex` selects the local CodexBridge adapter and its persisted
+Codex binding; it never talks to the DSH HTTP bridge. The bridge token stays in
+the config file and is redacted from stdout.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 try:
+    from . import codex_bridge
     from .mcp_server import (
         DEFAULT_WAIT_CLI_TIMEOUT_SEC,
         MAX_TIMEOUT_SEC,
@@ -37,6 +40,7 @@ try:
         redact,
     )
 except ImportError:  # Running as `python server/wait_cli.py`.
+    import codex_bridge  # type: ignore[no-redef]
     from mcp_server import (  # type: ignore[no-redef]
         DEFAULT_WAIT_CLI_TIMEOUT_SEC,
         MAX_TIMEOUT_SEC,
@@ -55,6 +59,37 @@ class WaitClient(Protocol):
 
     def wait_session(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
         ...
+
+
+class CodexWaitClient:
+    """Thin WaitClient adapter over codex_bridge.CodexBridge."""
+
+    def __init__(self, bridge: codex_bridge.CodexBridge | None = None) -> None:
+        self._bridge = codex_bridge.CodexBridge() if bridge is None else bridge
+
+    @staticmethod
+    def _translate(error: codex_bridge.CodexBridgeError) -> BridgeRequestError:
+        return BridgeRequestError(error.code, error.message)
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        try:
+            sessions = self._bridge.list_sessions()
+        except codex_bridge.CodexBridgeError as error:
+            raise self._translate(error) from None
+        for session in sessions:
+            if isinstance(session, dict) and session.get("id") == session_id:
+                return session
+        return None
+
+    def wait_session(self, session_id: str, timeout_sec: float) -> dict[str, Any]:
+        try:
+            return self._bridge.wait_session(session_id, timeout_sec)
+        except codex_bridge.CodexBridgeError as error:
+            raise self._translate(error) from None
+
+
+def _codex_wait_client() -> CodexWaitClient:
+    return CodexWaitClient()
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,14 +176,20 @@ def _timeout_argument(raw: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Wait for a DeepSeek Harness session via the local dsh-bridge, in 120-second "
+            "Wait for a DeepSeek Harness or Codex session via the local bridge, in 120-second "
             "segments, and print one redacted JSON summary."
         ),
     )
     parser.add_argument(
+        "--backend",
+        choices=("dsh", "codex"),
+        default="dsh",
+        help="Session backend to wait on: dsh (default) or codex.",
+    )
+    parser.add_argument(
         "--session",
         default=None,
-        help="DSH session id; omitted means use the persisted default session binding.",
+        help="Session id; omitted means use the persisted default binding of the selected backend.",
     )
     parser.add_argument(
         "--timeout",
@@ -169,14 +210,22 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     token: str | None = None
     try:
-        config = load_bridge_config()
-        token = config.token
-        client = BridgeClient(config)
         session_id = args.session.strip() if isinstance(args.session, str) else ""
-        if not session_id:
-            binding = client.get_binding()
-            candidate = binding.get("default_session_id")
-            session_id = candidate if isinstance(candidate, str) and candidate.strip() else ""
+        client: WaitClient
+        if args.backend == "codex":
+            client = _codex_wait_client()
+            if not session_id:
+                binding = codex_bridge.get_binding()
+                candidate = binding.get("default_session_id")
+                session_id = candidate if isinstance(candidate, str) and candidate.strip() else ""
+        else:
+            config = load_bridge_config()
+            token = config.token
+            client = BridgeClient(config)
+            if not session_id:
+                binding = client.get_binding()
+                candidate = binding.get("default_session_id")
+                session_id = candidate if isinstance(candidate, str) and candidate.strip() else ""
         if not session_id:
             _print_summary(
                 {
@@ -202,6 +251,17 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": False,
                 "error": "BRIDGE_CONFIG_ERROR",
                 "message": redact(str(error), None),
+                "total_elapsed_sec": round(time.monotonic() - started, 3),
+            },
+            token,
+        )
+        return 1
+    except codex_bridge.CodexBridgeError as error:
+        _print_summary(
+            {
+                "ok": False,
+                "error": error.code,
+                "message": error.message,
                 "total_elapsed_sec": round(time.monotonic() - started, 3),
             },
             token,
