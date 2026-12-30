@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-commander-bridge",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Loopback bridge and DSH settings panel between Antigravity and DeepSeek Harness: browse workspaces, bind sessions, select DSH models, send tasks, and wait for completion.",
   "license": "MIT",
   "type": "module",
@@ -39,6 +39,7 @@
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]
     }

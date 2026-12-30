@@ -11,10 +11,12 @@ window.__ModuleLoader__.load({
     const REMOTE_NAMESPACE = 'dshBridge';
     const LOCALE_NAMESPACE = 'dsh-bridge';
     const SLOT_NAME = 'plugins.bundle.settings';
+    const TAB_SLOT_NAME = 'conversation.view';
 
     const messages = {
       zh: {
         sectionTitle: '桥接设置',
+        tabLabel: '桥接',
         sectionDescription: '通过 DSH 同源插件通道配置默认绑定与会话模型；这里与回环桥接共用同一份配置。',
         refresh: '刷新',
         refreshing: '正在刷新…',
@@ -98,6 +100,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         sectionTitle: 'Bridge settings',
+        tabLabel: 'Bridge',
         sectionDescription: 'Configure the default binding and session model through DSH’s same-origin plugin channel; the loopback bridge shares this configuration.',
         refresh: 'Refresh',
         refreshing: 'Refreshing…',
@@ -280,6 +283,8 @@ window.__ModuleLoader__.load({
       notice: { margin: 0, color: 'var(--dsw-alias-state-success-primary, #15803d)' },
       hint: { margin: 0, color: 'var(--dsw-alias-label-secondary, currentColor)', opacity: 0.85, fontSize: '12px' },
       warning: { margin: 0, color: 'var(--dsw-alias-state-warn-primary, #b45309)' },
+      tabScroll: { height: '100%', overflow: 'auto', padding: '16px', boxSizing: 'border-box' },
+      tabContent: { maxWidth: '960px', margin: '0 auto' },
       confirmation: {
         display: 'grid',
         gap: '8px',
@@ -420,8 +425,19 @@ window.__ModuleLoader__.load({
       return messageFromError(error);
     }
 
+    function resolveRemoteNamespace(ctx) {
+      if (typeof ctx.get === 'function') {
+        return ctx.get(`remote:${REMOTE_NAMESPACE}`) ?? ctx.get(`remote.${REMOTE_NAMESPACE}`);
+      }
+      try {
+        return ctx.remote && ctx.remote[REMOTE_NAMESPACE];
+      } catch (error) {
+        return undefined;
+      }
+    }
+
     async function callRemote(ctx, method, payload) {
-      const namespace = ctx.remote && ctx.remote[REMOTE_NAMESPACE];
+      const namespace = resolveRemoteNamespace(ctx);
       if (!namespace || typeof namespace[method] !== 'function') {
         throw new Error('dsh-bridge Remote is not mounted');
       }
@@ -1092,6 +1108,21 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function createTabComponent(ctx) {
+      return function BridgeTab(props) {
+        const t = props && typeof props.t === 'function' ? props.t : ctx.locale.bind(LOCALE_NAMESPACE);
+        return h(
+          'div',
+          { style: styles.tabScroll, 'data-dsh-bridge-tab': 'true' },
+          h(
+            'div',
+            { style: styles.tabContent },
+            h(BridgeSettingsPanel, { ctx, t }),
+          ),
+        );
+      };
+    }
+
     async function apply(ctx) {
       await ctx.remote.$mount(createContribution());
       ctx.effect(
@@ -1106,6 +1137,16 @@ window.__ModuleLoader__.load({
           locale: LOCALE_NAMESPACE,
         }, createSlotComponent(ctx))),
         'dsh-bridge: plugin settings panel',
+      );
+      ctx.effect(
+        () => ctx.slots.inject(TAB_SLOT_NAME, () => ctx.slots.register({
+          name: TAB_SLOT_NAME,
+          id: 'dsh-bridge',
+          order: 40,
+          locale: LOCALE_NAMESPACE,
+          label: () => ctx.locale.bind(LOCALE_NAMESPACE)('tabLabel'),
+        }, createTabComponent(ctx))),
+        'dsh-bridge: conversation view tab',
       );
     }
 

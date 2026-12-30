@@ -4,7 +4,7 @@
 
 Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单，但默认最多自动返修 **2 次**，仍不通过就停下向人类汇报，严防无限循环。
 
-v0.3.2 起，Windows 热更新改为原位文件级镜像同步（不再整目录删除可能被占用的插件目录，失败时可原位回滚）、新增 macOS/Linux `bash` 安装/卸载脚本、DSH 设置面板支持二次确认删除空闲且未绑定的会话，并在会话列表只读透传 DSH 原生 Token 占用统计（`token_usage`）；v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_delete_session`，仅限空闲且非当前默认绑定的会话）、MCP 模型选择的可选 `provider` 消歧、跨项目通用协同内核与九大厂商自适应参考手册；v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板，会话模型与思考档位严格取自 DSH 当前模型目录，后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
+v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 | 轨迹 | 上下文 | 用量 | 编队」并排）并复用插件设置页的同一配置面板，同时修复严格 Cordis 注入下打开设置页时报 `cannot get property "remote:dshBridge" without inject` 的故障；v0.3.2 起，Windows 热更新改为原位文件级镜像同步（不再整目录删除可能被占用的插件目录，失败时可原位回滚）、新增 macOS/Linux `bash` 安装/卸载脚本、DSH 设置面板支持二次确认删除空闲且未绑定的会话，并在会话列表只读透传 DSH 原生 Token 占用统计（`token_usage`）；v0.3.1 起，新增安全旧会话清理（`DELETE /sessions/:id` 与 MCP `dsh_delete_session`，仅限空闲且非当前默认绑定的会话）、MCP 模型选择的可选 `provider` 消歧、跨项目通用协同内核与九大厂商自适应参考手册；v0.3.0 起，DeepSeek Harness 插件详情「设置」页内置可视化配置面板，会话模型与思考档位严格取自 DSH 当前模型目录，后台 `wait_cli.py` 在总预算内自动跨过单段 `BRIDGE_TIMEOUT`。
 
 > 仅本机回环通信、仅 Bearer Token 鉴权、不读取任何模型 API 凭据文件。适合个人桌面自动化，**不用于公网暴露或多人共享**。
 
@@ -13,7 +13,7 @@ v0.3.2 起，Windows 热更新改为原位文件级镜像同步（不再整目�
 - 📡 纯本地双端：Cordis 插件启动 `127.0.0.1:17890` HTTP API；Antigravity 端是纯 Python 标准库 MCP stdio Server，零第三方依赖。
 - 🔐 默认安全：强随机 256-bit Token；常量时间比对；拒绝任何 `Origin` 头；拒绝非本机 `Host`；Python 客户端禁用系统代理并拒绝 HTTP 重定向。
 - 🗂️ 先选项目再选会话：聚合已有 DSH 项目（Windows 路径规范化去重），按项目过滤会话；可在指定项目内创建带标题的新会话，也可持久化默认项目/会话绑定。
-- 🎛️ DSH 内可视化配置：插件详情「设置」页直接查看桥接监听端口/版本、选择默认项目与会话、在选定项目下新建命名会话，并可对空闲且非当前默认绑定的会话进行二次确认删除；绑定与 `commander-bridge.json` 双向一致，页面与 DOM 永远拿不到 Bearer Token。
+- 🎛️ DSH 内可视化配置：插件详情「设置」页与会话顶部「桥接 / Bridge」标签页共用同一面板，直接查看桥接监听端口/版本、选择默认项目与会话、在选定项目下新建命名会话，并可对空闲且非当前默认绑定的会话进行二次确认删除；绑定与 `commander-bridge.json` 双向一致，页面与 DOM 永远拿不到 Bearer Token。
 - 🧠 严格基于 DSH 现有模型：`GET /models` 只读 `modelController.catalog()` 并返回脱敏元数据；创建会话可指定模型/思考档位，空闲会话可切换模型，未知模型返回 `MODEL_NOT_FOUND`，运行中会话返回 `409 SESSION_BUSY`。
 - 🧹 安全清理旧会话：`DELETE /sessions/:id`、MCP `dsh_delete_session` 与 DSH 设置面板的删除按钮只删除空闲且不是当前默认绑定的会话；运行中返回 `409 SESSION_BUSY`，当前绑定返回 `409 SESSION_BOUND`，不存在返回 `404 SESSION_NOT_FOUND`；DSH 运行时没有原生删除能力时返回 `501 SESSION_DELETE_UNSUPPORTED`，绝不伪造成功。
 - 🏷️ 模型消歧：MCP `dsh_create_session` / `dsh_set_session_model` 支持把可选 `provider` 透传给 HTTP，解决跨提供商同名模型的歧义。
@@ -568,7 +568,7 @@ agy plugin validate .\packages\antigravity-plugin-dsh-bridge
 | 工具返回 `input_required: true` | DSH 正在等待桌面端审批或回答问题；请人类处理，处理后再继续等待，不要绕过。 |
 | 发送后等待报错且带 `send_accepted: true` | 任务已经被接受；记录 `turn_id`，用 `dsh_wait_session` 或后台 `wait_cli.py` 继续等待，不要重发。 |
 | 插件没有启动 / 工具不存在 | 检查 profile `package.json` 的 `dependencies` 是否含 `dsh-plugin-commander-bridge`、`dsh.profile.bundles` 是否含同名项；检查 `node_modules/dsh-plugin-commander-bridge` 是否含 `lib/index.js`、`client/index.js`、`cordis.patch.yml`、`locale`、`assets/icon.svg`；重启 DSH。旧版本还要确认 profile 根 `cordis.patch.yml` 没有残留的同名未受管行。查看 DSH 日志中是否有 `dsh-bridge failed to start`。 |
-| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.2 或更高版本，且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板只在插件详情「设置」页渲染。 |
+| DSH 插件详情里看不到「桥接设置」 | 确认安装的是 0.3.3 或更高版本，且 `package.json` 含 `dsh.client` 与 `exports["./client"]`、已安装目录含 `client/index.js`；重新运行安装脚本或重新构建并重启 DSH，等待插件重新加载。面板在插件详情「设置」页与会话顶部「桥接 / Bridge」标签页均可使用。 |
 | 端口被占用 | 设置插件 `config.port` 或环境变量 `DSH_BRIDGE_PORT`，重启 DSH；确认 `commander-bridge.json` 的 `port` 和 Antigravity 端读取到的配置一致。 |
 | Antigravity 中看不到 `dsh_*` 工具 | 确认插件目录在 `.gemini/config/plugins/dsh-bridge`、MCP 服务器状态为已连接、`python` 在 PATH 中、`mcp_config.json` 的 `${PLUGIN_ROOT}` 能解析到 `server/mcp_server.py`；重新加载 MCP。 |
 | 出现 `[REDACTED]` | 说明服务端响应里意外出现了 Token，已被客户端脱敏。不要追问或复述该值，停止相关操作并向人类汇报。 |

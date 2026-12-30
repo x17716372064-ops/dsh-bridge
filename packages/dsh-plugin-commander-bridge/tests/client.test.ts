@@ -42,6 +42,7 @@ interface ClientContextLike {
     $mount(contribution: unknown): Promise<() => Promise<void>>;
     dshBridge: Record<string, (payload?: unknown) => Promise<unknown>>;
   };
+  get?(name: string): unknown;
   locale: {
     register(namespace: string, dictionaries: Record<string, Record<string, string>>): () => void;
     bind(namespace: string): (key: string, params?: Record<string, unknown>) => string;
@@ -58,6 +59,7 @@ interface SlotOptions {
   id: string;
   order: number;
   locale: string;
+  label?: () => string;
 }
 
 interface SlotComponent {
@@ -156,6 +158,8 @@ interface FakeBridge {
 
 interface SetupOptions {
   includeToken?: boolean;
+  strictInject?: boolean;
+  remoteReady?: boolean;
 }
 
 interface SetupResult {
@@ -166,7 +170,11 @@ interface SetupResult {
   localeRegistrations: LocaleRegistration[];
   slotRegistrations: SlotRegistration[];
   injectedSlots: string[];
+  disposedSlots: string[];
+  getCalls: string[];
   effects: EffectRecord[];
+  setLocale(locale: 'en' | 'zh'): void;
+  remoteGetterReads(): number;
 }
 
 interface RenderOptions {
@@ -187,6 +195,7 @@ const requireModule = createRequire(import.meta.url) as unknown as (id: string) 
 const ReactModule = requireModule('react') as ReactModuleLike;
 const TestRenderer = requireModule('react-test-renderer') as TestRendererLike;
 const clientPath = new URL('../../client/index.js', import.meta.url);
+const STRICT_INJECT_ERROR = 'cannot get property "remote:dshBridge" without inject';
 const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
 actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -309,7 +318,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
       calls.push({ method: 'getState' });
       const value: Record<string, unknown> = {
         ok: true,
-        status: { host: '127.0.0.1', port: 17890, version: '0.3.2', listening: true, error: null },
+        status: { host: '127.0.0.1', port: 17890, version: '0.3.3', listening: true, error: null },
         binding: { ...binding.current },
         workspaces: workspaces.map((workspace) => ({ ...workspace })),
         sessions: sessions.map((session) => ({ ...session })),
@@ -456,7 +465,11 @@ async function setup(options: SetupOptions = {}): Promise<SetupResult> {
   const localeRegistrations: LocaleRegistration[] = [];
   const slotRegistrations: SlotRegistration[] = [];
   const injectedSlots: string[] = [];
+  const disposedSlots: string[] = [];
+  const getCalls: string[] = [];
   const effects: EffectRecord[] = [];
+  const activeLocale: { current: 'en' | 'zh' } = { current: 'en' };
+  let remoteGetterReads = 0;
   const ctx: ClientContextLike = {
     remote: {
       async $mount(contribution) {
@@ -472,7 +485,7 @@ async function setup(options: SetupOptions = {}): Promise<SetupResult> {
       },
       bind(namespace) {
         const registration = localeRegistrations.find((item) => item.namespace === namespace);
-        return makeTranslator(registration?.dictionaries.en ?? {});
+        return makeTranslator(registration?.dictionaries[activeLocale.current] ?? {});
       },
     },
     slots: {
@@ -482,7 +495,9 @@ async function setup(options: SetupOptions = {}): Promise<SetupResult> {
       },
       register(slotOptions, component) {
         slotRegistrations.push({ options: slotOptions, component });
-        return () => {};
+        return () => {
+          disposedSlots.push(slotOptions.name);
+        };
       },
     },
     effect(callback, label) {
@@ -490,8 +505,30 @@ async function setup(options: SetupOptions = {}): Promise<SetupResult> {
       return undefined;
     },
   };
+  if (options.strictInject === true) {
+    const remoteReady = options.remoteReady !== false;
+    Object.defineProperty(ctx.remote, 'dshBridge', {
+      configurable: true,
+      get() {
+        remoteGetterReads += 1;
+        throw new Error(STRICT_INJECT_ERROR);
+      },
+    });
+    ctx.get = (name) => {
+      getCalls.push(name);
+      if (name === 'remote:dshBridge' || name === 'remote.dshBridge') {
+        return remoteReady ? fake.remote : undefined;
+      }
+      return undefined;
+    };
+  }
   await module.apply(ctx);
-  return { module, ctx, fake, mountCalls, localeRegistrations, slotRegistrations, injectedSlots, effects };
+  return {
+    module, ctx, fake, mountCalls, localeRegistrations, slotRegistrations, injectedSlots, effects,
+    disposedSlots, getCalls,
+    setLocale(locale) { activeLocale.current = locale; },
+    remoteGetterReads: () => remoteGetterReads,
+  };
 }
 
 function makePanelProps(t: Translate): Record<string, unknown> {
@@ -594,7 +631,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
     assert.equal(parameter.name, 'value');
   }
 
-  assert.deepEqual(app.injectedSlots, ['plugins.bundle.settings']);
+  assert.deepEqual(app.injectedSlots, ['plugins.bundle.settings', 'conversation.view']);
   const slot = app.slotRegistrations[0];
   assert.ok(slot);
   assert.deepEqual(slot.options, {
@@ -621,7 +658,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   }
   assert.equal(zh.sectionTitle, '桥接设置');
   assert.equal(en.sectionTitle, 'Bridge settings');
-  assert.equal(app.effects.length, 2);
+  assert.equal(app.effects.length, 3);
   for (const effect of app.effects) {
     assert.equal(typeof effect.dispose, 'function', 'locale and slot effects must return cleanup functions');
   }
@@ -636,7 +673,7 @@ test('client: renders status, binding, scoped sessions, and only catalog models 
   assert.match(statusText, /Bridge runtime/);
   assert.match(statusText, /Host: 127\.0\.0\.1/);
   assert.match(statusText, /Port: 17890/);
-  assert.match(statusText, /Version: 0\.3\.2/);
+  assert.match(statusText, /Version: 0\.3\.3/);
   assert.match(statusText, /Running/);
 
   assert.equal(renderer.root.findByProps({ name: 'bridge-workspace' }).props.value, 'C:\\work\\a');
@@ -818,4 +855,91 @@ test('client: renders Chinese copy and falls back to the registered locale servi
 
   const fallback = await renderPanel(app, { locale: 'en', passT: false });
   assert.match(textOf(fallback.renderer.root.findByProps({ 'data-dsh-bridge-settings': 'true' })), /Bridge settings/);
+});
+
+test('client: resolves remote:dshBridge through ctx.get under strict Cordis inject guards', async () => {
+  const app = await setup({ strictInject: true });
+  const { renderer } = await renderPanel(app);
+  assert.equal(app.remoteGetterReads(), 0);
+  assert.equal(callsOf(app, 'getState').length, 1);
+  assert.ok(app.getCalls.includes('remote:dshBridge'));
+
+  await click(renderer, 'bridge-save-binding');
+  await change(renderer, 'bridge-create-title', 'Strict session');
+  await click(renderer, 'bridge-create-session');
+  await change(renderer, 'bridge-model', JSON.stringify(['deepseek', 'deepseek-chat']));
+  await click(renderer, 'bridge-apply-model');
+  await click(renderer, 'bridge-delete-session');
+  await click(renderer, 'bridge-confirm-delete-session');
+
+  for (const method of ['getState', 'updateBinding', 'createSession', 'setSessionModel', 'deleteSession']) {
+    assert.ok(callsOf(app, method).length > 0, `${method} must complete through ctx.get`);
+  }
+  assert.equal(app.remoteGetterReads(), 0, 'ctx.remote.dshBridge must never be read when ctx.get exists');
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('without inject'));
+});
+
+test('client: conversation.view renders the bridge panel without a subject and disposes both slots', async () => {
+  const app = await setup();
+  assert.deepEqual(app.injectedSlots, ['plugins.bundle.settings', 'conversation.view']);
+  const settings = app.slotRegistrations.find((item) => item.options.name === 'plugins.bundle.settings');
+  const tab = app.slotRegistrations.find((item) => item.options.name === 'conversation.view');
+  assert.ok(settings);
+  assert.ok(tab);
+  assert.deepEqual(settings.options, { name: 'plugins.bundle.settings', id: 'dsh-bridge.settings', order: 100, locale: 'dsh-bridge' });
+  const { label, ...tabOptions } = tab.options;
+  assert.deepEqual(tabOptions, { name: 'conversation.view', id: 'dsh-bridge', order: 40, locale: 'dsh-bridge' });
+  assert.equal(typeof label, 'function');
+  const tabLabel = label as () => string;
+  assert.equal(tabLabel(), 'Bridge');
+  app.setLocale('zh');
+  assert.equal(tabLabel(), '桥接');
+  app.setLocale('en');
+  assert.equal(tabLabel(), 'Bridge');
+
+  let renderer: RendererLike | undefined;
+  await act(async () => {
+    renderer = TestRenderer.create(ReactModule.createElement(tab.component, {}));
+  });
+  assert.ok(renderer);
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const tabRoot = renderer.root.findByProps({ 'data-dsh-bridge-tab': 'true' });
+  assert.deepEqual(tabRoot.props.style, { height: '100%', overflow: 'auto', padding: '16px', boxSizing: 'border-box' });
+  const content = tabRoot.children[0];
+  assert.ok(content !== undefined && typeof content !== 'string');
+  assert.deepEqual(content.props.style, { maxWidth: '960px', margin: '0 auto' });
+  assert.match(textOf(renderer.root.findByProps({ 'data-dsh-bridge-settings': 'true' })), /Bridge settings/);
+  assert.equal(callsOf(app, 'getState').length, 1);
+
+  await click(renderer, 'bridge-refresh');
+  assert.equal(callsOf(app, 'getState').length, 2);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /Bridge settings refreshed/);
+
+  for (const effect of app.effects) {
+    if (typeof effect.dispose === 'function') effect.dispose();
+  }
+  assert.deepEqual(app.disposedSlots, ['plugins.bundle.settings', 'conversation.view']);
+});
+
+test('client: shows a readable error when remote:dshBridge is not ready and the legacy getter throws', async () => {
+  const app = await setup({ strictInject: true, remoteReady: false });
+  const tab = app.slotRegistrations.find((item) => item.options.name === 'conversation.view');
+  assert.ok(tab);
+  let renderer: RendererLike | undefined;
+  await act(async () => {
+    renderer = TestRenderer.create(ReactModule.createElement(tab.component, {}));
+  });
+  assert.ok(renderer);
+  await act(async () => {
+    await Promise.resolve();
+  });
+  assert.equal(app.remoteGetterReads(), 0);
+  assert.match(
+    textOf(renderer.root.findByProps({ role: 'alert' })),
+    /Could not load bridge settings: dsh-bridge Remote is not mounted/,
+  );
+  assert.ok(renderer.root.findByProps({ 'data-dsh-bridge-settings': 'true' }));
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('without inject'));
 });

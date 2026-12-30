@@ -60,6 +60,7 @@ test('metadata: manifest exposes display fields and packable bundle resources', 
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.equal(manifest.dsh.client.immediately, true);
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-conversation'));
 
   const iconPath = join(packageRoot, manifest.icon);
   assert.ok(existsSync(iconPath), 'icon file must exist');
@@ -110,5 +111,5 @@ test('metadata: version stays in sync between the manifest and health version', 
   const manifest = readJson<PackageManifest>('package.json');
   const versionModule = await import('../src/version.js');
   assert.equal(versionModule.BRIDGE_VERSION, manifest.version);
-  assert.equal(manifest.version, '0.3.2');
+  assert.equal(manifest.version, '0.3.3');
 });
