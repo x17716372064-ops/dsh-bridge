@@ -1,0 +1,1633 @@
+#!/usr/bin/env python3
+"""Codex backend bridge for the DeepSeek Harness bridge protocol.
+
+Pure Python standard library (3.11+). The module mirrors the DSH bridge's
+workspace/session/model/binding/send/wait/delete contract while talking to the
+Codex CLI and ``state_5.sqlite``. It never modifies ``config.toml`` and never
+reads credential fields such as api_key, env_key or base_url.
+
+Read-only discovery opens SQLite with a read-only URI. When the database has a
+live WAL/journal, a private snapshot is queried so the Codex home is untouched.
+Bridge state lives in ``codex_home/commander-bridge.json`` and is written
+atomically; it stores pending bridge-created sessions, model overrides, and the
+last turn's runtime state. A separate process can wait for a running turn by
+polling that state file (used by ``wait_cli.py --backend codex``).
+
+Public API: ``CodexBridge`` plus module-level wrappers with the same method
+names. List methods return Python lists; action methods return dicts carrying
+``ok: True`` and DSH-aligned field names.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import math
+import ntpath
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping
+
+if os.name == "nt":
+    import msvcrt
+else:  # pragma: no cover - exercised on POSIX hosts
+    import fcntl
+
+
+MAX_TOOL_WAIT_TIMEOUT_SEC = 120.0
+DEFAULT_TOOL_WAIT_TIMEOUT_SEC = 120.0
+DEFAULT_SANDBOX_MODE = "read-only"
+SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+STATE_FILE_NAME = "commander-bridge.json"
+STATE_VERSION = 1
+CODEX_DB_NAME = "state_5.sqlite"
+PENDING_PREFIX = "codex-pending-"
+CODEX_VERSION_TIMEOUT_SEC = 10.0
+CODEX_DELETE_TIMEOUT_SEC = 30.0
+STATE_LOCK_TIMEOUT_SEC = 15.0
+PREVIEW_MAX_CHARS = 120
+_MODEL_CONFIG_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
+_WINDOWS_PATH_RE = re.compile(r"^[A-Za-z]:")
+
+_REGISTRY_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, Any] = {}
+
+
+class CodexBridgeError(Exception):
+    """A structured Codex bridge failure (mapped by the MCP layer)."""
+
+    def __init__(self, code: str, message: str, payload: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.payload: dict[str, Any] = dict(payload) if payload is not None else {}
+
+
+def _thread_lock(key: str) -> Any:
+    with _REGISTRY_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            # Session reservations are acquired by the caller and released by
+            # the background turn worker, so they must not be owner-bound.
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+class _FileLock:
+    """A tiny cross-process exclusive lock held for a state transaction."""
+
+    def __init__(self, path: Path, timeout: float) -> None:
+        self.path = path
+        self.timeout = max(0.0, timeout)
+        self._handle: Any = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._handle = handle
+                    return
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out locking {self.path.name}") from None
+                    time.sleep(0.01)
+        except BaseException:
+            if self._handle is None:
+                handle.close()
+            raise
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+
+
+@contextlib.contextmanager
+def _exclusive_lock(path: Path, key: str, timeout: float) -> Iterator[None]:
+    lock = _thread_lock(key)
+    acquired = lock.acquire(timeout=timeout) if timeout > 0 else lock.acquire(blocking=False)
+    if not acquired:
+        raise TimeoutError(f"timed out waiting for {key}")
+    file_lock = _FileLock(path, timeout)
+    try:
+        file_lock.acquire()
+    except BaseException:
+        lock.release()
+        raise
+    try:
+        yield
+    finally:
+        file_lock.release()
+        lock.release()
+
+
+class _SessionReservation:
+    """Non-blocking per-session lock shared by threads and processes."""
+
+    def __init__(self, home: Path, home_key: str, session_id: str) -> None:
+        self._thread_lock = _thread_lock(f"session:{home_key}:{session_id}")
+        token = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:40]
+        self._file_lock = _FileLock(home / "locks" / f"{token}.lock", 0.0)
+        self._held = False
+
+    def acquire(self) -> bool:
+        if not self._thread_lock.acquire(blocking=False):
+            return False
+        try:
+            self._file_lock.acquire()
+        except (TimeoutError, OSError):
+            self._thread_lock.release()
+            return False
+        self._held = True
+        return True
+
+    def release(self) -> None:
+        if not self._held:
+            return
+        self._held = False
+        self._file_lock.release()
+        self._thread_lock.release()
+
+
+def _is_windows_path(value: str) -> bool:
+    return (
+        bool(_WINDOWS_PATH_RE.match(value))
+        or value.startswith("\\\\")
+        or value.startswith("//")
+        or "\\" in value
+    )
+
+
+def normalize_workspace_path(raw: str) -> str:
+    """Normalize like the DSH bridge: Windows separators/case, POSIX as-is."""
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    if _is_windows_path(trimmed):
+        normalized = ntpath.normpath(trimmed.replace("/", "\\"))
+        drive, tail = ntpath.splitdrive(normalized)
+        root_length = len(drive) + (1 if tail[:1] in ("\\", "/") else 0)
+        while len(normalized) > max(root_length, 1) and normalized.endswith("\\"):
+            normalized = normalized[:-1]
+        if re.match(r"^[a-z]:", normalized):
+            normalized = normalized[0].upper() + normalized[1:]
+        return normalized
+    normalized = posixpath.normpath(trimmed)
+    while len(normalized) > 1 and normalized.endswith("/"):
+        normalized = normalized[:-1]
+    return normalized
+
+
+def workspace_key(raw: str) -> str:
+    normalized = normalize_workspace_path(raw)
+    return normalized.lower() if _is_windows_path(normalized) else normalized
+
+
+def workspace_name(normalized_path: str) -> str:
+    if not normalized_path:
+        return ""
+    base = ntpath.basename(normalized_path) if _is_windows_path(normalized_path) else posixpath.basename(normalized_path)
+    return base or normalized_path
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    return None
+
+
+def _safe_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _preview(raw: Any, fallback: Any = None) -> str:
+    """First non-empty line, whitespace collapsed, at most 120 code points."""
+    text = raw if isinstance(raw, str) and raw.strip() else fallback
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        collapsed = " ".join(line.split())
+        if collapsed:
+            if len(collapsed) > PREVIEW_MAX_CHARS:
+                return collapsed[: PREVIEW_MAX_CHARS - 1] + "…"
+            return collapsed
+    return ""
+
+
+def resolve_codex_home() -> Path:
+    override = os.environ.get("DSH_BRIDGE_CODEX_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".codex"
+
+
+def resolve_codex_bin() -> str:
+    override = os.environ.get("DSH_BRIDGE_CODEX_BIN", "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        raise CodexBridgeError(
+            "CODEX_NOT_FOUND",
+            f"DSH_BRIDGE_CODEX_BIN points to a missing Codex executable: {candidate}",
+        )
+    found = shutil.which("codex")
+    if found:
+        return found
+    if os.name == "nt":
+        candidate = resolve_codex_home() / "plugins" / ".plugin-appserver" / "codex.exe"
+        if candidate.is_file():
+            return str(candidate)
+    raise CodexBridgeError(
+        "CODEX_NOT_FOUND",
+        "Codex CLI not found. Set DSH_BRIDGE_CODEX_BIN or install codex on PATH.",
+    )
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        "version": STATE_VERSION,
+        "default_workspace": None,
+        "default_session_id": None,
+        "pending_sessions": {},
+        "session_models": {},
+        "last_turn": {},
+        "aliases": {},
+        "deleted_sessions": {},
+    }
+
+
+def _normalize_state(raw: Any) -> dict[str, Any]:
+    state = _default_state()
+    if not isinstance(raw, dict):
+        return state
+    for key in ("default_workspace", "default_session_id"):
+        value = raw.get(key)
+        state[key] = value if isinstance(value, str) and value else None
+    for key in ("pending_sessions", "session_models", "last_turn", "aliases", "deleted_sessions"):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            state[key] = value
+    return state
+
+
+def _resolve_alias(state: Mapping[str, Any], session_id: str, limit: int = 8) -> str:
+    aliases = state.get("aliases")
+    if not isinstance(aliases, Mapping):
+        return session_id
+    current = session_id
+    for _ in range(limit):
+        target = aliases.get(current)
+        if not isinstance(target, str) or not target or target == current:
+            break
+        current = target
+    return current
+
+
+def _thread_id_from_event(event: Mapping[str, Any]) -> str | None:
+    for key in ("thread_id", "threadId"):
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for key in ("thread", "session"):
+        value = event.get(key)
+        if isinstance(value, Mapping):
+            for inner in ("id", "thread_id", "threadId"):
+                found = value.get(inner)
+                if isinstance(found, str) and found:
+                    return found
+    item = event.get("item")
+    if isinstance(item, Mapping) and item.get("type") == "thread":
+        for inner in ("id", "thread_id", "threadId"):
+            found = item.get(inner)
+            if isinstance(found, str) and found:
+                return found
+    return None
+
+
+def _assistant_text(item: Mapping[str, Any]) -> str:
+    text = item.get("text")
+    if isinstance(text, str):
+        return text
+    content = item.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                value = part.get("text")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "".join(parts)
+    return ""
+
+
+def _event_error(event: Mapping[str, Any]) -> str:
+    error = event.get("error")
+    if isinstance(error, Mapping):
+        for key in ("message", "error"):
+            value = error.get(key)
+            if isinstance(value, str) and value:
+                return value
+    if isinstance(error, str) and error:
+        return error
+    for key in ("message", "detail"):
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return "Codex reported a failed turn."
+
+
+def _trim(text: str, limit: int = 2000) -> str:
+    value = text.strip()
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+class CodexBridge:
+    """Deep module implementing the Codex backend bridge semantics."""
+
+    def __init__(
+        self,
+        codex_home: str | os.PathLike[str] | None = None,
+        codex_bin: str | os.PathLike[str] | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        home = resolve_codex_home() if codex_home is None else Path(os.fspath(codex_home)).expanduser()
+        self.codex_home = home
+        self._codex_bin = None if codex_bin is None else str(Path(os.fspath(codex_bin)).expanduser())
+        self._clock = clock
+        self._sleep = sleep
+        self._home_key = os.path.normcase(str(home.resolve()))
+
+    @property
+    def state_path(self) -> Path:
+        return self.codex_home / STATE_FILE_NAME
+
+    @property
+    def _state_lock_path(self) -> Path:
+        return self.codex_home / "commander-bridge.lock"
+
+    def _require_codex_bin(self) -> str:
+        if self._codex_bin is not None:
+            if Path(self._codex_bin).is_file():
+                return self._codex_bin
+            raise CodexBridgeError(
+                "CODEX_NOT_FOUND",
+                f"Codex executable not found: {self._codex_bin}",
+            )
+        return resolve_codex_bin()
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(self.codex_home)
+        return env
+
+    # ----- persistent bridge state -----------------------------------------
+
+    def _read_state(self) -> dict[str, Any]:
+        try:
+            text = self.state_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return _default_state()
+        except (OSError, UnicodeError) as error:
+            raise CodexBridgeError("STATE_READ_FAILED", f"Unable to read bridge state: {error}") from error
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise CodexBridgeError("STATE_CORRUPT", "Bridge state is not valid JSON.") from error
+        return _normalize_state(raw)
+
+    def _write_state(self, state: Mapping[str, Any]) -> None:
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(prefix=".commander-bridge-", suffix=".tmp", dir=str(self.codex_home))
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(state, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            for attempt in range(10):
+                try:
+                    os.replace(temp_path, self.state_path)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.01)
+        except OSError as error:
+            with contextlib.suppress(OSError):
+                temp_path.unlink()
+            raise CodexBridgeError("STATE_WRITE_FAILED", f"Unable to write bridge state: {error}") from error
+
+    @contextlib.contextmanager
+    def _state_transaction(self) -> Iterator[dict[str, Any]]:
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+        try:
+            with _exclusive_lock(self._state_lock_path, f"state:{self._home_key}", STATE_LOCK_TIMEOUT_SEC):
+                state = self._read_state()
+                yield state
+                self._write_state(state)
+        except TimeoutError as error:
+            raise CodexBridgeError("STATE_BUSY", "Timed out waiting for the bridge state lock.") from error
+
+    def _session_reservation(self, session_id: str) -> _SessionReservation:
+        return _SessionReservation(self.codex_home, self._home_key, session_id)
+
+    # ----- read-only Codex state DB ----------------------------------------
+
+    def _query_db(self, callback: Callable[[sqlite3.Connection], Any]) -> Any:
+        db_path = self.codex_home / CODEX_DB_NAME
+        if not db_path.is_file():
+            raise FileNotFoundError(str(db_path))
+        wal_path = Path(str(db_path) + "-wal")
+        journal_path = Path(str(db_path) + "-journal")
+        if not wal_path.exists() and not journal_path.exists():
+            uri = db_path.resolve().as_uri() + "?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                return callback(connection)
+            finally:
+                connection.close()
+        # A live WAL cannot be read through immutable=1, and mode=ro on the real
+        # file would create/update the -shm sidecar. Query a private snapshot.
+        with tempfile.TemporaryDirectory(prefix="codex-bridge-ro-") as temporary:
+            copy_path = Path(temporary) / db_path.name
+            shutil.copyfile(db_path, copy_path)
+            if wal_path.exists():
+                shutil.copyfile(wal_path, Path(str(copy_path) + "-wal"))
+            if journal_path.exists():
+                shutil.copyfile(journal_path, Path(str(copy_path) + "-journal"))
+            uri = copy_path.resolve().as_uri() + "?mode=ro"
+            try:
+                connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+                try:
+                    return callback(connection)
+                finally:
+                    connection.close()
+            except sqlite3.OperationalError:
+                # A hot rollback journal needs recovery, which read-only cannot
+                # do; the copy is private, so recovering it is safe.
+                connection = sqlite3.connect(copy_path, timeout=2.0)
+                try:
+                    return callback(connection)
+                finally:
+                    connection.close()
+
+    @staticmethod
+    def _select_threads(connection: sqlite3.Connection, only_id: str | None = None) -> list[dict[str, Any]]:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads'"
+        ).fetchone()
+        if not exists:
+            return []
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+        wanted = (
+            "id", "cwd", "title", "name", "model_provider", "model", "reasoning_effort",
+            "sandbox_policy", "tokens_used", "updated_at_ms", "updated_at", "archived",
+            "preview", "first_user_message",
+        )
+        selected = [name for name in wanted if name in columns]
+        if "id" not in selected:
+            return []
+        sql = "SELECT " + ", ".join('"' + name.replace('"', '""') + '"' for name in selected) + " FROM threads"
+        params: tuple[Any, ...] = ()
+        if only_id is not None:
+            sql += " WHERE id = ?"
+            params = (only_id,)
+        cursor = connection.execute(sql, params)
+        names = [description[0] for description in cursor.description]
+        rows = []
+        for values in cursor.fetchall():
+            row = dict(zip(names, values))
+            archived = row.get("archived")
+            if archived not in (None, 0, False, "", "0"):
+                continue
+            if not isinstance(row.get("id"), str) or not row["id"]:
+                continue
+            rows.append(row)
+        return rows
+
+    def _read_thread_rows(self, only_id: str | None = None) -> list[dict[str, Any]]:
+        try:
+            return self._query_db(lambda connection: self._select_threads(connection, only_id))
+        except FileNotFoundError:
+            return []
+        except sqlite3.Error as error:
+            raise CodexBridgeError("DB_UNREADABLE", f"Unable to read {CODEX_DB_NAME}: {error}") from error
+
+    def _find_db_row(self, session_id: str) -> dict[str, Any] | None:
+        rows = self._read_thread_rows(session_id)
+        return rows[0] if rows else None
+
+    def _db_readable(self) -> bool:
+        try:
+            self._query_db(lambda connection: connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone())
+            return True
+        except (OSError, sqlite3.Error):
+            return False
+
+    # ----- models -----------------------------------------------------------
+
+    def _read_config(self) -> dict[str, str]:
+        path = self.codex_home / "config.toml"
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return {}
+        allowed: dict[str, str] = {}
+        for key in _MODEL_CONFIG_KEYS:
+            if key in raw and isinstance(raw[key], str):
+                allowed[key] = raw[key]
+        return allowed
+
+    @staticmethod
+    def _models_from_catalog(path: Path, config: Mapping[str, str]) -> list[dict[str, Any]] | None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("models"), list):
+            return None
+        default_id = config.get("model")
+        default_provider = config.get("model_provider")
+        config_effort = config.get("model_reasoning_effort")
+        models: list[dict[str, Any]] = []
+        for entry in raw["models"]:
+            if not isinstance(entry, Mapping):
+                continue
+            model_id = entry.get("slug")
+            if not isinstance(model_id, str) or not model_id.strip():
+                model_id = entry.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                continue
+            provider = entry.get("provider")
+            if not isinstance(provider, str) or not provider:
+                provider = entry.get("model_provider")
+            if not isinstance(provider, str) or not provider:
+                provider = default_provider if isinstance(default_provider, str) and default_provider else "codex"
+            display_name = entry.get("display_name")
+            if not isinstance(display_name, str) or not display_name.strip():
+                display_name = entry.get("name")
+            if not isinstance(display_name, str) or not display_name.strip():
+                display_name = model_id
+            efforts: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            raw_levels = entry.get("supported_reasoning_levels")
+            if not isinstance(raw_levels, list):
+                raw_levels = entry.get("reasoning_efforts")
+            if isinstance(raw_levels, list):
+                for level in raw_levels:
+                    if isinstance(level, str):
+                        effort, name, description = level, level.capitalize(), None
+                    elif isinstance(level, Mapping):
+                        candidate = level.get("effort")
+                        if not isinstance(candidate, str) or not candidate:
+                            candidate = level.get("id")
+                        if not isinstance(candidate, str) or not candidate:
+                            continue
+                        effort = candidate
+                        name_value = level.get("name")
+                        if not isinstance(name_value, str) or not name_value:
+                            name_value = level.get("display_name")
+                        name = name_value if isinstance(name_value, str) and name_value else effort.capitalize()
+                        description_value = level.get("description")
+                        description = description_value if isinstance(description_value, str) else None
+                    else:
+                        continue
+                    if effort in seen:
+                        continue
+                    seen.add(effort)
+                    item: dict[str, Any] = {"id": effort, "name": name}
+                    if description:
+                        item["description"] = description
+                    efforts.append(item)
+            default_effort = entry.get("default_reasoning_level")
+            default_effort = default_effort if isinstance(default_effort, str) and default_effort else None
+            is_default = bool(default_id) and model_id == default_id and (
+                not default_provider or provider == default_provider
+            )
+            if is_default and isinstance(config_effort, str) and config_effort:
+                if config_effort in seen:
+                    default_effort = config_effort
+                else:
+                    efforts.append({"id": config_effort, "name": config_effort.capitalize()})
+                    seen.add(config_effort)
+                    default_effort = config_effort
+            if default_effort and default_effort not in seen:
+                efforts.append({"id": default_effort, "name": default_effort.capitalize()})
+            models.append(
+                {
+                    "id": model_id,
+                    "name": display_name,
+                    "provider": provider,
+                    "provider_name": provider,
+                    "reasoning_efforts": efforts,
+                    "default_reasoning_effort": default_effort,
+                    "is_default": is_default,
+                }
+            )
+        return models
+
+    def list_models(self) -> list[dict[str, Any]]:
+        config = self._read_config()
+        models: list[dict[str, Any]] | None = None
+        configured = config.get("model_catalog_json")
+        if isinstance(configured, str) and configured.strip():
+            path = Path(configured).expanduser()
+            if not path.is_absolute():
+                path = self.codex_home / path
+            if path.is_file():
+                models = self._models_from_catalog(path, config)
+        if models is None:
+            models = []
+            directory = self.codex_home / "model-catalogs"
+            if directory.is_dir():
+                for path in sorted(directory.glob("*.json")):
+                    found = self._models_from_catalog(path, config)
+                    if found:
+                        models.extend(found)
+        unique: list[dict[str, Any]] = []
+        seen_models: set[tuple[str, str]] = set()
+        for model in models:
+            key = (model["id"], model["provider"])
+            if key not in seen_models:
+                seen_models.add(key)
+                unique.append(model)
+        return unique
+
+    @staticmethod
+    def _validate_model(
+        models: list[dict[str, Any]],
+        model: Any,
+        provider: Any,
+        reasoning_effort: Any,
+    ) -> dict[str, Any]:
+        if not isinstance(model, str) or not model.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "model must be a non-empty string.")
+        if provider is not None and not isinstance(provider, str):
+            raise CodexBridgeError("INVALID_REQUEST", "provider must be a string.")
+        if reasoning_effort is not None and not isinstance(reasoning_effort, str):
+            raise CodexBridgeError("INVALID_REQUEST", "reasoning_effort must be a string.")
+        candidates = [entry for entry in models if entry.get("id") == model]
+        if provider:
+            candidates = [entry for entry in candidates if entry.get("provider") == provider]
+        if not candidates:
+            raise CodexBridgeError("MODEL_NOT_FOUND", f"Model '{model}' is not in the live Codex catalog.")
+        if provider is None and len(candidates) > 1:
+            raise CodexBridgeError(
+                "MODEL_AMBIGUOUS",
+                f"Model '{model}' appears under multiple providers; pass provider to disambiguate.",
+            )
+        chosen = candidates[0]
+        if reasoning_effort is not None:
+            efforts = {item.get("id") for item in chosen.get("reasoning_efforts", [])}
+            if reasoning_effort not in efforts:
+                raise CodexBridgeError(
+                    "REASONING_EFFORT_NOT_SUPPORTED",
+                    f"Reasoning effort '{reasoning_effort}' is not supported by model '{model}'.",
+                )
+        return chosen
+
+    # ----- binding and lifecycle -------------------------------------------
+
+    def get_binding(self) -> dict[str, Any]:
+        state = self._read_state()
+        return {
+            "ok": True,
+            "default_workspace": state.get("default_workspace"),
+            "default_session_id": state.get("default_session_id"),
+        }
+
+    def bind_session(self, session_id: str | None, workspace: str | None = None) -> dict[str, Any]:
+        if session_id is None:
+            if workspace is not None:
+                raise CodexBridgeError("INVALID_REQUEST", "workspace cannot be supplied while unbinding.")
+            with self._state_transaction() as state:
+                state["default_workspace"] = None
+                state["default_session_id"] = None
+            return self.get_binding()
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string or null.")
+        requested = session_id.strip()
+        with self._state_transaction() as state:
+            session_id = _resolve_alias(state, requested)
+            if session_id in state["deleted_sessions"]:
+                raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+            pending = state["pending_sessions"].get(session_id)
+            row = None if isinstance(pending, Mapping) else self._find_db_row(session_id)
+            if not isinstance(pending, Mapping) and row is None:
+                raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+            turn = state["last_turn"].get(session_id)
+            if isinstance(turn, Mapping) and turn.get("status") == "deleting":
+                raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is being deleted.")
+            if isinstance(pending, Mapping) and isinstance(pending.get("workspace"), str) and pending["workspace"]:
+                session_workspace = pending["workspace"]
+            else:
+                session_workspace = _safe_text(row.get("cwd")) if row is not None else ""
+            if workspace is not None:
+                if not isinstance(workspace, str) or not workspace.strip():
+                    raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
+                normalized = normalize_workspace_path(workspace)
+                if session_workspace and workspace_key(normalized) != workspace_key(session_workspace):
+                    raise CodexBridgeError("WORKSPACE_MISMATCH", "workspace does not match the session workspace.")
+                binding_workspace = normalized if not session_workspace else normalize_workspace_path(session_workspace)
+            else:
+                binding_workspace = normalize_workspace_path(session_workspace) if session_workspace else None
+            state["default_session_id"] = session_id
+            state["default_workspace"] = binding_workspace
+        return {
+            "ok": True,
+            "default_workspace": binding_workspace,
+            "default_session_id": session_id,
+        }
+
+    def create_session(
+        self,
+        workspace: str,
+        title: str,
+        model: str | None = None,
+        provider: str | None = None,
+        reasoning_effort: str | None = None,
+        sandbox_mode: str = DEFAULT_SANDBOX_MODE,
+        bind: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(workspace, str) or not workspace.strip():
+            raise CodexBridgeError("WORKSPACE_NOT_FOUND", "workspace must be an existing local directory.")
+        path = Path(workspace).expanduser()
+        try:
+            if not path.is_dir():
+                raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
+            resolved_workspace = normalize_workspace_path(str(path.resolve()))
+        except OSError as error:
+            raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory is unavailable: {workspace}") from error
+        if not isinstance(title, str) or not any(ch.isprintable() and not ch.isspace() for ch in title):
+            raise CodexBridgeError("INVALID_TITLE", "title must contain at least one visible character.")
+        title = title.strip()
+        if sandbox_mode not in SANDBOX_MODES:
+            raise CodexBridgeError(
+                "INVALID_REQUEST",
+                "sandbox_mode must be one of: " + ", ".join(SANDBOX_MODES),
+            )
+        if (provider is not None or reasoning_effort is not None) and model is None:
+            raise CodexBridgeError("INVALID_REQUEST", "provider/reasoning_effort require model.")
+        effective_provider = provider
+        if model is not None:
+            chosen = self._validate_model(self.list_models(), model, provider, reasoning_effort)
+            effective_provider = provider if provider is not None else chosen.get("provider")
+        now = _now_ms()
+        session_id = PENDING_PREFIX + str(uuid.uuid4())
+        with self._state_transaction() as state:
+            state["pending_sessions"][session_id] = {
+                "session_id": session_id,
+                "title": title,
+                "workspace": resolved_workspace,
+                "model": model,
+                "provider": effective_provider,
+                "reasoning_effort": reasoning_effort,
+                "sandbox_mode": sandbox_mode,
+                "created_at": now,
+                "updated_at": now,
+            }
+            if bind:
+                state["default_workspace"] = resolved_workspace
+                state["default_session_id"] = session_id
+        result = {
+            "ok": True,
+            "session_id": session_id,
+            "title": title,
+            "workspace": resolved_workspace,
+            "status": "idle",
+            "model": model,
+            "model_provider": effective_provider,
+            "reasoning_effort": reasoning_effort,
+            "sandbox_mode": sandbox_mode,
+            "bound": bool(bind),
+        }
+        if bind:
+            result["default_workspace"] = resolved_workspace
+            result["default_session_id"] = session_id
+        return result
+
+    def set_session_model(
+        self,
+        session_id: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(model, str) or not model.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "model must be a non-empty string.")
+        state = self._read_state()
+        if session_id is None:
+            bound = state.get("default_session_id")
+            if not isinstance(bound, str) or not bound:
+                raise CodexBridgeError("NO_BOUND_SESSION", "No default session is bound.")
+            session_id = bound
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string.")
+        session_id = _resolve_alias(state, session_id.strip())
+        if session_id in state["deleted_sessions"]:
+            raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+        if session_id not in state["pending_sessions"] and self._find_db_row(session_id) is None:
+            raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+        reservation = self._session_reservation(session_id)
+        if not reservation.acquire():
+            raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+        try:
+            chosen = self._validate_model(self.list_models(), model, provider, reasoning_effort)
+            effective_provider = provider if provider is not None else chosen.get("provider")
+            with self._state_transaction() as current:
+                session_id = _resolve_alias(current, session_id)
+                if session_id in current["deleted_sessions"]:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+                turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                    raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+                pending = current["pending_sessions"].get(session_id)
+                if isinstance(pending, dict):
+                    pending["model"] = model
+                    pending["provider"] = effective_provider
+                    pending["reasoning_effort"] = reasoning_effort
+                else:
+                    current["session_models"][session_id] = {
+                        "model": model,
+                        "provider": effective_provider,
+                        "reasoning_effort": reasoning_effort,
+                    }
+        finally:
+            reservation.release()
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "model": model,
+            "model_provider": effective_provider,
+            "reasoning_effort": reasoning_effort,
+        }
+
+    # ----- send / wait ------------------------------------------------------
+
+    @staticmethod
+    def _wait_limit(timeout_sec: Any) -> float:
+        if isinstance(timeout_sec, bool):
+            raise CodexBridgeError("INVALID_REQUEST", "timeout_sec must be a number.")
+        try:
+            value = float(timeout_sec)
+        except (TypeError, ValueError) as error:
+            raise CodexBridgeError("INVALID_REQUEST", "timeout_sec must be a number.") from error
+        if not math.isfinite(value):
+            raise CodexBridgeError("INVALID_REQUEST", "timeout_sec must be finite.")
+        return max(0.0, min(value, MAX_TOOL_WAIT_TIMEOUT_SEC))
+
+    @staticmethod
+    def _build_command(
+        codex_bin: str,
+        session_id: str,
+        is_new: bool,
+        workspace: str,
+        sandbox_mode: str | None,
+        model: str | None,
+        reasoning_effort: str | None,
+        output_path: Path,
+    ) -> list[str]:
+        if is_new:
+            args = [
+                codex_bin, "exec", "-C", workspace, "--sandbox",
+                sandbox_mode if sandbox_mode in SANDBOX_MODES else DEFAULT_SANDBOX_MODE,
+                "--json", "-o", str(output_path),
+            ]
+        else:
+            args = [codex_bin, "exec", "resume", session_id, "--json", "-o", str(output_path)]
+        if isinstance(model, str) and model:
+            args += ["-m", model]
+        if isinstance(reasoning_effort, str) and reasoning_effort:
+            args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
+        if not is_new and sandbox_mode in SANDBOX_MODES:
+            args += ["-c", f'sandbox_mode="{sandbox_mode}"']
+        args.append("-")
+        return args
+
+    def send_task(
+        self,
+        prompt: str,
+        session_id: str | None = None,
+        wait: bool = False,
+        timeout_sec: float = DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "prompt must be a non-empty string.")
+        wait_limit = self._wait_limit(timeout_sec) if wait else 0.0
+        state = self._read_state()
+        if session_id is None:
+            bound = state.get("default_session_id")
+            if not isinstance(bound, str) or not bound:
+                raise CodexBridgeError("NO_BOUND_SESSION", "No default session is bound.")
+            session_id = bound
+        elif not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string.")
+        session_id = _resolve_alias(state, session_id.strip())
+        if session_id in state["deleted_sessions"]:
+            raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+        pending = state["pending_sessions"].get(session_id)
+        row = None if isinstance(pending, Mapping) else self._find_db_row(session_id)
+        if not isinstance(pending, Mapping) and row is None:
+            raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+        is_new = session_id.startswith(PENDING_PREFIX)
+        if is_new and not isinstance(pending, Mapping):
+            raise CodexBridgeError("SESSION_NOT_FOUND", f"Pending session '{session_id}' was not found.")
+        codex_bin = self._require_codex_bin()
+        reservation = self._session_reservation(session_id)
+        if not reservation.acquire():
+            raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+        turn_id = str(uuid.uuid4())
+        output_path = self.codex_home / "bridge-turns" / f"{turn_id}.out"
+        try:
+            with self._state_transaction() as current:
+                session_id = _resolve_alias(current, session_id)
+                if session_id in current["deleted_sessions"]:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+                turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                    raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+                pending = current["pending_sessions"].get(session_id)
+                row = None if isinstance(pending, Mapping) else self._find_db_row(session_id)
+                if not isinstance(pending, Mapping) and row is None:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+                is_new = session_id.startswith(PENDING_PREFIX)
+                override = current["session_models"].get(session_id)
+                override = override if isinstance(override, Mapping) else {}
+                pending_data = pending if isinstance(pending, Mapping) else {}
+                if is_new and not pending_data:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Pending session '{session_id}' was not found.")
+                def pick(name: str) -> str | None:
+                    value = pending_data.get(name)
+                    if isinstance(value, str) and value:
+                        return value
+                    if name in override:
+                        value = override.get(name)
+                        if isinstance(value, str) and value:
+                            return value
+                    if row is not None:
+                        key = "sandbox_policy" if name == "sandbox_mode" else name
+                        value = row.get(key)
+                        if isinstance(value, str) and value:
+                            return value
+                    return None
+                workspace = pick("workspace") or ""
+                model = pick("model")
+                reasoning_effort = pick("reasoning_effort")
+                sandbox_mode = pick("sandbox_mode")
+                if is_new and (not workspace or not Path(workspace).is_dir()):
+                    raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                args = self._build_command(
+                    codex_bin, session_id, is_new, workspace, sandbox_mode, model, reasoning_effort, output_path
+                )
+                current["last_turn"][session_id] = {
+                    "turn_id": turn_id,
+                    "status": "running",
+                    "started_at": _now_ms(),
+                    "finished_at": None,
+                    "last_assistant_message": "",
+                    "error": None,
+                    "returncode": None,
+                    "model": model,
+                    "provider": pick("provider"),
+                    "reasoning_effort": reasoning_effort,
+                    "sandbox_mode": sandbox_mode,
+                }
+                if isinstance(pending, dict):
+                    pending["updated_at"] = _now_ms()
+            thread = threading.Thread(
+                target=self._run_turn,
+                args=(session_id, turn_id, prompt, args, output_path, is_new, reservation),
+                name=f"codex-bridge-{session_id[:8]}",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except RuntimeError as error:
+                self._finish_turn(session_id, turn_id, "failed", f"Unable to start worker: {error}", "", None)
+                raise CodexBridgeError("INTERNAL_ERROR", "Unable to start the Codex worker thread.") from error
+        except BaseException:
+            reservation.release()
+            raise
+        if wait:
+            result = self.wait_session(session_id, wait_limit)
+            result["turn_id"] = turn_id
+            return result
+        return {"ok": True, "session_id": session_id, "turn_id": turn_id, "status": "running"}
+
+    def _promote_pending(self, old_session_id: str, new_session_id: str, turn_id: str) -> str:
+        with self._state_transaction() as state:
+            meta = state["pending_sessions"].pop(old_session_id, None)
+            if isinstance(meta, dict):
+                meta["session_id"] = new_session_id
+                state["pending_sessions"][new_session_id] = meta
+                if state.get("default_session_id") == old_session_id:
+                    state["default_session_id"] = new_session_id
+                    if not state.get("default_workspace") and isinstance(meta.get("workspace"), str):
+                        state["default_workspace"] = meta["workspace"]
+            old_turn = state["last_turn"].pop(old_session_id, None)
+            if isinstance(old_turn, Mapping) and old_turn.get("turn_id") == turn_id:
+                state["last_turn"][new_session_id] = dict(old_turn)
+            old_override = state["session_models"].pop(old_session_id, None)
+            if isinstance(old_override, Mapping):
+                state["session_models"][new_session_id] = dict(old_override)
+            state["deleted_sessions"].pop(new_session_id, None)
+            state["aliases"][old_session_id] = new_session_id
+            for alias, target in list(state["aliases"].items()):
+                if target == old_session_id and alias != old_session_id:
+                    state["aliases"][alias] = new_session_id
+        return new_session_id
+
+    def _finish_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        status: str,
+        failure: str | None,
+        message: str,
+        returncode: int | None,
+    ) -> None:
+        finished = _now_ms()
+        with self._state_transaction() as state:
+            turn = state["last_turn"].get(session_id)
+            if isinstance(turn, dict) and turn.get("turn_id") == turn_id:
+                turn["status"] = status
+                turn["finished_at"] = finished
+                turn["last_assistant_message"] = message
+                turn["error"] = failure
+                turn["returncode"] = returncode
+            pending = state["pending_sessions"].get(session_id)
+            if isinstance(pending, dict):
+                pending["updated_at"] = max(_as_int(pending.get("updated_at")) or 0, finished)
+
+    def _run_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        prompt: str,
+        args: list[str],
+        output_path: Path,
+        is_new: bool,
+        reservation: _SessionReservation,
+    ) -> None:
+        process: subprocess.Popen[str] | None = None
+        failure: str | None = None
+        last_item_message = ""
+        new_thread_id: str | None = None
+        returncode: int | None = None
+        try:
+            process = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=self._subprocess_env(),
+            )
+
+            def write_prompt() -> None:
+                try:
+                    if process is not None and process.stdin is not None:
+                        process.stdin.write(prompt)
+                        process.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+            stderr_chunks: list[str] = []
+
+            def read_stderr() -> None:
+                try:
+                    if process is not None and process.stderr is not None:
+                        stderr_chunks.append(process.stderr.read() or "")
+                except (OSError, ValueError):
+                    pass
+
+            stdin_thread = threading.Thread(target=write_prompt, daemon=True)
+            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+            stdin_thread.start()
+            stderr_thread.start()
+            assert process.stdout is not None
+            for raw_line in process.stdout:
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, Mapping):
+                    continue
+                event_type = event.get("type")
+                if event_type == "thread.started":
+                    reported = _thread_id_from_event(event)
+                    if reported and new_thread_id is None:
+                        if is_new and reported.startswith(PENDING_PREFIX):
+                            failure = failure or "Codex reported an invalid placeholder thread_id."
+                        else:
+                            new_thread_id = reported
+                            if is_new and reported != session_id:
+                                try:
+                                    session_id = self._promote_pending(session_id, reported, turn_id)
+                                except CodexBridgeError as error:
+                                    failure = failure or f"Unable to promote pending session: {error.message}"
+                elif event_type == "item.completed":
+                    item = event.get("item")
+                    if isinstance(item, Mapping) and item.get("type") == "agent_message":
+                        message = _assistant_text(item)
+                        if message:
+                            last_item_message = message
+                elif event_type in ("error", "turn.failed", "stream_error"):
+                    failure = failure or _event_error(event)
+            returncode = process.wait()
+            stdin_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+            if failure is None and returncode != 0:
+                detail = _trim("".join(stderr_chunks)) or f"codex exec exited with code {returncode}"
+                failure = detail
+            if is_new and not new_thread_id:
+                failure = failure or "Codex did not report a thread_id in the thread.started event."
+            final_message = last_item_message
+            try:
+                if output_path.is_file():
+                    written = output_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if written:
+                        final_message = written
+            except OSError:
+                pass
+            self._finish_turn(
+                session_id,
+                turn_id,
+                "idle" if failure is None else "failed",
+                failure,
+                final_message,
+                returncode,
+            )
+        except Exception as error:  # noqa: BLE001 - background worker must always settle state
+            if process is not None and process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                with contextlib.suppress(OSError):
+                    process.wait(timeout=5)
+            self._finish_turn(session_id, turn_id, "failed", _trim(f"Codex execution failed: {error}"), last_item_message, None)
+        finally:
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            stream.close()
+            reservation.release()
+            with contextlib.suppress(OSError):
+                output_path.unlink()
+            with contextlib.suppress(OSError):
+                output_path.parent.rmdir()
+
+    def wait_session(self, session_id: str | None = None, timeout_sec: float = DEFAULT_TOOL_WAIT_TIMEOUT_SEC) -> dict[str, Any]:
+        limit = self._wait_limit(timeout_sec)
+        started = self._clock()
+        deadline = started + limit
+        state = self._read_state()
+        if session_id is None:
+            bound = state.get("default_session_id")
+            if not isinstance(bound, str) or not bound:
+                raise CodexBridgeError("NO_BOUND_SESSION", "No default session is bound.")
+            session_id = bound
+        elif not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string.")
+        current_id = _resolve_alias(state, session_id.strip())
+        while True:
+            state = self._read_state()
+            current_id = _resolve_alias(state, current_id)
+            if current_id in state["deleted_sessions"]:
+                raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{current_id}' was not found.")
+            turn = state["last_turn"].get(current_id)
+            exists = current_id in state["pending_sessions"] or isinstance(turn, Mapping)
+            if not exists and self._find_db_row(current_id) is None:
+                raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{current_id}' was not found.")
+            status = "running"
+            completed = False
+            timed_out = False
+            failed = False
+            error: str | None = None
+            message = ""
+            if not isinstance(turn, Mapping):
+                status, completed, timed_out = "idle", True, False
+            else:
+                turn_status = turn.get("status")
+                message = _safe_text(turn.get("last_assistant_message"))
+                if turn_status in ("running", "deleting"):
+                    if self._clock() >= deadline:
+                        timed_out = True
+                    else:
+                        self._sleep(max(0.0, min(0.05, deadline - self._clock())))
+                        continue
+                elif turn_status == "failed":
+                    status, failed = "idle", True
+                    error_value = turn.get("error")
+                    error = error_value if isinstance(error_value, str) and error_value else "Codex turn failed."
+                else:
+                    status, completed = "idle", True
+            elapsed = round(max(0.0, self._clock() - started), 3)
+            result: dict[str, Any] = {
+                "ok": True,
+                "session_id": current_id,
+                "status": status,
+                "completed": completed,
+                "timed_out": timed_out,
+                "elapsed_sec": elapsed,
+                "last_assistant_message": message,
+            }
+            if failed:
+                result["failed"] = True
+                result["error"] = error
+            return result
+
+    # ----- listing ----------------------------------------------------------
+
+    @staticmethod
+    def _is_running(state: Mapping[str, Any], session_id: str) -> bool:
+        turn = state["last_turn"].get(session_id)
+        return isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting")
+
+    def list_sessions(self, workspace: str | None = None) -> list[dict[str, Any]]:
+        if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
+            raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
+        state = self._read_state()
+        deleted = state["deleted_sessions"]
+        rows = {row["id"]: row for row in self._read_thread_rows() if row["id"] not in deleted}
+        pending = state["pending_sessions"]
+        identifiers = list(rows)
+        for session_id in pending:
+            if session_id not in rows and session_id not in deleted:
+                identifiers.append(session_id)
+        sessions: list[dict[str, Any]] = []
+        for session_id in identifiers:
+            row = rows.get(session_id)
+            meta = pending.get(session_id)
+            meta = meta if isinstance(meta, Mapping) else {}
+            override = state["session_models"].get(session_id)
+            override = override if isinstance(override, Mapping) else {}
+            if row is None and not meta:
+                continue
+            def pick(name: str, row_key: str | None = None) -> str | None:
+                value = meta.get(name)
+                if isinstance(value, str) and value:
+                    return value
+                if name in override:
+                    value = override.get(name)
+                    if isinstance(value, str) and value:
+                        return value
+                if row is not None:
+                    value = row.get(row_key or name)
+                    if isinstance(value, str) and value:
+                        return value
+                return None
+            workspace_value = pick("workspace", "cwd") or ""
+            title = pick("title") or ""
+            if not title and row is not None:
+                title = _safe_text(row.get("name"))
+            preview = ""
+            if row is not None:
+                preview = _preview(row.get("first_user_message"), row.get("preview"))
+            updated = 0
+            if row is not None:
+                updated = _as_int(row.get("updated_at_ms"))
+                if updated is None:
+                    updated = _as_int(row.get("updated_at"))
+                updated = updated or 0
+            if meta:
+                updated = max(updated, _as_int(meta.get("updated_at")) or 0, _as_int(meta.get("created_at")) or 0)
+            turn = state["last_turn"].get(session_id)
+            if isinstance(turn, Mapping):
+                updated = max(updated, _as_int(turn.get("finished_at")) or 0, _as_int(turn.get("started_at")) or 0)
+            sessions.append(
+                {
+                    "id": session_id,
+                    "title": title,
+                    "workspace": workspace_value,
+                    "status": "running" if self._is_running(state, session_id) else "idle",
+                    "updated_at": updated,
+                    "model": pick("model"),
+                    "model_provider": pick("provider", "model_provider"),
+                    "reasoning_effort": pick("reasoning_effort"),
+                    "sandbox_mode": pick("sandbox_mode", "sandbox_policy"),
+                    "current_task_preview": preview,
+                    "token_usage": None,
+                }
+            )
+        if workspace is not None:
+            key = workspace_key(workspace)
+            sessions = [item for item in sessions if item["workspace"].strip() and workspace_key(item["workspace"]) == key]
+        sessions.sort(key=lambda item: (-int(item["updated_at"]), item["id"]))
+        return sessions
+
+    def list_workspaces(self) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for session in self.list_sessions():
+            normalized = normalize_workspace_path(session["workspace"])
+            if not normalized:
+                continue
+            key = workspace_key(normalized)
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "path": normalized,
+                    "name": workspace_name(normalized),
+                    "session_count": 0,
+                    "running_count": 0,
+                    "last_updated_at": 0,
+                }
+                groups[key] = group
+            group["session_count"] += 1
+            if session["status"] == "running":
+                group["running_count"] += 1
+            group["last_updated_at"] = max(group["last_updated_at"], int(session["updated_at"]))
+        return sorted(
+            groups.values(),
+            key=lambda item: (-int(item["last_updated_at"]), item["path"].lower()),
+        )
+
+    # ----- health and delete ------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        codex_bin = self._require_codex_bin()
+        db_readable = self._db_readable()
+        try:
+            completed = subprocess.run(
+                [codex_bin, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=CODEX_VERSION_TIMEOUT_SEC,
+                env=self._subprocess_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "version": None,
+                "codex_home": str(self.codex_home),
+                "db_readable": db_readable,
+                "error": "CODEX_VERSION_TIMEOUT",
+                "message": "codex --version timed out.",
+            }
+        except OSError as error:
+            return {
+                "ok": False,
+                "version": None,
+                "codex_home": str(self.codex_home),
+                "db_readable": db_readable,
+                "error": "CODEX_VERSION_FAILED",
+                "message": f"Unable to run codex --version: {error}",
+            }
+        version_text = (completed.stdout or completed.stderr or "").strip().splitlines()
+        version = version_text[0].strip() if version_text else None
+        if completed.returncode != 0:
+            return {
+                "ok": False,
+                "version": version,
+                "codex_home": str(self.codex_home),
+                "db_readable": db_readable,
+                "error": "CODEX_VERSION_FAILED",
+                "message": _trim(completed.stderr or completed.stdout or f"codex --version exited {completed.returncode}"),
+            }
+        return {
+            "ok": True,
+            "version": version,
+            "codex_home": str(self.codex_home),
+            "db_readable": db_readable,
+        }
+
+    def _delete_codex_session(self, codex_bin: str, session_id: str) -> None:
+        try:
+            completed = subprocess.run(
+                [codex_bin, "delete", session_id],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=CODEX_DELETE_TIMEOUT_SEC,
+                env=self._subprocess_env(),
+            )
+        except subprocess.TimeoutExpired as error:
+            raise CodexBridgeError("INTERNAL_ERROR", "codex delete timed out.") from error
+        except OSError as error:
+            raise CodexBridgeError("INTERNAL_ERROR", f"Unable to run codex delete: {error}") from error
+        if completed.returncode == 0:
+            return
+        detail = _trim((completed.stderr or "") + "\n" + (completed.stdout or ""))
+        lowered = detail.lower()
+        unsupported_markers = (
+            "unrecognized subcommand",
+            "unknown subcommand",
+            "unexpected argument 'delete'",
+            "unexpected argument \"delete\"",
+            "no such subcommand",
+        )
+        if any(marker in lowered for marker in unsupported_markers):
+            raise CodexBridgeError("SESSION_DELETE_UNSUPPORTED", "This Codex CLI does not support 'codex delete'.")
+        raise CodexBridgeError("INTERNAL_ERROR", detail or f"codex delete exited with code {completed.returncode}")
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string.")
+        state = self._read_state()
+        session_id = _resolve_alias(state, session_id.strip())
+        reservation = self._session_reservation(session_id)
+        if not reservation.acquire():
+            raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+        marked = False
+        deleted = False
+        previous_status: str | None = None
+        try:
+            with self._state_transaction() as current:
+                session_id = _resolve_alias(current, session_id)
+                if session_id in current["deleted_sessions"]:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+                pending = current["pending_sessions"].get(session_id)
+                row = None if isinstance(pending, Mapping) else self._find_db_row(session_id)
+                if not isinstance(pending, Mapping) and row is None:
+                    raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+                turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                    raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+                bound = current.get("default_session_id")
+                if isinstance(bound, str) and _resolve_alias(current, bound) == session_id:
+                    raise CodexBridgeError("SESSION_BOUND", f"Session '{session_id}' is the current default binding.")
+                if session_id.startswith(PENDING_PREFIX):
+                    current["pending_sessions"].pop(session_id, None)
+                    current["last_turn"].pop(session_id, None)
+                    current["session_models"].pop(session_id, None)
+                    for alias, target in list(current["aliases"].items()):
+                        if target == session_id:
+                            current["aliases"].pop(alias, None)
+                    return {"ok": True, "session_id": session_id, "deleted_session_ids": [session_id]}
+                codex_bin = self._require_codex_bin()
+                previous_status = turn.get("status") if isinstance(turn, Mapping) else None
+                if not isinstance(turn, dict):
+                    turn = {"turn_id": str(uuid.uuid4()), "last_assistant_message": "", "error": None, "returncode": None}
+                    current["last_turn"][session_id] = turn
+                turn["status"] = "deleting"
+                marked = True
+            self._delete_codex_session(codex_bin, session_id)
+            with self._state_transaction() as current:
+                current["pending_sessions"].pop(session_id, None)
+                current["last_turn"].pop(session_id, None)
+                current["session_models"].pop(session_id, None)
+                current["deleted_sessions"][session_id] = _now_ms()
+                for alias, target in list(current["aliases"].items()):
+                    if target == session_id:
+                        current["aliases"].pop(alias, None)
+            deleted = True
+            return {"ok": True, "session_id": session_id, "deleted_session_ids": [session_id]}
+        finally:
+            if marked and not deleted:
+                with contextlib.suppress(CodexBridgeError):
+                    with self._state_transaction() as current:
+                        turn = current["last_turn"].get(session_id)
+                        if isinstance(turn, dict) and turn.get("status") == "deleting":
+                            turn["status"] = previous_status or "idle"
+            reservation.release()
+
+
+# Module-level convenience wrappers. A fresh bridge reads the current env and
+# state file on every call; background turns keep their own instance alive.
+def health() -> dict[str, Any]:
+    return CodexBridge().health()
+
+
+def list_workspaces() -> list[dict[str, Any]]:
+    return CodexBridge().list_workspaces()
+
+
+def list_sessions(workspace: str | None = None) -> list[dict[str, Any]]:
+    return CodexBridge().list_sessions(workspace)
+
+
+def list_models() -> list[dict[str, Any]]:
+    return CodexBridge().list_models()
+
+
+def get_binding() -> dict[str, Any]:
+    return CodexBridge().get_binding()
+
+
+def bind_session(session_id: str | None, workspace: str | None = None) -> dict[str, Any]:
+    return CodexBridge().bind_session(session_id, workspace)
+
+
+def create_session(
+    workspace: str,
+    title: str,
+    model: str | None = None,
+    provider: str | None = None,
+    reasoning_effort: str | None = None,
+    sandbox_mode: str = DEFAULT_SANDBOX_MODE,
+    bind: bool = True,
+) -> dict[str, Any]:
+    return CodexBridge().create_session(
+        workspace, title, model, provider, reasoning_effort, sandbox_mode, bind
+    )
+
+
+def set_session_model(
+    session_id: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    return CodexBridge().set_session_model(session_id, model, provider, reasoning_effort)
+
+
+def send_task(
+    prompt: str,
+    session_id: str | None = None,
+    wait: bool = False,
+    timeout_sec: float = DEFAULT_TOOL_WAIT_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    return CodexBridge().send_task(prompt, session_id, wait, timeout_sec)
+
+
+def wait_session(session_id: str | None = None, timeout_sec: float = DEFAULT_TOOL_WAIT_TIMEOUT_SEC) -> dict[str, Any]:
+    return CodexBridge().wait_session(session_id, timeout_sec)
+
+
+def delete_session(session_id: str) -> dict[str, Any]:
+    return CodexBridge().delete_session(session_id)
+
+
+__all__ = [
+    "CODEX_DB_NAME",
+    "CODEX_VERSION_TIMEOUT_SEC",
+    "DEFAULT_SANDBOX_MODE",
+    "DEFAULT_TOOL_WAIT_TIMEOUT_SEC",
+    "MAX_TOOL_WAIT_TIMEOUT_SEC",
+    "PENDING_PREFIX",
+    "SANDBOX_MODES",
+    "STATE_FILE_NAME",
+    "CodexBridge",
+    "CodexBridgeError",
+    "bind_session",
+    "create_session",
+    "delete_session",
+    "get_binding",
+    "health",
+    "list_models",
+    "list_sessions",
+    "list_workspaces",
+    "normalize_workspace_path",
+    "resolve_codex_bin",
+    "resolve_codex_home",
+    "send_task",
+    "set_session_model",
+    "wait_session",
+    "workspace_key",
+    "workspace_name",
+]
