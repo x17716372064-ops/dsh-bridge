@@ -15,6 +15,13 @@ export class WorkspaceMismatchError extends BridgeError {
 export interface BindingSessionLookup {
   findSession(sessionId: string, signal?: AbortSignal): Promise<SessionListItem | undefined>;
   isDeleting?(sessionId: string): boolean;
+  /**
+   * Reserve a binding attempt before the existence check. The returned
+   * function releases the reservation after the binding is persisted (or the
+   * attempt fails). Adapters implement this so deletion cannot interleave with
+   * a binding update that is still awaiting session metadata.
+   */
+  reserveBinding?(sessionId: string): () => void;
 }
 
 /**
@@ -31,22 +38,27 @@ export async function updateBridgeBinding(
   if (body.sessionId === null) {
     return store.update({ default_session_id: null, default_workspace: null });
   }
-  if (lookup.isDeleting?.(body.sessionId) === true) {
-    throw new SessionBusyError(body.sessionId);
-  }
-  const session = await lookup.findSession(body.sessionId);
-  if (session === undefined) throw new SessionNotFoundError(body.sessionId);
-  if (lookup.isDeleting?.(body.sessionId) === true) {
-    throw new SessionBusyError(body.sessionId);
-  }
-
-  const sessionWorkspace = session.workspace.trim() === '' ? null : normalizeWorkspacePath(session.workspace);
-  let workspace = sessionWorkspace;
-  if (body.workspace !== undefined) {
-    if (sessionWorkspace !== null && !sameWorkspace(body.workspace, sessionWorkspace)) {
-      throw new WorkspaceMismatchError();
+  const release = lookup.reserveBinding?.(body.sessionId);
+  try {
+    if (lookup.reserveBinding === undefined && lookup.isDeleting?.(body.sessionId) === true) {
+      throw new SessionBusyError(body.sessionId);
     }
-    workspace = normalizeWorkspacePath(body.workspace);
+    const session = await lookup.findSession(body.sessionId);
+    if (session === undefined) throw new SessionNotFoundError(body.sessionId);
+    if (lookup.isDeleting?.(body.sessionId) === true) {
+      throw new SessionBusyError(body.sessionId);
+    }
+
+    const sessionWorkspace = session.workspace.trim() === '' ? null : normalizeWorkspacePath(session.workspace);
+    let workspace = sessionWorkspace;
+    if (body.workspace !== undefined) {
+      if (sessionWorkspace !== null && !sameWorkspace(body.workspace, sessionWorkspace)) {
+        throw new WorkspaceMismatchError();
+      }
+      workspace = normalizeWorkspacePath(body.workspace);
+    }
+    return store.update({ default_session_id: body.sessionId, default_workspace: workspace });
+  } finally {
+    release?.();
   }
-  return store.update({ default_session_id: body.sessionId, default_workspace: workspace });
 }

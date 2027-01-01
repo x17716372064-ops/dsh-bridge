@@ -7,6 +7,8 @@ import {
   MAX_TIMEOUT_SEC,
   SessionBoundError,
   SessionBusyError,
+  SessionDeleteScopeMismatchError,
+  SessionDeleteScopeUnverifiedError,
   SessionDeleteUnsupportedError,
   SessionNotFoundError,
   WorkspaceNotFoundError,
@@ -18,6 +20,8 @@ import { FakeDshController } from './fake-controller.js';
 import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
 import { BridgeModelAdapter } from '../src/model-adapter.js';
 import { ModelNotFoundError, ReasoningEffortNotSupportedError } from '../src/errors.js';
+import { updateBridgeBinding } from '../src/binding-service.js';
+import type { BindingStore } from '../src/config.js';
 
 function setup(t: TestContext): {
   fake: FakeDshController;
@@ -528,8 +532,77 @@ test('adapter: deleteSession removes an idle session through the native workspac
   const { fake, adapter } = setup(t);
   fake.addSession('trash');
   const result = await adapter.deleteSession('trash');
-  assert.deepEqual(result, { ok: true, session_id: 'trash', deleted_session_ids: ['trash'] });
+  assert.deepEqual(result, {
+    ok: true,
+    session_id: 'trash',
+    deleted_session_ids: ['trash'],
+    cascade_scope_verified: true,
+  });
   assert.equal(fake.sessions.has('trash'), false);
+});
+
+test('adapter: deleteSession refuses a cascade scope with an unmanaged, bound, or running child', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('parent');
+  fake.addSession('child');
+  workspaces.deleteScopes.set('parent', ['parent', 'child']);
+
+  const managed = new Set(['parent']);
+  await assert.rejects(
+    () =>
+      adapter.deleteSession('parent', (scopeId) => {
+        if (!managed.has(scopeId)) throw new SessionBoundError(scopeId);
+      }),
+    (error: unknown) => error instanceof SessionBoundError && error.sessionId === 'child',
+  );
+  assert.equal(fake.sessions.has('parent'), true);
+  assert.equal(fake.sessions.has('child'), true);
+
+  managed.add('child');
+  const bound = 'child';
+  await assert.rejects(
+    () =>
+      adapter.deleteSession('parent', (scopeId) => {
+        if (!managed.has(scopeId) || scopeId === bound) throw new SessionBoundError(scopeId);
+      }),
+    (error: unknown) => error instanceof SessionBoundError && error.sessionId === 'child',
+  );
+  assert.equal(fake.sessions.has('parent'), true);
+  assert.equal(fake.sessions.has('child'), true);
+
+  fake.session('child').running = true;
+  await assert.rejects(
+    () => adapter.deleteSession('parent'),
+    (error: unknown) => error instanceof SessionBusyError && error.sessionId === 'child',
+  );
+  assert.equal(fake.sessions.has('parent'), true);
+  assert.equal(fake.sessions.has('child'), true);
+});
+
+test('adapter: deleteSession allows a verified managed cascade and reports unverified scopes honestly', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('parent');
+  fake.addSession('child');
+  workspaces.deleteScopes.set('parent', ['parent', 'child']);
+  const checked: string[] = [];
+  const result = await adapter.deleteSession('parent', (scopeId) => {
+    checked.push(scopeId);
+  });
+  assert.deepEqual(result, {
+    ok: true,
+    session_id: 'parent',
+    deleted_session_ids: ['parent', 'child'],
+    cascade_scope_verified: true,
+  });
+  assert.deepEqual(checked, ['child', 'parent', 'child']);
+  assert.equal(fake.sessions.has('parent'), false);
+  assert.equal(fake.sessions.has('child'), false);
+
+  Object.defineProperty(workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+  fake.addSession('legacy');
+  const legacy = await adapter.deleteSession('legacy');
+  assert.equal(legacy.cascade_scope_verified, false);
+  assert.deepEqual(legacy.deleted_session_ids, ['legacy']);
 });
 
 test('adapter: deleteSession rejects running, missing, bound, and unsupported deletions without removing sessions', async (t) => {
@@ -582,7 +655,181 @@ test('adapter: deleteSession maps native errors and refuses an unconfirmed delet
   workspaces.deleteSession = async () => [];
   await assert.rejects(
     () => adapter.deleteSession('s'),
-    (error: unknown) => error instanceof BridgeError && error.code === 'SESSION_DELETE_FAILED',
+    (error: unknown) => {
+      assert.ok(error instanceof SessionDeleteScopeMismatchError);
+      assert.deepEqual(error.expectedSessionIds, ['s']);
+      assert.deepEqual(error.deletedSessionIds, []);
+      assert.deepEqual(error.unexpectedSessionIds, []);
+      assert.deepEqual(error.missingSessionIds, ['s']);
+      return true;
+    },
   );
   assert.equal(fake.sessions.has('s'), true);
+
+  workspaces.deleteSession = async () => ['other'];
+  await assert.rejects(
+    () => adapter.deleteSession('s'),
+    (error: unknown) => {
+      assert.ok(error instanceof SessionDeleteScopeMismatchError);
+      assert.deepEqual(error.expectedSessionIds, ['s']);
+      assert.deepEqual(error.deletedSessionIds, ['other']);
+      assert.deepEqual(error.unexpectedSessionIds, ['other']);
+      assert.deepEqual(error.missingSessionIds, ['s']);
+      return true;
+    },
+  );
+
+  workspaces.deleteSession = (async () => ({ invalid: true })) as unknown as typeof workspaces.deleteSession;
+  await assert.rejects(
+    () => adapter.deleteSession('s'),
+    (error: unknown) => error instanceof BridgeError && error.code === 'SESSION_DELETE_FAILED',
+  );
+});
+
+test('adapter: listCleanupMetadata reads only the list summary and never model projections or history', async (t) => {
+  const { fake, adapter } = setup(t);
+  fake.addSession('a', { title: 'Alpha task', cwd: 'C:/alpha', updatedAt: 111 });
+  fake.addSession('b', { title: null, cwd: 'C:/beta', updatedAt: 222, running: true });
+  fake.projections = async () => {
+    throw new Error('projections must not be read while listing cleanup metadata');
+  };
+  fake.events = async () => {
+    throw new Error('history events must not be read while listing cleanup metadata');
+  };
+  const fullListCalls: number[] = [];
+  adapter.listSessions = async () => {
+    fullListCalls.push(1);
+    return [];
+  };
+
+  const metadata = await adapter.listCleanupMetadata();
+  assert.deepEqual(metadata, [
+    { id: 'a', title: 'Alpha task', workspace: 'C:/alpha', status: 'idle', updated_at: 111 },
+    { id: 'b', title: '', workspace: 'C:/beta', status: 'running', updated_at: 222 },
+  ]);
+  assert.deepEqual(Object.keys(metadata[0] ?? {}).sort(), [
+    'id',
+    'status',
+    'title',
+    'updated_at',
+    'workspace',
+  ]);
+  assert.deepEqual(fullListCalls, []);
+});
+
+test('adapter: deleteSession refuses an unverified cascade scope when verification is required', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('legacy');
+  Object.defineProperty(workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+
+  await assert.rejects(
+    () => adapter.deleteSession('legacy', undefined, { requireVerifiedScope: true }),
+    (error: unknown) =>
+      error instanceof SessionDeleteScopeUnverifiedError &&
+      error.code === 'CASCADE_SCOPE_UNVERIFIED',
+  );
+  assert.equal(fake.sessions.has('legacy'), true);
+
+  // The default single-session/manual path remains backward compatible.
+  const result = await adapter.deleteSession('legacy');
+  assert.equal(result.cascade_scope_verified, false);
+  assert.deepEqual(result.deleted_session_ids, ['legacy']);
+  assert.equal(fake.sessions.has('legacy'), false);
+});
+
+test('adapter: deleteSession reports a native delete scope mismatch (extra or missing ids) and exposes actual deletions', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('parent');
+  fake.addSession('child');
+  fake.addSession('intruder');
+  workspaces.deleteScopes.set('parent', ['parent', 'child']);
+  const nativeDelete = workspaces.deleteSession.bind(workspaces);
+  workspaces.deleteSession = async (sessionId: string) => {
+    const deleted = await nativeDelete(sessionId);
+    fake.sessions.delete('intruder');
+    return [...deleted, 'intruder'];
+  };
+
+  await assert.rejects(
+    () => adapter.deleteSession('parent'),
+    (error: unknown) => {
+      assert.ok(error instanceof SessionDeleteScopeMismatchError);
+      assert.equal(error.code, 'CASCADE_SCOPE_MISMATCH');
+      assert.deepEqual(error.expectedSessionIds, ['parent', 'child']);
+      assert.deepEqual(error.deletedSessionIds, ['parent', 'child', 'intruder']);
+      assert.deepEqual(error.unexpectedSessionIds, ['intruder']);
+      assert.deepEqual(error.missingSessionIds, []);
+      return true;
+    },
+  );
+  assert.equal(fake.sessions.has('parent'), false);
+  assert.equal(fake.sessions.has('child'), false);
+  assert.equal(fake.sessions.has('intruder'), false);
+
+  fake.addSession('parent2');
+  fake.addSession('child2');
+  workspaces.deleteScopes.set('parent2', ['parent2', 'child2']);
+  workspaces.deleteSession = async () => ['parent2'];
+  await assert.rejects(
+    () => adapter.deleteSession('parent2'),
+    (error: unknown) => {
+      assert.ok(error instanceof SessionDeleteScopeMismatchError);
+      assert.deepEqual(error.expectedSessionIds, ['parent2', 'child2']);
+      assert.deepEqual(error.deletedSessionIds, ['parent2']);
+      assert.deepEqual(error.unexpectedSessionIds, []);
+      assert.deepEqual(error.missingSessionIds, ['child2']);
+      return true;
+    },
+  );
+});
+
+test('adapter: a paused native delete reserves the whole cascade scope against binding updates', async (t) => {
+  const { fake, workspaces, adapter } = setup(t);
+  fake.addSession('parent');
+  fake.addSession('child');
+  workspaces.deleteScopes.set('parent', ['parent', 'child']);
+  let releaseNative: (() => void) | undefined;
+  let nativeStarted: (() => void) | undefined;
+  const nativeGate = new Promise<void>((resolve) => {
+    releaseNative = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    nativeStarted = resolve;
+  });
+  const nativeDelete = workspaces.deleteSession.bind(workspaces);
+  workspaces.deleteSession = async (sessionId: string) => {
+    nativeStarted?.();
+    await nativeGate;
+    return nativeDelete(sessionId);
+  };
+
+  let settled = false;
+  const pending = adapter.deleteSession('parent').then((result) => {
+    settled = true;
+    return result;
+  });
+  await started;
+
+  const binding: BindingStore = {
+    get: () => ({ default_workspace: null, default_session_id: null }),
+    update: (patch) => ({
+      default_workspace: patch.default_workspace ?? null,
+      default_session_id: patch.default_session_id ?? null,
+    }),
+  };
+  await assert.rejects(
+    () => updateBridgeBinding(adapter, binding, { session_id: 'child' }),
+    (error: unknown) =>
+      error instanceof SessionBusyError &&
+      error.code === 'SESSION_BUSY' &&
+      error.sessionId === 'child',
+  );
+  assert.equal(settled, false);
+  assert.equal(adapter.isDeleting('child'), true);
+
+  releaseNative?.();
+  const result = await pending;
+  assert.deepEqual(result.deleted_session_ids, ['parent', 'child']);
+  assert.equal(adapter.isDeleting('parent'), false);
+  assert.equal(adapter.isDeleting('child'), false);
 });

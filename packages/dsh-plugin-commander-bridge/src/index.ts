@@ -1,5 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { Config, FileBindingStore, loadOrCreateConfig, type BridgePluginConfig } from './config.js';
+import {
+  Config,
+  FileAutoCleanupStore,
+  FileBindingStore,
+  loadOrCreateConfig,
+  type BridgePluginConfig,
+} from './config.js';
 import { BridgeModelAdapter, isDshModelControllerLike } from './model-adapter.js';
 import { BridgeRemoteService } from './remote-service.js';
 import {
@@ -9,6 +15,7 @@ import {
   type BridgeLogger,
 } from './session-adapter.js';
 import { BridgeServer } from './server.js';
+import { BridgeSessionCleanupService } from './session-cleanup.js';
 import { BridgeControl, type BridgeRuntimeStatus } from './ui-control.js';
 import { BRIDGE_VERSION } from './version.js';
 
@@ -72,17 +79,26 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
     configPath: settings.configPath,
     fallbackSessionId: settings.defaultSessionId,
   });
+  const cleanupStore = new FileAutoCleanupStore({ configPath: settings.configPath });
+  const cleanupService = new BridgeSessionCleanupService({
+    adapter,
+    bindingStore,
+    cleanupStore,
+    logger: ctx.logger,
+  });
   const server = new BridgeServer({
     port: settings.port,
     token: settings.token,
     adapter,
     bindingStore,
+    cleanupService,
     logger: ctx.logger,
   });
   const runtimeStatus: BridgeRuntimeStatus = { listening: false, error: null };
   const control = new BridgeControl({
     adapter,
     bindingStore,
+    cleanupService,
     port: settings.port,
     version: BRIDGE_VERSION,
     status: runtimeStatus,
@@ -95,6 +111,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
   ctx.effect(
     () => {
       let disposed = false;
+      cleanupService.start();
       void server.start().then(
         () => {
           if (disposed) {
@@ -115,6 +132,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
       return () => {
         disposed = true;
         runtimeStatus.listening = false;
+        cleanupService.dispose();
         adapter.dispose();
         void server.stop();
       };

@@ -34,13 +34,30 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 
 ### 2.3 旧会话清理（安全、不可恢复）
 
-清理前必须向人类确认：“此会话确认无用，删除后不可恢复”。仅当**人工确认无用**、`status === "idle"`、且**不是当前默认绑定**时，才调用 `dsh_delete_session(session_id)`：
+**手动单会话删除**（`dsh_delete_session`）：清理前必须向人类确认：“此会话确认无用，删除后不可恢复”。仅当**人工确认无用**、`status === "idle"`、且**不是当前默认绑定**时，才调用 `dsh_delete_session(session_id)`：
 
 - `SESSION_BUSY`：仍在运行或有在途轮次；先等待，不删。
 - `SESSION_BOUND`：当前默认绑定受保护。不要为了删除而擅自解绑/改绑；先确认新默认目标并获得人类明确指示，再处理旧会话。
 - `SESSION_NOT_FOUND`：回到项目/会话列表核对，不猜 id。
 - `SESSION_DELETE_UNSUPPORTED`（HTTP 501）：当前 DSH 运行时没有原生删除能力；如实汇报，**绝不伪造删除成功**。
 - 删除不可撤销；不要删除近期仍需审查、可能作为缓存复用或归属不确定的会话。删除后记录会话 id、标题与确认依据。
+
+**自动清理与批量清理**（仅 DSH；Codex 审查会话仍按本节末尾人工删除）：
+
+- 自动清理策略默认 `{"enabled": true, "keep_per_workspace": 3, "max_age_days": 7, "interval_minutes": 60}`，保存在 `commander-bridge.json` 的 `auto_cleanup` 字段（配置路径见第八节）。
+- 托管白名单 `managed_session_ids` 只包含通过 bridge 创建的会话、经 `PUT /binding` 显式绑定的会话，以及通过 UI 操作纳入的会话；其余会话不受自动清理影响。
+- 创建或绑定会话后触发扫描；启动 15 秒后执行首次扫描，之后按 `interval_minutes` 周期扫描。`enabled=false` 只停用自动扫描，手动预览与批量清理仍可用。
+- 清理资格：按归一化后的 workspace 分组，托管会话按 `updated_at` 降序、同值按 id 升序排序，保留最新的 `keep_per_workspace` 个；仅当**超出保留数**、`now - updated_at >= max_age_days * 86400000`、`status === "idle"` 且**不是当前默认 `default_session_id`** 时才删除。刚通过 bridge 创建的会话另有短暂保护期，即使 `keep_per_workspace=0` 也不会在创建后立刻被清理。
+- 扫描错误：`SESSION_DELETE_UNSUPPORTED` 立即中止本轮扫描并在结果中标记 `unsupported=true`；`SESSION_NOT_FOUND` 从白名单移除；`SESSION_BUSY`/`SESSION_BOUND` 跳过并保留在白名单中。
+
+**批量工具与人工确认边界**：
+
+- `dsh_cleanup_sessions(dry_run=True, workspace?, confirmed_session_ids?)` 调用 bridge `POST /sessions/cleanup`；`dry_run` 默认 `true`，仅预览并返回候选；`workspace` 可选，为精确项目过滤。实际删除须显式传 `dry_run=false`，删除不可恢复；此时必须提供 `confirmed_session_ids`（数组），缺失会在 bridge 与 MCP 工具层返回 `INVALID_REQUEST`。人工调用在自动清理 `enabled=false` 时仍可用，但绝不会影响未托管、当前默认绑定或运行中的会话。
+- 人工确认后，把预览 `candidates` 中的 `session_id` 作为 `confirmed_session_ids` 传入实际清理；`dry_run=false` 时实际删除范围仅为“确认集合 ∩ 当前仍合格的候选集合”，不会删除预览后新变得合格的其他会话。`confirmed_session_ids` 在 `dry_run=false` 时为必填，允许空数组 `[]`，表示明确不删除任何会话。
+- `unsupported=true` 表示本轮在该点因运行时原生删除不支持而中止，不等于本轮一定没有删除：遇到不支持前已成功的删除仍以 `deleted_session_ids` 为准，`skipped`/`errors` 记录其余结果。
+- `dsh_delete_session` 仍用于人工明确选定的**单个**会话，拒绝运行中或默认绑定的会话；批量清理陈旧会话用 `dsh_cleanup_sessions`。
+- 先以 `dry_run=True` 预览候选，把候选清单（标题、工作区、更新时间）交人类确认后才可 `dry_run=false`，并传入该次预览的 `confirmed_session_ids`；未经确认不执行实际清理。DSH 设置面板同样要求先预览候选、再点击确认清理所列会话，策略保存后旧预览即失效。
+- `GET/PUT /sessions/cleanup/policy` 与 `POST /sessions/cleanup` 均要求回环地址、Origin 与 Bearer 鉴权；DSH 设置面板提供自动清理策略、预览与执行入口。
 
 Codex 审查会话同样遵守本节：清理前必须获得人类确认“此会话确认无用，删除后不可恢复”；仅当旧 Codex 会话 `status === "idle"` 且不是当前 Codex 默认绑定时，才调用 `codex_delete_session(session_id)`。`SESSION_BUSY` / `SESSION_BOUND` / `SESSION_NOT_FOUND` / `SESSION_DELETE_UNSUPPORTED` 的处理与上列 DSH 语义一致；旧 Codex 会话仍是默认绑定时，先确认新的默认审查会话并取得人类明确指示后再删旧会话，不为删除而擅自解绑。
 
@@ -76,6 +93,7 @@ Codex 审查会话同样遵守本节：清理前必须获得人类确认“此�
 | `dsh_create_session` | `workspace` 必填；可选 `title`、`model`、`provider`、`reasoning_effort`、`bind`（默认 true）。仅在人类明确授权时新建。 |
 | `dsh_set_session_model` | `model` 必填；可选 `session_id`（省略则用默认绑定）、`provider`、`reasoning_effort`。只对空闲会话；绝不发送任务。 |
 | `dsh_delete_session` | `session_id` 必填；只永久删除空闲且非当前默认绑定的会话；先取得人类确认。 |
+| `dsh_cleanup_sessions(dry_run=True, workspace?, confirmed_session_ids?)` | 预览（默认）或批量清理托管的陈旧空闲非默认会话；仅显式传 `dry_run=false` 才实际删除，此时必须传 `confirmed_session_ids`（空数组 `[]` 表示零删除）以限定删除集合，`workspace` 可选精确项目过滤；先对人类确认候选清单。 |
 | `dsh_get_binding` / `dsh_bind_session` | 读取/持久化默认绑定；绑定前校验会话存在并推导或核对项目。 |
 | `dsh_send_task` | `prompt` 必填；可选 `session_id`、`wait=False`、`timeout_sec=120`。默认立即返回 `turn_id`。 |
 | `dsh_wait_session` | 只继续等待，**绝不发送新提示词**；单次最多 120 秒。 |
@@ -146,7 +164,7 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 2. **实时按难度选型**：调用 `codex_list_models` 读取 Codex 当前真实目录，结合 `references/model-profiles.md` 的档位原则按 T1/T2/T3 选择满足质量门槛的最低模型与思考档位；只使用目录返回的 `model`、`provider`、`reasoning_efforts`，跨提供商同名时带 `provider`，记录选型理由。
 3. **独立送审与等待**：确认审查会话 `status === "idle"` 后，用 `codex_send_task(session_id=<review_id>, prompt=<任务边界 + DSH 自验证据 + 真实 diff/测试输出 + 审查要求>, wait=false)` 投递并记录 `turn_id`；用 `codex_wait_session` 或 `wait_cli.py --backend codex --session <review_id> --timeout 3600` 等待。审查要求 Codex 以默认 FAIL 立场给出 `文件:行`、可复现反例、P0/P1/P2 分级与最干净修法。
 4. **同棒复审留在原 Codex 会话**：Codex 发现问题时，总指挥官向原 DSH 施工会话发聚焦返修单；DSH 返修完成后，回**原 Codex 审查会话**用 `codex_send_task` 投递增量证据复审，不新建 Codex 会话。桥接会自动 `resume` 原会话以复用前缀缓存；复审保持同一 `model` / `provider` / `reasoning_effort`，只在轮次边界换档。
-5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 用 `dsh_delete_session`，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
+5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 单个会话用 `dsh_delete_session`，批量托管的陈旧会话先用 `dsh_cleanup_sessions(dry_run=True)` 预览、获人类确认后再以 `dry_run=false` 清理，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
 6. **Codex 离线优雅回落**：若 Codex 侧返回 `CODEX_NOT_FOUND`（或 CLI 不可用 / 版本探测超时），记录不可用原因，不循环重试、不伪造 Codex 审查；由总指挥官亲自按 7.2 四把手术刀完成审查，并在审查结论中明确标注“Codex 离线，已回落总指挥官亲自审查”。`NO_BOUND_SESSION`、`SESSION_BUSY` 等可修复错误按错误语义先创建/绑定、等待或换显式 `session_id`，不要误判为离线。
 
 异构红队是独立证据来源，不替代总指挥官的裁决；Codex 审查 PASS 不等于验收 PASS，仍须亲自核对 diff、重跑测试并确认红线未破。

@@ -158,6 +158,13 @@ export interface DshWorkspaceRegistryLike {
    * report SESSION_DELETE_UNSUPPORTED instead of pretending deletion worked.
    */
   deleteSession?(sessionId: string): Promise<readonly string[]>;
+  /**
+   * Return every session id that a native delete of `sessionId` would remove,
+   * including owned subagent descendants. Newer hosts should expose this so
+   * the bridge can verify the whole cascade against its managed whitelist
+   * before issuing the irreversible delete.
+   */
+  getDeleteScope?(sessionId: string): Promise<readonly string[]>;
 }
 
 export interface SessionEventsRequestLike {
@@ -216,6 +223,19 @@ export interface SessionListItem {
   readonly token_usage?: SessionTokenUsage;
 }
 
+/**
+ * Lightweight session metadata used by cleanup scans and pre-delete checks.
+ * It comes only from the list summary; model projections and history events
+ * are never read for cleanup decisions.
+ */
+export interface CleanupSessionMetadata {
+  readonly id: string;
+  readonly title: string;
+  readonly workspace: string;
+  readonly status: 'idle' | 'running';
+  readonly updated_at: number;
+}
+
 export interface SessionTokenUsage {
   readonly uncached_input_tokens: number;
   readonly output_tokens: number;
@@ -253,6 +273,8 @@ export interface BridgeDeleteSessionResult {
   readonly ok: true;
   readonly session_id: string;
   readonly deleted_session_ids: readonly string[];
+  /** True only when the host exposes getDeleteScope and every id was verified. */
+  readonly cascade_scope_verified: boolean;
 }
 
 export interface BridgeWaitResult {
@@ -268,30 +290,65 @@ export interface BridgeWaitResult {
 }
 
 export class SessionNotFoundError extends BridgeError {
-  constructor(sessionId: string) {
+  constructor(readonly sessionId: string) {
     super('SESSION_NOT_FOUND', `Session "${sessionId}" was not found`);
     this.name = 'SessionNotFoundError';
   }
 }
 
 export class SessionBusyError extends BridgeError {
-  constructor(sessionId: string) {
+  constructor(readonly sessionId: string) {
     super('SESSION_BUSY', `Session "${sessionId}" is already running`);
     this.name = 'SessionBusyError';
   }
 }
 
 export class SessionBoundError extends BridgeError {
-  constructor(sessionId: string) {
+  constructor(readonly sessionId: string) {
     super('SESSION_BOUND', `Session "${sessionId}" is the current default binding and cannot be deleted`);
     this.name = 'SessionBoundError';
   }
 }
 
 export class SessionDeleteUnsupportedError extends BridgeError {
-  constructor(sessionId: string) {
+  constructor(readonly sessionId: string) {
     super('SESSION_DELETE_UNSUPPORTED', `Session "${sessionId}" cannot be deleted by this DSH runtime`);
     this.name = 'SessionDeleteUnsupportedError';
+  }
+}
+
+/**
+ * The caller requires a verifiable cascade scope, but this DSH host cannot
+ * report one. Auto/batch cleanup refuses to guess instead of blindly deleting.
+ */
+export class SessionDeleteScopeUnverifiedError extends BridgeError {
+  constructor(readonly sessionId: string) {
+    super(
+      'CASCADE_SCOPE_UNVERIFIED',
+      `DSH cannot report the delete scope for session "${sessionId}"; refusing an unverified cascade deletion`,
+    );
+    this.name = 'SessionDeleteScopeUnverifiedError';
+  }
+}
+
+/**
+ * Native deletion's returned ids disagreed with the scope reported before the
+ * call (extra or missing sessions). The error still carries every
+ * actually-deleted id so callers can untrack them.
+ */
+export class SessionDeleteScopeMismatchError extends BridgeError {
+  constructor(
+    readonly sessionId: string,
+    readonly expectedSessionIds: readonly string[],
+    readonly deletedSessionIds: readonly string[],
+    readonly unexpectedSessionIds: readonly string[],
+    readonly missingSessionIds: readonly string[] = [],
+  ) {
+    super(
+      'CASCADE_SCOPE_MISMATCH',
+      `DSH delete scope for "${sessionId}" did not match the verified scope: expected [${expectedSessionIds.join(', ')}], deleted [${deletedSessionIds.join(', ')}], unexpected [${unexpectedSessionIds.join(', ')}], missing [${missingSessionIds.join(', ')}]`,
+    );
+    this.name = 'SessionDeleteScopeMismatchError';
   }
 }
 
@@ -457,6 +514,7 @@ export class BridgeSessionAdapter {
   private readonly active = new Map<string, ActiveTurn>();
   private readonly switchingModels = new Set<string>();
   private readonly deleting = new Set<string>();
+  private readonly binding = new Set<string>();
 
   constructor(
     private readonly controller: DshSessionControllerLike,
@@ -466,7 +524,12 @@ export class BridgeSessionAdapter {
   ) {}
 
   isBusy(sessionId: string): boolean {
-    return this.active.has(sessionId) || this.switchingModels.has(sessionId) || this.deleting.has(sessionId);
+    return (
+      this.active.has(sessionId) ||
+      this.switchingModels.has(sessionId) ||
+      this.deleting.has(sessionId) ||
+      this.binding.has(sessionId)
+    );
   }
 
   /** True while a deletion is in flight; binding must not target such a session. */
@@ -474,10 +537,29 @@ export class BridgeSessionAdapter {
     return this.deleting.has(sessionId);
   }
 
+  /**
+   * Hold a short-lived binding reservation starting before session metadata is
+   * read and ending only after the binding store has persisted the update.
+   * Deletion treats a reserved session as busy in both directions.
+   */
+  reserveBinding(sessionId: string): () => void {
+    if (this.isBusy(sessionId)) throw new SessionBusyError(sessionId);
+    this.binding.add(sessionId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.binding.delete(sessionId);
+    };
+  }
+
   dispose(): void {
     this.active.clear();
     this.switchingModels.clear();
-    this.deleting.clear();
+    this.binding.clear();
+    // Keep in-flight deletion reservations until their native delete settles:
+    // a binding that is still awaiting metadata must not observe a deleted
+    // session as available merely because the plugin is being unloaded.
   }
 
   /** Desensitized view of DSH's current native model catalog. */
@@ -544,6 +626,26 @@ export class BridgeSessionAdapter {
           };
         }),
       );
+    } catch (error: unknown) {
+      throw this.mapError(error, '');
+    }
+  }
+
+  /**
+   * Read only the fields cleanup needs from DSH's list summary. Unlike
+   * listSessions this never reads model projections or history events, so a
+   * scan or pre-delete re-check stays cheap and side-effect free.
+   */
+  async listCleanupMetadata(): Promise<readonly CleanupSessionMetadata[]> {
+    try {
+      const value = await this.controller.list({}, NO_SIGNAL);
+      return value.items.map((item) => ({
+        id: item.sessionId,
+        title: item.projections?.values?.title ?? '',
+        workspace: item.cwd ?? '',
+        status: item.running ? 'running' : 'idle',
+        updated_at: item.updatedAt,
+      }));
     } catch (error: unknown) {
       throw this.mapError(error, '');
     }
@@ -806,10 +908,20 @@ export class BridgeSessionAdapter {
    */
   async deleteSession(
     sessionId: string,
-    assertDeletable: () => void = () => undefined,
+    assertDeletable: (
+      scopeSessionId: string,
+      scopeSessionIds?: readonly string[],
+    ) => void | Promise<void> = () => undefined,
+    options: { readonly requireVerifiedScope?: boolean } = {},
   ): Promise<BridgeDeleteSessionResult> {
     if (this.isBusy(sessionId)) throw new SessionBusyError(sessionId);
+    const getDeleteScope = this.workspaces.getDeleteScope;
+    const hasDeleteScope = typeof getDeleteScope === 'function';
+    if (options.requireVerifiedScope === true && !hasDeleteScope) {
+      throw new SessionDeleteScopeUnverifiedError(sessionId);
+    }
     this.deleting.add(sessionId);
+    const reserved = new Set<string>([sessionId]);
     try {
       try {
         const state = await this.controller.state({ sessionId }, NO_SIGNAL);
@@ -817,7 +929,61 @@ export class BridgeSessionAdapter {
       } catch (error: unknown) {
         throw this.mapError(error, sessionId);
       }
-      assertDeletable();
+
+      let cascadeScopeVerified = false;
+      let scope: readonly string[] = [sessionId];
+      if (typeof getDeleteScope === 'function') {
+        try {
+          const scoped = await getDeleteScope.call(this.workspaces, sessionId);
+          if (!isStringArray(scoped) || !scoped.includes(sessionId)) {
+            throw new BridgeError(
+              'SESSION_DELETE_FAILED',
+              `DSH did not provide a valid delete scope for session "${sessionId}"`,
+            );
+          }
+          scope = [...new Set(scoped)];
+          cascadeScopeVerified = true;
+        } catch (error: unknown) {
+          throw this.mapDeleteError(error, sessionId);
+        }
+      }
+
+      // Reserve the complete cascade synchronously: no await may separate the
+      // busy check from the reservation, or a concurrent bind/send/model switch
+      // could slip into a descendant while the native delete is paused.
+      for (const scopeId of scope) {
+        if (scopeId === sessionId) continue;
+        if (this.isBusy(scopeId)) throw new SessionBusyError(scopeId);
+      }
+      for (const scopeId of scope) {
+        if (this.deleting.has(scopeId)) continue;
+        this.deleting.add(scopeId);
+        reserved.add(scopeId);
+      }
+
+      // Validate the complete cascade before the irreversible native call. The
+      // caller's guard enforces its managed/default-binding rules for every
+      // affected id; the adapter separately blocks active turns, model
+      // switches, bindings and competing deletions (all already reserved above).
+      for (const scopeId of scope) {
+        if (scopeId === sessionId) continue;
+        let state;
+        try {
+          state = await this.controller.state({ sessionId: scopeId }, NO_SIGNAL);
+        } catch (error: unknown) {
+          throw this.mapError(error, scopeId);
+        }
+        if (state.running) throw new SessionBusyError(scopeId);
+        await assertDeletable(scopeId, scope);
+      }
+      await assertDeletable(sessionId, scope);
+      // Re-run the caller's guards for descendants after the root guard may
+      // have awaited fresh metadata. This catches a binding or whitelist
+      // change that happened while the root was being revalidated.
+      for (const scopeId of scope) {
+        if (scopeId === sessionId) continue;
+        await assertDeletable(scopeId, scope);
+      }
 
       const nativeDelete = this.workspaces.deleteSession;
       if (typeof nativeDelete !== 'function') throw new SessionDeleteUnsupportedError(sessionId);
@@ -828,15 +994,27 @@ export class BridgeSessionAdapter {
       } catch (error: unknown) {
         throw this.mapDeleteError(error, sessionId);
       }
-      if (!isStringArray(deleted) || !deleted.includes(sessionId)) {
+      if (!isStringArray(deleted)) {
         throw new BridgeError(
           'SESSION_DELETE_FAILED',
           `DSH did not confirm deletion of session "${sessionId}"`,
         );
       }
-      return { ok: true, session_id: sessionId, deleted_session_ids: deleted };
+      const scopeSet = new Set(scope);
+      const deletedSet = new Set(deleted);
+      const unexpected = deleted.filter((id) => !scopeSet.has(id));
+      const missing = scope.filter((id) => !deletedSet.has(id));
+      if (unexpected.length > 0 || missing.length > 0) {
+        throw new SessionDeleteScopeMismatchError(sessionId, scope, deleted, unexpected, missing);
+      }
+      return {
+        ok: true,
+        session_id: sessionId,
+        deleted_session_ids: deleted,
+        cascade_scope_verified: cascadeScopeVerified,
+      };
     } finally {
-      this.deleting.delete(sessionId);
+      for (const scopeId of reserved) this.deleting.delete(scopeId);
     }
   }
 

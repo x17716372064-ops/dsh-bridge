@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { BridgeServer } from '../src/server.js';
 import { BridgeSessionAdapter } from '../src/session-adapter.js';
 import { BridgeModelAdapter } from '../src/model-adapter.js';
-import { FileBindingStore } from '../src/config.js';
+import { FileAutoCleanupStore, FileBindingStore } from '../src/config.js';
+import { BridgeSessionCleanupService } from '../src/session-cleanup.js';
 import { FakeDshController } from './fake-controller.js';
 import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
 
@@ -82,12 +83,14 @@ interface StartedServer {
   readonly workspaces: FakeWorkspaceRegistry;
   readonly bindingStore: FileBindingStore;
   readonly configPath: string;
+  readonly cleanupStore: FileAutoCleanupStore | undefined;
+  readonly cleanupService: BridgeSessionCleanupService | undefined;
 }
 
 async function startServer(
   t: TestContext,
   fake: FakeDshController,
-  options: { readonly token?: string; readonly maxBodyBytes?: number } = {},
+  options: { readonly token?: string; readonly maxBodyBytes?: number; readonly withCleanup?: boolean } = {},
 ): Promise<StartedServer> {
   const workspaces = new FakeWorkspaceRegistry(fake);
   const adapter = new BridgeSessionAdapter(fake, workspaces, new BridgeModelAdapter(fake));
@@ -99,21 +102,28 @@ async function startServer(
     'utf8',
   );
   const bindingStore = new FileBindingStore({ configPath });
+  const cleanupStore = options.withCleanup === true ? new FileAutoCleanupStore({ configPath }) : undefined;
+  const cleanupService =
+    cleanupStore === undefined
+      ? undefined
+      : new BridgeSessionCleanupService({ adapter, bindingStore, cleanupStore });
   const server = new BridgeServer({
     port: 0,
     token: options.token ?? TOKEN,
     adapter,
     bindingStore,
     maxBodyBytes: options.maxBodyBytes,
+    ...(cleanupService === undefined ? {} : { cleanupService }),
   });
   const { port } = await server.start();
   t.after(async () => {
+    cleanupService?.dispose();
     await server.stop();
     adapter.dispose();
     fake.dispose();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { adapter, server, port, fake, workspaces, bindingStore, configPath };
+  return { adapter, server, port, fake, workspaces, bindingStore, configPath, cleanupStore, cleanupService };
 }
 
 test('server: every endpoint requires a Bearer token and never echoes it', async (t) => {
@@ -749,6 +759,7 @@ test('server: DELETE /sessions/:id removes an idle non-bound session', async (t)
     ok: true,
     session_id: 'trash',
     deleted_session_ids: ['trash'],
+    cascade_scope_verified: true,
   });
   assert.equal(fake.sessions.has('trash'), false);
   assert.equal(bindingStore.get().default_session_id, 'keep');
@@ -854,4 +865,280 @@ test('server: GET /sessions exposes the newest human task preview after a prompt
     (row as { current_task_preview: string }).current_task_preview,
     'Plan the release checklist',
   );
+});
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for cleanup sweep');
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test('server: POST /sessions protects a just-created session even under zero retention', async (t) => {
+  const fake = new FakeDshController();
+  const { port, cleanupStore, cleanupService } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore && cleanupService);
+  // Aggressive policy makes the newly created (old fixture timestamp) session eligible.
+  cleanupStore.updatePolicy({ keep_per_workspace: 0, max_age_days: 0 });
+
+  const created = await api(port, 'POST', '/sessions', { body: { workspace: 'C:/work/cleanup', title: 'Auto' } });
+  assert.equal(created.status, 200);
+  const sessionId = String(created.body.session_id);
+  assert.match(created.raw, new RegExp(sessionId));
+
+  await waitFor(() => cleanupService.getLastResult() !== null);
+  const result = cleanupService.getLastResult();
+  assert.ok(result);
+  assert.equal(result.dry_run, false);
+  assert.deepEqual(result.deleted_session_ids, []);
+  assert.equal(fake.sessions.has(sessionId), true);
+  assert.equal(cleanupStore.getManagedSessionIds().includes(sessionId), true);
+  assert.ok(
+    result.skipped.some(
+      (item) => item.session_id === sessionId && item.reason === 'protected_new_session',
+    ),
+  );
+});
+
+test('server: PUT /binding tracks the bound session and cleanup respects the default binding', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('bound', { title: 'Bound', cwd: 'C:/work/cleanup', updatedAt: 1_700_000_000_000 });
+  const { port, cleanupStore, cleanupService } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore && cleanupService);
+  cleanupStore.updatePolicy({ keep_per_workspace: 0, max_age_days: 0 });
+
+  const bound = await api(port, 'PUT', '/binding', { body: { session_id: 'bound' } });
+  assert.equal(bound.status, 200);
+  assert.equal(bound.body.default_session_id, 'bound');
+
+  await waitFor(() => cleanupService.getLastResult() !== null);
+  const result = cleanupService.getLastResult();
+  assert.ok(result);
+  assert.deepEqual(result.candidates, []);
+  assert.deepEqual(result.skipped, [{ session_id: 'bound', reason: 'bound' }]);
+  assert.equal(fake.sessions.has('bound'), true);
+  assert.ok(cleanupStore.getManagedSessionIds().includes('bound'));
+  assert.equal((await api(port, 'GET', '/binding')).body.default_session_id, 'bound');
+});
+
+test('server: GET/PUT /sessions/cleanup/policy read, validate, and persist the policy', async (t) => {
+  const fake = new FakeDshController();
+  const { port, cleanupStore } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore);
+
+  const initial = await api(port, 'GET', '/sessions/cleanup/policy');
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body, {
+    ok: true,
+    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 7, interval_minutes: 60 },
+  });
+  assert.equal(initial.raw.includes(TOKEN), false);
+
+  const updated = await api(port, 'PUT', '/sessions/cleanup/policy', {
+    body: { enabled: false, keep_per_workspace: 5, max_age_days: 14, interval_minutes: 30 },
+  });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.body, {
+    ok: true,
+    policy: { enabled: false, keep_per_workspace: 5, max_age_days: 14, interval_minutes: 30 },
+  });
+  assert.deepEqual(cleanupStore.getPolicy(), updated.body.policy);
+  assert.deepEqual((await api(port, 'GET', '/sessions/cleanup/policy')).body, updated.body);
+
+  const partial = await api(port, 'PUT', '/sessions/cleanup/policy', { body: { keep_per_workspace: 0 } });
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.body, {
+    ok: true,
+    policy: { enabled: false, keep_per_workspace: 0, max_age_days: 14, interval_minutes: 30 },
+  });
+
+  for (const body of [
+    { enabled: 'yes' },
+    { keep_per_workspace: -1 },
+    { keep_per_workspace: 1001 },
+    { keep_per_workspace: 1.5 },
+    { max_age_days: 3651 },
+    { interval_minutes: 4 },
+    { interval_minutes: 10081 },
+  ]) {
+    const response = await api(port, 'PUT', '/sessions/cleanup/policy', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+  assert.deepEqual(cleanupStore.getPolicy(), {
+    enabled: false,
+    keep_per_workspace: 0,
+    max_age_days: 14,
+    interval_minutes: 30,
+  });
+
+  for (const body of ['[]', 'null', '"text"']) {
+    const response = await api(port, 'PUT', '/sessions/cleanup/policy', { body });
+    assert.equal(response.status, 400, body);
+    assert.equal(response.body.error, 'INVALID_REQUEST', body);
+  }
+  const malformed = await api(port, 'PUT', '/sessions/cleanup/policy', { body: '{ bad json' });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error, 'INVALID_JSON');
+  const badMethod = await api(port, 'POST', '/sessions/cleanup/policy');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'GET, PUT');
+});
+
+test('server: cleanup routes require loopback, Origin and Bearer authentication', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake, { withCleanup: true });
+
+  for (const [method, path, body] of [
+    ['GET', '/sessions/cleanup/policy', undefined],
+    ['PUT', '/sessions/cleanup/policy', { enabled: false }],
+    ['POST', '/sessions/cleanup', { dry_run: true }],
+  ] as const) {
+    const missing = await api(port, method, path, { body, token: null });
+    assert.equal(missing.status, 401, `${method} ${path}`);
+    assert.equal(missing.body.error, 'UNAUTHORIZED');
+    assert.equal(missing.raw.includes(TOKEN), false);
+
+    const wrong = await api(port, method, path, { body, token: 'd'.repeat(64) });
+    assert.equal(wrong.status, 401, `${method} ${path}`);
+
+    const evilOrigin = await api(port, method, path, {
+      body,
+      headers: { Origin: 'http://evil.example' },
+    });
+    assert.equal(evilOrigin.status, 403, `${method} ${path}`);
+    assert.equal(evilOrigin.body.error, 'FORBIDDEN');
+
+    const evilHost = await api(port, method, path, {
+      body,
+      headers: { Host: `evil.example:${port}` },
+    });
+    assert.equal(evilHost.status, 403, `${method} ${path}`);
+  }
+});
+
+test('server: POST /sessions/cleanup validates input and runs dry-run or manual cleanup ignoring enabled', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('stale', { title: 'Stale', cwd: 'C:/work/cleanup', updatedAt: 1_700_000_000_000 });
+  fake.addSession('confirm-other', {
+    title: 'Confirm other',
+    cwd: 'C:/work/cleanup',
+    updatedAt: 1_700_000_000_001,
+  });
+  fake.addSession('other-workspace', { cwd: 'C:/work/other', updatedAt: 1_700_000_000_000 });
+  const { port, cleanupStore, cleanupService } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore && cleanupService);
+  cleanupStore.trackManagedSession('stale');
+  cleanupStore.trackManagedSession('confirm-other');
+  cleanupStore.trackManagedSession('other-workspace');
+  cleanupStore.updatePolicy({ enabled: false, keep_per_workspace: 0, max_age_days: 7 });
+
+  const preview = await api(port, 'POST', '/sessions/cleanup', {
+    body: { dry_run: true, workspace: 'c:/WORK/cleanup/' },
+  });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.ok, true);
+  assert.equal(preview.body.dry_run, true);
+  assert.equal(preview.body.skipped_disabled, false);
+  assert.deepEqual(
+    (preview.body.candidates as { session_id: string }[]).map((candidate) => candidate.session_id),
+    ['confirm-other', 'stale'],
+  );
+  assert.deepEqual(preview.body.deleted_session_ids, []);
+  assert.equal(fake.sessions.has('stale'), true);
+  assert.equal(cleanupService.getLastResult()?.dry_run, true);
+
+  const defaultPreview = await api(port, 'POST', '/sessions/cleanup', { body: {} });
+  assert.equal(defaultPreview.status, 200);
+  assert.equal(defaultPreview.body.dry_run, true);
+  assert.deepEqual(defaultPreview.body.deleted_session_ids, []);
+  assert.equal(fake.sessions.has('stale'), true);
+  assert.equal(fake.sessions.has('confirm-other'), true);
+
+  const run = await api(port, 'POST', '/sessions/cleanup', {
+    body: {
+      dry_run: false,
+      workspace: 'C:/work/cleanup',
+      confirmed_session_ids: ['stale'],
+    },
+  });
+  assert.equal(run.status, 200);
+  assert.equal(run.body.dry_run, false);
+  assert.equal(run.body.skipped_disabled, false);
+  assert.deepEqual(run.body.deleted_session_ids, ['stale']);
+  assert.equal(fake.sessions.has('stale'), false);
+  assert.equal(fake.sessions.has('confirm-other'), true);
+  assert.equal(fake.sessions.has('other-workspace'), true);
+  assert.deepEqual([...cleanupStore.getManagedSessionIds()].sort(), ['confirm-other', 'other-workspace']);
+  assert.equal(cleanupService.getLastResult()?.dry_run, false);
+
+  const emptyRun = await api(port, 'POST', '/sessions/cleanup', {
+    body: {
+      dry_run: false,
+      workspace: 'C:/work/cleanup',
+      confirmed_session_ids: [],
+    },
+  });
+  assert.equal(emptyRun.status, 200);
+  assert.equal(emptyRun.body.dry_run, false);
+  assert.deepEqual(emptyRun.body.deleted_session_ids, []);
+  assert.equal(fake.sessions.has('confirm-other'), true);
+
+  const badMethod = await api(port, 'GET', '/sessions/cleanup');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'POST');
+
+  for (const body of [
+    null,
+    { dry_run: 'yes' },
+    { dryRun: true },
+    { dry_run: true, extra: 1 },
+    { workspace: '' },
+    { workspace: '   ' },
+    { workspace: 42 },
+    { confirmed_session_ids: 'stale' },
+    { confirmed_session_ids: [42] },
+    { dry_run: false },
+    { dry_run: false, confirmed_session_ids: null },
+    [],
+  ]) {
+    const response = await api(port, 'POST', '/sessions/cleanup', { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.error, 'INVALID_REQUEST', JSON.stringify(body));
+  }
+});
+
+test('server: POST /sessions/cleanup treats an absent body as defaults and reports unavailable service', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake);
+  const unavailablePolicy = await api(port, 'GET', '/sessions/cleanup/policy');
+  assert.equal(unavailablePolicy.status, 503);
+  assert.deepEqual(unavailablePolicy.body, { ok: false, error: 'CLEANUP_UNAVAILABLE' });
+  const unavailableCleanup = await api(port, 'POST', '/sessions/cleanup', { body: {} });
+  assert.equal(unavailableCleanup.status, 503);
+  assert.deepEqual(unavailableCleanup.body, { ok: false, error: 'CLEANUP_UNAVAILABLE' });
+});
+
+test('server: DELETE /sessions/:id untracks a managed session only after success', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('managed', { cwd: 'C:/work/cleanup' });
+  fake.addSession('bound', { cwd: 'C:/work/cleanup' });
+  const { port, cleanupStore, cleanupService } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore && cleanupService);
+  cleanupStore.trackManagedSession('managed');
+  cleanupStore.trackManagedSession('bound');
+  // Disable auto sweeps while we test manual deletion semantics.
+  cleanupStore.updatePolicy({ enabled: false });
+  await api(port, 'PUT', '/binding', { body: { session_id: 'bound' } });
+  cleanupService.dispose();
+
+  const deleted = await api(port, 'DELETE', '/sessions/managed');
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(cleanupStore.getManagedSessionIds(), ['bound']);
+
+  const refused = await api(port, 'DELETE', '/sessions/bound');
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, 'SESSION_BOUND');
+  assert.deepEqual(cleanupStore.getManagedSessionIds(), ['bound']);
 });

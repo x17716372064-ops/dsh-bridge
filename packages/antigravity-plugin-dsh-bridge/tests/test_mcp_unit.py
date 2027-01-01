@@ -103,6 +103,8 @@ class HelperTests(unittest.TestCase):
         self.assertIn("codex_list_models", result["instructions"])
         self.assertIn("--backend codex", result["instructions"])
         self.assertIn("wait_cli.py", result["instructions"])
+        self.assertIn("dsh_cleanup_sessions", result["instructions"])
+        self.assertIn("confirmed_session_ids", result["instructions"])
 
         fallback = mcp_server._initialize({"protocolVersion": "1999-01-01"})
         self.assertEqual(fallback["protocolVersion"], mcp_server.DEFAULT_PROTOCOL_VERSION)
@@ -123,6 +125,7 @@ class HelperTests(unittest.TestCase):
                 "dsh_bind_session",
                 "dsh_set_session_model",
                 "dsh_delete_session",
+                "dsh_cleanup_sessions",
                 "dsh_send_task",
                 "dsh_wait_session",
                 "codex_health",
@@ -178,6 +181,31 @@ class HelperTests(unittest.TestCase):
         )["inputSchema"]
         self.assertEqual(delete_schema["required"], ["session_id"])
         self.assertEqual(set(delete_schema["properties"]), {"session_id"})
+        cleanup_schema = next(
+            tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_cleanup_sessions"
+        )["inputSchema"]
+        self.assertEqual(
+            set(cleanup_schema["properties"]),
+            {"dry_run", "workspace", "confirmed_session_ids"},
+        )
+        self.assertNotIn("required", cleanup_schema)
+        self.assertEqual(
+            cleanup_schema["allOf"],
+            [
+                {
+                    "if": {
+                        "properties": {"dry_run": {"const": False}},
+                        "required": ["dry_run"],
+                    },
+                    "then": {"required": ["confirmed_session_ids"]},
+                }
+            ],
+        )
+        self.assertIs(cleanup_schema["properties"]["dry_run"]["default"], True)
+        self.assertEqual(cleanup_schema["properties"]["workspace"]["type"], "string")
+        self.assertEqual(
+            cleanup_schema["properties"]["confirmed_session_ids"]["items"]["type"], "string"
+        )
         self.assertEqual(
             next(tool for tool in mcp_server.TOOLS if tool["name"] == "dsh_list_models")["inputSchema"],
             {"type": "object", "properties": {}, "additionalProperties": False},
@@ -350,6 +378,219 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(error["error"]["code"], -32601)
         invalid = mcp_server._handle_message({"jsonrpc": "1.0", "id": 8, "method": "ping"})
         self.assertEqual(invalid["error"]["code"], -32600)
+
+
+class CleanupToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.token = "t" * 64
+        self.config = mcp_server.BridgeConfig(
+            host="127.0.0.1",
+            port=17890,
+            token=self.token,
+            path=Path("commander-bridge.json"),
+        )
+        config_patch = mock.patch.object(
+            mcp_server, "load_bridge_config", return_value=self.config
+        )
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+        client_patch = mock.patch.object(mcp_server, "BridgeClient")
+        self.client_class = client_patch.start()
+        self.addCleanup(client_patch.stop)
+        self.client = self.client_class.return_value
+        self.expected = {
+            "ok": True,
+            "dry_run": True,
+            "skipped_disabled": False,
+            "policy": {
+                "enabled": True,
+                "keep_per_workspace": 3,
+                "max_age_days": 7,
+                "interval_minutes": 60,
+            },
+            "candidates": [],
+            "deleted_session_ids": [],
+            "skipped": [],
+            "errors": [],
+            "unsupported": False,
+            "ran_at": 1_700_000_000_000,
+        }
+        self.client.cleanup_sessions.return_value = self.expected
+
+    def _payload(self, result: dict) -> dict:
+        return json.loads(result["content"][0]["text"])
+
+    def test_defaults_to_preview_and_passes_arguments(self) -> None:
+        result = mcp_server.call_tool("dsh_cleanup_sessions", {})
+        self.assertFalse(result.get("isError", False))
+        self.assertEqual(self._payload(result), self.expected)
+        self.client.cleanup_sessions.assert_called_once_with(True, None, None)
+
+        self.client.cleanup_sessions.reset_mock()
+        result = mcp_server.call_tool(
+            "dsh_cleanup_sessions",
+            {
+                "dry_run": False,
+                "workspace": "C:/work/cleanup",
+                "confirmed_session_ids": ["a"],
+            },
+        )
+        self.assertFalse(result.get("isError", False))
+        self.client.cleanup_sessions.assert_called_once_with(False, "C:/work/cleanup", ["a"])
+
+        # Confirmed ids are passed through, deduplicated, and only used with an explicit request.
+        self.client.cleanup_sessions.reset_mock()
+        mcp_server.call_tool(
+            "dsh_cleanup_sessions",
+            {"dry_run": False, "confirmed_session_ids": ["a", "a", "b"]},
+        )
+        self.client.cleanup_sessions.assert_called_once_with(False, None, ["a", "b"])
+
+        # An empty confirmation list is valid and asks for zero deletions.
+        self.client.cleanup_sessions.reset_mock()
+        result = mcp_server.call_tool(
+            "dsh_cleanup_sessions", {"dry_run": False, "confirmed_session_ids": []}
+        )
+        self.assertFalse(result.get("isError", False))
+        self.client.cleanup_sessions.assert_called_once_with(False, None, [])
+
+        # An explicit null workspace is treated as omitted, matching list_sessions.
+        self.client.cleanup_sessions.reset_mock()
+        mcp_server.call_tool("dsh_cleanup_sessions", {"workspace": None})
+        self.client.cleanup_sessions.assert_called_once_with(True, None, None)
+
+    def test_dry_run_false_requires_confirmed_session_ids(self) -> None:
+        for arguments in (
+            {"dry_run": False},
+            {"dry_run": False, "workspace": "C:/work/cleanup"},
+        ):
+            with self.subTest(arguments=arguments):
+                result = mcp_server.call_tool("dsh_cleanup_sessions", arguments)
+                self.assertTrue(result.get("isError"))
+                payload = self._payload(result)
+                self.assertEqual(payload["error"], "INVALID_REQUEST")
+                self.assertIn("confirmed_session_ids", payload["message"])
+                self.client.cleanup_sessions.assert_not_called()
+
+    def test_rejects_invalid_arguments(self) -> None:
+        for arguments in (
+            {"dry_run": "false"},
+            {"dry_run": 0},
+            {"dry_run": None},
+            {"workspace": ""},
+            {"workspace": "   "},
+            {"workspace": 42},
+            {"workspace": []},
+            {"confirmed_session_ids": "a"},
+            {"confirmed_session_ids": [""]},
+            {"confirmed_session_ids": ["   "]},
+            {"confirmed_session_ids": [42]},
+            {"confirmed_session_ids": None},
+            {"dry_run": False, "confirmed_session_ids": None},
+            {"unexpected": True},
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(mcp_server.RpcError) as caught:
+                    mcp_server.call_tool("dsh_cleanup_sessions", arguments)
+                self.assertEqual(caught.exception.code, -32602)
+        self.client.cleanup_sessions.assert_not_called()
+
+    def test_bridge_errors_are_mapped_and_redacted(self) -> None:
+        self.client.cleanup_sessions.side_effect = mcp_server.BridgeRequestError(
+            "CLEANUP_UNAVAILABLE",
+            "The local DSH bridge returned HTTP 503 (CLEANUP_UNAVAILABLE).",
+            status=503,
+        )
+        result = mcp_server.call_tool("dsh_cleanup_sessions", {})
+        self.assertTrue(result.get("isError"))
+        self.assertEqual(
+            self._payload(result),
+            {
+                "ok": False,
+                "error": "CLEANUP_UNAVAILABLE",
+                "message": "The local DSH bridge returned HTTP 503 (CLEANUP_UNAVAILABLE).",
+            },
+        )
+
+        self.client.cleanup_sessions.side_effect = mcp_server.BridgeRequestError(
+            "BRIDGE_TIMEOUT", f"timed out while using token {self.token}"
+        )
+        result = mcp_server.call_tool("dsh_cleanup_sessions", {})
+        text = result["content"][0]["text"]
+        self.assertTrue(result.get("isError"))
+        self.assertEqual(self._payload(result)["error"], "BRIDGE_TIMEOUT")
+        self.assertNotIn(self.token, text)
+        self.assertIn("[REDACTED]", text)
+
+    def test_unexpected_client_errors_and_config_errors_are_mapped(self) -> None:
+        self.client.cleanup_sessions.side_effect = RuntimeError("boom")
+        result = mcp_server.call_tool("dsh_cleanup_sessions", {})
+        self.assertTrue(result.get("isError"))
+        self.assertEqual(self._payload(result)["error"], "BRIDGE_CLIENT_ERROR")
+        self.assertNotIn("boom", result["content"][0]["text"])
+
+        self.client.cleanup_sessions.side_effect = None
+        with mock.patch.object(
+            mcp_server,
+            "load_bridge_config",
+            side_effect=mcp_server.BridgeConfigError("Bridge config not found"),
+        ):
+            result = mcp_server.call_tool("dsh_cleanup_sessions", {})
+        self.assertTrue(result.get("isError"))
+        payload = self._payload(result)
+        self.assertEqual(payload["error"], "BRIDGE_CONFIG_ERROR")
+        self.assertIn("not found", payload["message"])
+
+
+class CleanupClientTests(unittest.TestCase):
+    def test_cleanup_request_body_and_path(self) -> None:
+        config = mcp_server.BridgeConfig(
+            host="127.0.0.1",
+            port=17890,
+            token="x" * 64,
+            path=Path("commander-bridge.json"),
+        )
+        client = mcp_server.BridgeClient(config)
+        with mock.patch.object(client, "_request", return_value={"ok": True}) as request:
+            client.cleanup_sessions()
+            request.assert_called_once_with(
+                "POST",
+                "/sessions/cleanup",
+                body={"dry_run": True},
+                timeout=120.0,
+            )
+            request.reset_mock()
+            client.cleanup_sessions(
+                dry_run=False,
+                workspace="C:/work",
+                confirmed_session_ids=["a"],
+            )
+            request.assert_called_once_with(
+                "POST",
+                "/sessions/cleanup",
+                body={
+                    "dry_run": False,
+                    "workspace": "C:/work",
+                    "confirmed_session_ids": ["a"],
+                },
+                timeout=120.0,
+            )
+            request.reset_mock()
+            client.cleanup_sessions(
+                dry_run=False,
+                workspace="C:/work",
+                confirmed_session_ids=["a", "b"],
+            )
+            request.assert_called_once_with(
+                "POST",
+                "/sessions/cleanup",
+                body={
+                    "dry_run": False,
+                    "workspace": "C:/work",
+                    "confirmed_session_ids": ["a", "b"],
+                },
+                timeout=120.0,
+            )
 
 
 if __name__ == "__main__":

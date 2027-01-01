@@ -1,9 +1,17 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Config, DEFAULT_PORT, FileBindingStore, defaultConfigPath, loadOrCreateConfig } from '../src/config.js';
+import {
+  Config,
+  DEFAULT_AUTO_CLEANUP_POLICY,
+  DEFAULT_PORT,
+  FileAutoCleanupStore,
+  FileBindingStore,
+  defaultConfigPath,
+  loadOrCreateConfig,
+} from '../src/config.js';
 
 function tempConfigPath(t: TestContext): string {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-bridge-config-'));
@@ -186,4 +194,164 @@ test('config: exports a native Schemastery schema including optional defaultSess
   assert.equal('issues' in valid ? valid.issues : undefined, undefined);
   const invalid = Config['~standard'].validate({ defaultSessionId: 123 });
   assert.ok('issues' in invalid && Array.isArray(invalid.issues) && invalid.issues.length > 0);
+});
+
+test('config: auto cleanup policy defaults are enabled with keep=3, age=7 days, interval=60 minutes', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileAutoCleanupStore({ configPath });
+  assert.deepEqual(DEFAULT_AUTO_CLEANUP_POLICY, {
+    enabled: true,
+    keep_per_workspace: 3,
+    max_age_days: 7,
+    interval_minutes: 60,
+  });
+  assert.deepEqual(store.getPolicy(), DEFAULT_AUTO_CLEANUP_POLICY);
+  assert.deepEqual(store.getManagedSessionIds(), []);
+
+  // Missing policy file (before the first load) also reads defaults.
+  const missing = new FileAutoCleanupStore({
+    configPath: join(resolve(configPath, '..'), 'missing.json'),
+  });
+  assert.deepEqual(missing.getPolicy(), DEFAULT_AUTO_CLEANUP_POLICY);
+  assert.throws(() => missing.updatePolicy({ enabled: true }), /refusing to update/);
+});
+
+test('config: auto cleanup reads partial stored policies and rejects every invalid field', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileAutoCleanupStore({ configPath });
+
+  store.updatePolicy({ keep_per_workspace: 5 });
+  assert.deepEqual(store.getPolicy(), { ...DEFAULT_AUTO_CLEANUP_POLICY, keep_per_workspace: 5 });
+  store.updatePolicy({ enabled: false, max_age_days: 0, interval_minutes: 5 });
+  assert.deepEqual(store.getPolicy(), {
+    enabled: false,
+    keep_per_workspace: 5,
+    max_age_days: 0,
+    interval_minutes: 5,
+  });
+
+  const before = readFileSync(configPath, 'utf8');
+  for (const patch of [
+    { enabled: 'yes' },
+    { keep_per_workspace: -1 },
+    { keep_per_workspace: 1001 },
+    { keep_per_workspace: 1.5 },
+    { max_age_days: 3651 },
+    { interval_minutes: 4 },
+    { interval_minutes: 10081 },
+  ]) {
+    assert.throws(() => store.updatePolicy(patch as never), /must be|integer/i);
+  }
+  assert.equal(readFileSync(configPath, 'utf8'), before);
+
+  for (const [field, value, pattern] of [
+    ['enabled', 'yes', /enabled/],
+    ['keep_per_workspace', 1001, /keep_per_workspace/],
+    ['max_age_days', -1, /max_age_days/],
+    ['interval_minutes', 1, /interval_minutes/],
+    ['keep_per_workspace', '3', /keep_per_workspace/],
+  ] as const) {
+    const stored = JSON.parse(before) as Record<string, unknown>;
+    stored.auto_cleanup = { ...DEFAULT_AUTO_CLEANUP_POLICY, [field]: value };
+    writeFileSync(configPath, JSON.stringify(stored), 'utf8');
+    assert.throws(() => store.getPolicy(), pattern);
+    assert.throws(() => store.updatePolicy({ enabled: true }), pattern);
+  }
+
+  const badShape = JSON.parse(before) as Record<string, unknown>;
+  badShape.auto_cleanup = [];
+  writeFileSync(configPath, JSON.stringify(badShape), 'utf8');
+  assert.throws(() => store.getPolicy(), /must be a JSON object/);
+});
+
+test('config: managed session ids are trimmed, deduplicated, idempotently tracked/untracked, and persisted', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileAutoCleanupStore({ configPath });
+
+  store.trackManagedSession(' session-one ');
+  store.trackManagedSession('session-one');
+  store.trackManagedSession('session-two');
+  store.trackManagedSession('   ');
+  assert.deepEqual(store.getManagedSessionIds(), ['session-one', 'session-two']);
+  const afterTrack = readFileSync(configPath, 'utf8');
+
+  store.trackManagedSession('session-one');
+  assert.equal(readFileSync(configPath, 'utf8'), afterTrack);
+
+  store.untrackManagedSessions(['session-one', 'session-one', 'not-managed']);
+  assert.deepEqual(store.getManagedSessionIds(), ['session-two']);
+  const afterUntrack = readFileSync(configPath, 'utf8');
+  store.untrackManagedSessions(['not-managed', ' ']);
+  assert.equal(readFileSync(configPath, 'utf8'), afterUntrack);
+
+  const restarted = new FileAutoCleanupStore({ configPath });
+  assert.deepEqual(restarted.getManagedSessionIds(), ['session-two']);
+  assert.deepEqual(store.getPolicy(), DEFAULT_AUTO_CLEANUP_POLICY);
+  const stored = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.match(String(stored.token), /^[0-9a-f]{64}$/);
+  assert.equal(stored.host, '127.0.0.1');
+  assert.equal(stored.port, DEFAULT_PORT);
+});
+
+test('config: malformed managed_session_ids are rejected without rewriting the file', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileAutoCleanupStore({ configPath });
+  for (const value of ['session-one', 5, { id: 'session-one' }]) {
+    const stored = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    stored.managed_session_ids = value;
+    const original = JSON.stringify(stored);
+    writeFileSync(configPath, original, 'utf8');
+    assert.throws(() => store.getManagedSessionIds(), /managed_session_ids/);
+    assert.throws(() => store.trackManagedSession('new-session'), /managed_session_ids/);
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  }
+
+  // Individual non-string or blank entries in an array are ignored (safe:
+  // skipping an allowlist entry can never cause a deletion).
+  const stored = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  stored.managed_session_ids = [' one ', 'one', 5, null, '   ', 'two'];
+  writeFileSync(configPath, JSON.stringify(stored), 'utf8');
+  assert.deepEqual(store.getManagedSessionIds(), ['one', 'two']);
+});
+
+test('config: cleanup storage preserves unknown fields across policy and managed-id writes', (t) => {
+  const configPath = tempConfigPath(t);
+  const original = {
+    host: '127.0.0.1',
+    port: DEFAULT_PORT,
+    token: 'e'.repeat(64),
+    user_note: 'keep me',
+    nested: { untouched: true },
+    auto_cleanup: { enabled: false, keep_per_workspace: 2, future_field: 'keep too' },
+    managed_session_ids: [' existing '],
+  };
+  writeFileSync(configPath, JSON.stringify(original), 'utf8');
+  const store = new FileAutoCleanupStore({ configPath });
+  assert.deepEqual(store.getPolicy(), {
+    enabled: false,
+    keep_per_workspace: 2,
+    max_age_days: 7,
+    interval_minutes: 60,
+  });
+  assert.deepEqual(store.getManagedSessionIds(), ['existing']);
+
+  store.updatePolicy({ max_age_days: 14 });
+  store.trackManagedSession('added');
+  const after = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(after.user_note, 'keep me');
+  assert.deepEqual(after.nested, { untouched: true });
+  assert.equal((after.auto_cleanup as Record<string, unknown>).future_field, 'keep too');
+  assert.equal((after.auto_cleanup as Record<string, unknown>).enabled, false);
+  assert.equal((after.auto_cleanup as Record<string, unknown>).max_age_days, 14);
+  assert.deepEqual(after.managed_session_ids, ['existing', 'added']);
+  assert.equal(after.token, original.token);
+  assert.equal(after.port, DEFAULT_PORT);
+
+  // Every persisted state is valid JSON and no atomic-write temporary remains.
+  const files = readdirSync(resolve(configPath, '..'));
+  assert.deepEqual(files, ['commander-bridge.json']);
 });

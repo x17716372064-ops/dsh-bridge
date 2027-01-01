@@ -47,10 +47,34 @@ export interface BridgeBinding {
   readonly default_session_id: string | null;
 }
 
+/** Policy controlling automatic cleanup of bridge-managed stale DSH sessions. */
+export interface BridgeAutoCleanupPolicy {
+  readonly enabled: boolean;
+  readonly keep_per_workspace: number;
+  readonly max_age_days: number;
+  readonly interval_minutes: number;
+}
+
+export const DEFAULT_AUTO_CLEANUP_POLICY: BridgeAutoCleanupPolicy = {
+  enabled: true,
+  keep_per_workspace: 3,
+  max_age_days: 7,
+  interval_minutes: 60,
+};
+
 /** Storage abstraction used by the HTTP binding endpoints. */
 export interface BindingStore {
   get(): BridgeBinding;
   update(patch: Partial<BridgeBinding>): BridgeBinding;
+}
+
+/** Storage abstraction for auto-cleanup policy and bridge-managed session ids. */
+export interface AutoCleanupStore {
+  getPolicy(): BridgeAutoCleanupPolicy;
+  updatePolicy(patch: Partial<BridgeAutoCleanupPolicy>): BridgeAutoCleanupPolicy;
+  getManagedSessionIds(): readonly string[];
+  trackManagedSession(sessionId: string): void;
+  untrackManagedSessions(sessionIds: readonly string[]): void;
 }
 
 export interface FileBindingStoreOptions {
@@ -105,6 +129,13 @@ function readExisting(configPath: string): Record<string, unknown> | undefined {
   return parsed;
 }
 
+function waitBeforeAtomicRetry(milliseconds: number): void {
+  // Config mutations are synchronous, so use a short blocking wait. Windows can
+  // briefly hold the destination during antivirus/indexer scans; retrying the
+  // atomic rename avoids spurious policy/tracking write failures.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
 function writeConfigAtomically(configPath: string, content: string): void {
   const directory = dirname(configPath);
   mkdirSync(directory, { recursive: true });
@@ -117,7 +148,17 @@ function writeConfigAtomically(configPath: string, content: string): void {
       // Windows does not implement POSIX mode bits. The file is still created
       // under the user's profile directory, and the 0600 mode applies on POSIX.
     }
-    renameSync(temporary, configPath);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameSync(temporary, configPath);
+        break;
+      } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+        if (!retryable || attempt >= 5) throw error;
+        waitBeforeAtomicRetry(10 * 2 ** attempt);
+      }
+    }
   } catch (error: unknown) {
     try {
       unlinkSync(temporary);
@@ -263,5 +304,150 @@ export class FileBindingStore implements BindingStore {
     };
     writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
     return next;
+  }
+}
+
+function parseBoundedInt(raw: unknown, label: string, min: number, max: number): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new Error(`${label} must be an integer between ${min} and ${max}`);
+  }
+  return raw;
+}
+
+function readAutoCleanupPolicy(stored: Record<string, unknown> | undefined): BridgeAutoCleanupPolicy {
+  if (stored === undefined || !('auto_cleanup' in stored) || stored.auto_cleanup === undefined || stored.auto_cleanup === null) {
+    return { ...DEFAULT_AUTO_CLEANUP_POLICY };
+  }
+  const raw = stored.auto_cleanup;
+  if (!isRecord(raw)) {
+    throw new Error('Stored config "auto_cleanup" must be a JSON object');
+  }
+  const enabled =
+    raw.enabled === undefined ? DEFAULT_AUTO_CLEANUP_POLICY.enabled : raw.enabled;
+  if (typeof enabled !== 'boolean') {
+    throw new Error('Stored config "auto_cleanup.enabled" must be a boolean');
+  }
+  const keep_per_workspace =
+    raw.keep_per_workspace === undefined
+      ? DEFAULT_AUTO_CLEANUP_POLICY.keep_per_workspace
+      : parseBoundedInt(raw.keep_per_workspace, 'Stored config "auto_cleanup.keep_per_workspace"', 0, 1000);
+  const max_age_days =
+    raw.max_age_days === undefined
+      ? DEFAULT_AUTO_CLEANUP_POLICY.max_age_days
+      : parseBoundedInt(raw.max_age_days, 'Stored config "auto_cleanup.max_age_days"', 0, 3650);
+  const interval_minutes =
+    raw.interval_minutes === undefined
+      ? DEFAULT_AUTO_CLEANUP_POLICY.interval_minutes
+      : parseBoundedInt(raw.interval_minutes, 'Stored config "auto_cleanup.interval_minutes"', 5, 10080);
+  return { enabled, keep_per_workspace, max_age_days, interval_minutes };
+}
+
+function readManagedSessionIds(stored: Record<string, unknown> | undefined): string[] {
+  if (stored === undefined || !('managed_session_ids' in stored) || stored.managed_session_ids === undefined || stored.managed_session_ids === null) {
+    return [];
+  }
+  const raw = stored.managed_session_ids;
+  if (!Array.isArray(raw)) {
+    throw new Error('Stored config "managed_session_ids" must be an array of strings');
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
+ * File-backed storage for automatic session cleanup settings and the allowlist
+ * of DSH session ids created or explicitly bound through dsh-bridge.
+ * Never deletes unmanaged user-created sessions.
+ */
+export class FileAutoCleanupStore implements AutoCleanupStore {
+  private readonly configPath: string;
+
+  constructor(options: { readonly configPath: string }) {
+    this.configPath = resolve(options.configPath);
+  }
+
+  getPolicy(): BridgeAutoCleanupPolicy {
+    return readAutoCleanupPolicy(readExisting(this.configPath));
+  }
+
+  updatePolicy(patch: Partial<BridgeAutoCleanupPolicy>): BridgeAutoCleanupPolicy {
+    if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') {
+      throw new Error('Stored config "auto_cleanup.enabled" must be a boolean');
+    }
+    if (patch.keep_per_workspace !== undefined) {
+      parseBoundedInt(patch.keep_per_workspace, 'Stored config "auto_cleanup.keep_per_workspace"', 0, 1000);
+    }
+    if (patch.max_age_days !== undefined) {
+      parseBoundedInt(patch.max_age_days, 'Stored config "auto_cleanup.max_age_days"', 0, 3650);
+    }
+    if (patch.interval_minutes !== undefined) {
+      parseBoundedInt(patch.interval_minutes, 'Stored config "auto_cleanup.interval_minutes"', 5, 10080);
+    }
+    const existing = readExisting(this.configPath);
+    if (existing === undefined) {
+      throw new Error(`Bridge config at ${this.configPath} is missing; refusing to update auto_cleanup`);
+    }
+    const current = readAutoCleanupPolicy(existing);
+    const next: BridgeAutoCleanupPolicy = {
+      enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
+      keep_per_workspace:
+        patch.keep_per_workspace !== undefined ? patch.keep_per_workspace : current.keep_per_workspace,
+      max_age_days: patch.max_age_days !== undefined ? patch.max_age_days : current.max_age_days,
+      interval_minutes:
+        patch.interval_minutes !== undefined ? patch.interval_minutes : current.interval_minutes,
+    };
+    const stored: Record<string, unknown> = {
+      ...existing,
+      // Keep forward-compatible keys inside the policy object too; only the
+      // validated fields are normalized and written back.
+      auto_cleanup: {
+        ...(isRecord(existing.auto_cleanup) ? existing.auto_cleanup : {}),
+        ...next,
+      },
+    };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+    return next;
+  }
+
+  getManagedSessionIds(): readonly string[] {
+    return readManagedSessionIds(readExisting(this.configPath));
+  }
+
+  trackManagedSession(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (trimmed === '') return;
+    const existing = readExisting(this.configPath);
+    if (existing === undefined) return;
+    const current = readManagedSessionIds(existing);
+    if (current.includes(trimmed)) return;
+    const stored: Record<string, unknown> = {
+      ...existing,
+      managed_session_ids: [...current, trimmed],
+    };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+  }
+
+  untrackManagedSessions(sessionIds: readonly string[]): void {
+    if (sessionIds.length === 0) return;
+    const remove = new Set(sessionIds.map((id) => id.trim()).filter((id) => id !== ''));
+    if (remove.size === 0) return;
+    const existing = readExisting(this.configPath);
+    if (existing === undefined) return;
+    const current = readManagedSessionIds(existing);
+    const next = current.filter((id) => !remove.has(id));
+    if (next.length === current.length) return;
+    const stored: Record<string, unknown> = {
+      ...existing,
+      managed_session_ids: next,
+    };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
   }
 }

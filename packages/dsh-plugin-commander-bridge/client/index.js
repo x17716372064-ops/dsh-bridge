@@ -97,6 +97,37 @@ window.__ModuleLoader__.load({
         deleteRequiresSession: '请先选择一个会话。',
         deleteNeedsConfirmation: '删除会话需要二次确认。',
         sessionDeleted: '已删除会话：{title}。',
+        cleanupTitle: '旧会话自动清理',
+        cleanupDescription: '仅自动清理经桥接创建或显式绑定的 DSH 会话；按工作区保留最近的会话，并在同时超过数量与空闲时间限制后删除旧会话。',
+        cleanupEnabled: '启用自动清理',
+        cleanupKeep: '每个工作区保留数量',
+        cleanupMaxAge: '最大空闲天数',
+        cleanupInterval: '巡检间隔（分钟）',
+        cleanupHint: '保留数量与最大空闲天数需同时超出才会删除；默认绑定和运行中的会话始终跳过。预览与立即清理按手动方式执行，不受“启用自动清理”开关影响。',
+        saveCleanupPolicy: '保存清理策略',
+        savingCleanupPolicy: '正在保存策略…',
+        cleanupPolicySaved: '旧会话自动清理策略已保存。',
+        cleanupPolicyInvalid: '保留数量须为 0–1000 的整数，最大空闲天数须为 0–3650 的整数，巡检间隔须为 5–10080 分钟的整数。',
+        previewCleanup: '预览待清理',
+        previewingCleanup: '正在预览…',
+        runCleanup: '立即清理',
+        cleaningUp: '正在清理…',
+        cleanupManaged: '托管会话数：{count}',
+        cleanupNeverRun: '尚未执行过清理。',
+        cleanupSkippedDisabled: '未执行：自动清理已关闭。',
+        cleanupPreviewDone: '预览完成：{count} 个会话会被清理。',
+        cleanupRunDone: '清理完成：已删除 {count} 个会话。',
+        cleanupSkippedCount: '跳过 {count} 个。',
+        cleanupErrorCount: '{count} 个删除失败。',
+        cleanupLastResult: '上次结果：{summary}',
+        cleanupPreviewHeading: '待清理候选（尚未删除）',
+        cleanupPreviewEmpty: '当前没有符合清理条件的托管会话。',
+        cleanupNeedsPreview: '请先点击“预览待清理”，确认候选后再执行清理。',
+        cleanupConfirm: '确认清理所列会话',
+        cleanupPreviewWarning: '清理后不可恢复。请确认以下会话不再需要；实际删除只会针对本次预览列出的会话。',
+        cleanupCandidateTime: '最近更新：{time}',
+        cleanupCandidateWorkspace: '工作区：{workspace}',
+        cleanupCandidateUntitled: '未命名会话',
       },
       en: {
         sectionTitle: 'Bridge settings',
@@ -181,6 +212,37 @@ window.__ModuleLoader__.load({
         deleteRequiresSession: 'Select a session first.',
         deleteNeedsConfirmation: 'Deleting a session requires an explicit confirmation.',
         sessionDeleted: 'Deleted session: {title}.',
+        cleanupTitle: 'Automatic old-session cleanup',
+        cleanupDescription: 'Only DSH sessions created or explicitly bound through the bridge are cleaned up. Per workspace, newer sessions are kept; older idle sessions are deleted only after both the count and idle-age limits are exceeded.',
+        cleanupEnabled: 'Enable automatic cleanup',
+        cleanupKeep: 'Sessions kept per workspace',
+        cleanupMaxAge: 'Maximum idle age (days)',
+        cleanupInterval: 'Sweep interval (minutes)',
+        cleanupHint: 'A session is deleted only when both the count and idle-age limits are exceeded. The default-bound session and running sessions are always skipped. Preview and cleanup now run manually even when automatic cleanup is disabled.',
+        saveCleanupPolicy: 'Save cleanup policy',
+        savingCleanupPolicy: 'Saving policy…',
+        cleanupPolicySaved: 'Cleanup policy saved.',
+        cleanupPolicyInvalid: 'Keep count must be an integer from 0 to 1000, maximum idle age from 0 to 3650 days, and interval from 5 to 10080 minutes.',
+        previewCleanup: 'Preview cleanup',
+        previewingCleanup: 'Previewing…',
+        runCleanup: 'Clean up now',
+        cleaningUp: 'Cleaning up…',
+        cleanupManaged: 'Managed sessions: {count}',
+        cleanupNeverRun: 'No cleanup has run yet.',
+        cleanupSkippedDisabled: 'Not run: automatic cleanup is disabled.',
+        cleanupPreviewDone: 'Preview complete: {count} session(s) would be cleaned up.',
+        cleanupRunDone: 'Cleanup complete: {count} session(s) deleted.',
+        cleanupSkippedCount: '{count} skipped.',
+        cleanupErrorCount: '{count} deletion error(s).',
+        cleanupLastResult: 'Last result: {summary}',
+        cleanupPreviewHeading: 'Candidates to clean up (not deleted yet)',
+        cleanupPreviewEmpty: 'No managed sessions currently match the cleanup criteria.',
+        cleanupNeedsPreview: 'Preview the candidates first, then confirm the cleanup.',
+        cleanupConfirm: 'Confirm cleanup of listed sessions',
+        cleanupPreviewWarning: 'Cleanup cannot be undone. Confirm these sessions are no longer needed; only sessions listed in this preview can be deleted.',
+        cleanupCandidateTime: 'Last updated: {time}',
+        cleanupCandidateWorkspace: 'Workspace: {workspace}',
+        cleanupCandidateUntitled: 'Untitled session',
       },
     };
 
@@ -283,6 +345,16 @@ window.__ModuleLoader__.load({
       notice: { margin: 0, color: 'var(--dsw-alias-state-success-primary, #15803d)' },
       hint: { margin: 0, color: 'var(--dsw-alias-label-secondary, currentColor)', opacity: 0.85, fontSize: '12px' },
       warning: { margin: 0, color: 'var(--dsw-alias-state-warn-primary, #b45309)' },
+      candidateList: {
+        display: 'grid',
+        gap: '6px',
+        margin: 0,
+        padding: '8px 10px 8px 26px',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
+        borderRadius: '8px',
+        background: 'var(--dsw-alias-bg-layer-2, transparent)',
+      },
+      candidateItem: { display: 'grid', gap: '2px', minWidth: 0 },
       tabScroll: { height: '100%', overflow: 'auto', padding: '16px', boxSizing: 'border-box' },
       tabContent: { maxWidth: '960px', margin: '0 auto' },
       confirmation: {
@@ -425,6 +497,39 @@ window.__ModuleLoader__.load({
       return messageFromError(error);
     }
 
+    function cleanupResultSummary(result, t) {
+      if (!result) return t('cleanupNeverRun');
+      if (result.skipped_disabled) return t('cleanupSkippedDisabled');
+      const candidates = Array.isArray(result.candidates) ? result.candidates.length : 0;
+      const deleted = Array.isArray(result.deleted_session_ids) ? result.deleted_session_ids.length : 0;
+      const skipped = Array.isArray(result.skipped) ? result.skipped.length : 0;
+      const errors = Array.isArray(result.errors) ? result.errors.length : 0;
+      const parts = [
+        result.dry_run
+          ? t('cleanupPreviewDone', { count: candidates })
+          : t('cleanupRunDone', { count: deleted }),
+      ];
+      if (skipped > 0) parts.push(t('cleanupSkippedCount', { count: skipped }));
+      if (errors > 0) parts.push(t('cleanupErrorCount', { count: errors }));
+      if (result.unsupported) parts.push(t('deleteUnsupported'));
+      return parts.join(' ');
+    }
+
+    function cleanupInteger(raw, min, max) {
+      const text = String(raw).trim();
+      if (!/^-?\d+$/.test(text)) return null;
+      const value = Number(text);
+      if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+      return value;
+    }
+
+    function formatCleanupTime(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return '—';
+      return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+    }
+
     function resolveRemoteNamespace(ctx) {
       if (typeof ctx.get === 'function') {
         return ctx.get(`remote:${REMOTE_NAMESPACE}`) ?? ctx.get(`remote.${REMOTE_NAMESPACE}`);
@@ -488,6 +593,8 @@ window.__ModuleLoader__.load({
           Object.assign(method('createSession'), { parameters: [valueParameter()] }),
           Object.assign(method('setSessionModel'), { parameters: [valueParameter()] }),
           Object.assign(method('deleteSession'), { parameters: [valueParameter()] }),
+          Object.assign(method('updateCleanupPolicy'), { parameters: [valueParameter()] }),
+          Object.assign(method('runCleanup'), { parameters: [valueParameter()] }),
         ],
       };
     }
@@ -506,16 +613,28 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null);
       const [notice, setNotice] = useState(null);
       const [pendingDeleteId, setPendingDeleteId] = useState(null);
+      const [cleanupEnabled, setCleanupEnabled] = useState(true);
+      const [cleanupKeep, setCleanupKeep] = useState('3');
+      const [cleanupMaxAge, setCleanupMaxAge] = useState('7');
+      const [cleanupInterval, setCleanupInterval] = useState('60');
+      const [cleanupPreview, setCleanupPreview] = useState(null);
       const lock = useRef(false);
 
       const applyView = useCallback((next, preference) => {
         const selection = deriveSelections(next, preference || {});
+        const cleanupPolicy = next && next.cleanup && next.cleanup.policy ? next.cleanup.policy : {};
         setView(next);
         setWorkspace(selection.workspace);
         setSessionId(selection.sessionId);
         setModelKey(selection.modelKey);
         setReasoningEffort(selection.reasoningEffort);
         setPendingDeleteId(null);
+        setCleanupEnabled(cleanupPolicy.enabled !== false);
+        setCleanupKeep(String(typeof cleanupPolicy.keep_per_workspace === 'number' ? cleanupPolicy.keep_per_workspace : 3));
+        setCleanupMaxAge(String(typeof cleanupPolicy.max_age_days === 'number' ? cleanupPolicy.max_age_days : 7));
+        setCleanupInterval(String(typeof cleanupPolicy.interval_minutes === 'number' ? cleanupPolicy.interval_minutes : 60));
+        // Any view change can alter the candidate set; a stale preview must never authorize deletion.
+        setCleanupPreview(null);
       }, []);
 
       useEffect(() => {
@@ -707,6 +826,10 @@ window.__ModuleLoader__.load({
         pendingDeleteId === selectedSession.id &&
         canDeleteSelected,
       );
+      const cleanupPreviewCandidates = cleanupPreview && cleanupPreview.dry_run === true && Array.isArray(cleanupPreview.candidates)
+        ? cleanupPreview.candidates.filter((candidate) => candidate && typeof candidate.session_id === 'string')
+        : [];
+      const cleanupRunDisabled = locked || cleanupPreviewCandidates.length === 0;
 
       const requestDeleteSession = () => {
         if (!canDeleteSelected || !selectedSession) return;
@@ -726,6 +849,48 @@ window.__ModuleLoader__.load({
         const next = await callRemote(ctx, 'getState');
         applyView(next, { workspace: target.workspace, sessionId: '' });
         return t('sessionDeleted', { title: target.title || target.id });
+      });
+
+      const saveCleanupPolicy = () => runTask('cleanupPolicy', async () => {
+        const keep = cleanupInteger(cleanupKeep, 0, 1000);
+        const maxAge = cleanupInteger(cleanupMaxAge, 0, 3650);
+        const interval = cleanupInteger(cleanupInterval, 5, 10080);
+        if (keep === null || maxAge === null || interval === null) throw new Error(t('cleanupPolicyInvalid'));
+        await callRemote(ctx, 'updateCleanupPolicy', {
+          enabled: cleanupEnabled,
+          keep_per_workspace: keep,
+          max_age_days: maxAge,
+          interval_minutes: interval,
+        });
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace, sessionId });
+        setCleanupPreview(null);
+        return t('cleanupPolicySaved');
+      });
+
+      const previewCleanup = () => runTask('cleanupPreview', async () => {
+        const result = await callRemote(ctx, 'runCleanup', { dry_run: true });
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace, sessionId });
+        setCleanupPreview(result && result.dry_run === true ? result : null);
+        return cleanupResultSummary(result, t);
+      });
+
+      const runCleanupNow = () => runTask('cleanupRun', async () => {
+        const preview = cleanupPreview;
+        if (!preview || preview.dry_run !== true) throw new Error(t('cleanupNeedsPreview'));
+        const confirmedIds = (Array.isArray(preview.candidates) ? preview.candidates : [])
+          .map((candidate) => candidate && typeof candidate.session_id === 'string' ? candidate.session_id : '')
+          .filter((id) => id !== '');
+        if (confirmedIds.length === 0) throw new Error(t('cleanupPreviewEmpty'));
+        const result = await callRemote(ctx, 'runCleanup', {
+          dry_run: false,
+          confirmed_session_ids: confirmedIds,
+        });
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace, sessionId });
+        setCleanupPreview(null);
+        return cleanupResultSummary(result, t);
       });
 
       return h(
@@ -1092,6 +1257,165 @@ window.__ModuleLoader__.load({
               },
               busy === 'model' ? t('switchingModel') : t('applyModel'),
             ),
+          ),
+        ),
+        h(
+          'section',
+          { style: styles.section, 'data-bridge-section': 'cleanup' },
+          h('h4', { style: styles.heading }, t('cleanupTitle')),
+          h('p', { style: styles.description }, t('cleanupDescription')),
+          h(
+            'label',
+            { style: styles.field },
+            h(
+              'span',
+              { style: styles.label },
+              h('input', {
+                type: 'checkbox',
+                name: 'bridge-cleanup-enabled',
+                'aria-label': t('cleanupEnabled'),
+                checked: cleanupEnabled,
+                disabled: locked,
+                onChange: (event) => setCleanupEnabled(event.target.checked),
+              }),
+              ` ${t('cleanupEnabled')}`,
+            ),
+          ),
+          h(
+            'div',
+            { style: styles.grid },
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('cleanupKeep')),
+              h('input', {
+                type: 'number',
+                name: 'bridge-cleanup-keep',
+                'aria-label': t('cleanupKeep'),
+                min: 0,
+                max: 1000,
+                step: 1,
+                value: cleanupKeep,
+                style: controlStyle(locked),
+                disabled: locked,
+                onChange: (event) => setCleanupKeep(event.target.value),
+              }),
+            ),
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('cleanupMaxAge')),
+              h('input', {
+                type: 'number',
+                name: 'bridge-cleanup-max-age',
+                'aria-label': t('cleanupMaxAge'),
+                min: 0,
+                max: 3650,
+                step: 1,
+                value: cleanupMaxAge,
+                style: controlStyle(locked),
+                disabled: locked,
+                onChange: (event) => setCleanupMaxAge(event.target.value),
+              }),
+            ),
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('cleanupInterval')),
+              h('input', {
+                type: 'number',
+                name: 'bridge-cleanup-interval',
+                'aria-label': t('cleanupInterval'),
+                min: 5,
+                max: 10080,
+                step: 1,
+                value: cleanupInterval,
+                style: controlStyle(locked),
+                disabled: locked,
+                onChange: (event) => setCleanupInterval(event.target.value),
+              }),
+            ),
+          ),
+          h(
+            'div',
+            { style: styles.actions },
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-cleanup-save-policy',
+                style: buttonStyle(true, locked),
+                disabled: locked,
+                onClick: saveCleanupPolicy,
+              },
+              busy === 'cleanupPolicy' ? t('savingCleanupPolicy') : t('saveCleanupPolicy'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-cleanup-preview',
+                style: buttonStyle(false, locked),
+                disabled: locked,
+                onClick: previewCleanup,
+              },
+              busy === 'cleanupPreview' ? t('previewingCleanup') : t('previewCleanup'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-cleanup-run',
+                style: buttonStyle(true, cleanupRunDisabled),
+                disabled: cleanupRunDisabled,
+                onClick: runCleanupNow,
+              },
+              busy === 'cleanupRun' ? t('cleaningUp') : t('cleanupConfirm'),
+            ),
+          ),
+          h('p', { style: styles.hint }, t('cleanupHint')),
+          cleanupPreview
+            ? h(
+              'div',
+              { style: styles.confirmation, 'data-bridge-cleanup-preview': 'true' },
+              h('p', { style: styles.warning }, t('cleanupPreviewWarning')),
+              h('p', { style: styles.label }, t('cleanupPreviewHeading')),
+              cleanupPreviewCandidates.length > 0
+                ? h(
+                  'ul',
+                  { style: styles.candidateList },
+                  cleanupPreviewCandidates.map((candidate) => h(
+                    'li',
+                    {
+                      key: candidate.session_id,
+                      style: styles.candidateItem,
+                      'data-bridge-cleanup-candidate': candidate.session_id,
+                    },
+                    h('strong', null, candidate.title || t('cleanupCandidateUntitled')),
+                    h('span', { style: styles.hint }, t('cleanupCandidateWorkspace', {
+                      workspace: candidate.workspace || '',
+                    })),
+                    h('span', { style: styles.hint }, t('cleanupCandidateTime', {
+                      time: formatCleanupTime(candidate.updated_at),
+                    })),
+                  )),
+                )
+                : h('p', { style: styles.hint }, t('cleanupPreviewEmpty')),
+            )
+            : null,
+          h(
+            'p',
+            { style: styles.hint, 'data-bridge-cleanup-managed': 'true' },
+            t('cleanupManaged', {
+              count: view.cleanup && typeof view.cleanup.managed_count === 'number' ? view.cleanup.managed_count : 0,
+            }),
+          ),
+          h(
+            'p',
+            { style: styles.hint, 'data-bridge-cleanup-result': 'true' },
+            t('cleanupLastResult', {
+              summary: cleanupResultSummary(view.cleanup ? view.cleanup.last_result : null, t),
+            }),
           ),
         ),
       );

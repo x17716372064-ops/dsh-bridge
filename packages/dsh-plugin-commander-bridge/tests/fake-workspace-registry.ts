@@ -25,6 +25,8 @@ function baseName(path: string): string {
 export class FakeWorkspaceRegistry implements DshWorkspaceRegistryLike {
   readonly workspaces = new Map<string, FakeWorkspace>();
   readonly rejectPaths = new Set<string>();
+  /** Optional native cascade scope per root id; defaults to just the root. */
+  readonly deleteScopes = new Map<string, readonly string[]>();
   readonly environments = {
     mainDirectory: (id: string): string => {
       const workspace = this.workspaces.get(id);
@@ -66,7 +68,25 @@ export class FakeWorkspaceRegistry implements DshWorkspaceRegistryLike {
       error.name = 'WorkspaceUnknownSessionError';
       throw error;
     }
-    sessions.delete(sessionId);
-    return [sessionId];
+    const scope = this.deleteScopes.get(sessionId) ?? [sessionId];
+    for (const id of scope) {
+      if (!sessions.has(id)) {
+        const error = new Error(`Unknown session: ${id}`) as Error & { name: string };
+        error.name = 'WorkspaceUnknownSessionError';
+        throw error;
+      }
+    }
+    for (const id of scope) sessions.delete(id);
+    return scope;
+  }
+
+  async getDeleteScope(sessionId: string): Promise<readonly string[]> {
+    const sessions = this.controller?.sessions;
+    if (sessions === undefined || !sessions.has(sessionId)) {
+      const error = new Error(`Unknown session: ${sessionId}`) as Error & { name: string };
+      error.name = 'WorkspaceUnknownSessionError';
+      throw error;
+    }
+    return this.deleteScopes.get(sessionId) ?? [sessionId];
   }
 }

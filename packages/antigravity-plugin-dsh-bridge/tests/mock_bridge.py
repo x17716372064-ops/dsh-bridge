@@ -2,8 +2,8 @@
 
 This file is intentionally not named test_*.py so unittest discovery ignores it.
 It validates the Authorization header and exposes the v0.4.1 bridge routes:
-health, models, workspaces, sessions (list/filter/create/set model/delete), send,
-wait, and binding.
+health, models, workspaces, sessions (list/filter/create/set model/delete),
+sessions/cleanup, send, wait, and binding.
 """
 
 from __future__ import annotations
@@ -216,6 +216,54 @@ class _MockHandler(BaseHTTPRequestHandler):
         self._send(200, self.bridge._wait_response(session_id, timeout_sec))
 
     def _handle_post(self, path: str, body: dict[str, Any]) -> None:
+        if path == "/sessions/cleanup":
+            allowed_fields = {"dry_run", "workspace", "confirmed_session_ids"}
+            if any(key not in allowed_fields for key in body):
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
+            dry_run = body.get("dry_run", True)
+            workspace = body.get("workspace")
+            if "dry_run" in body and not isinstance(dry_run, bool):
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
+            if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
+            confirmed_ids: list[str] | None = None
+            if "confirmed_session_ids" in body:
+                raw_ids = body.get("confirmed_session_ids")
+                if not isinstance(raw_ids, list):
+                    self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                    return
+                confirmed_ids = []
+                for item in raw_ids:
+                    if not isinstance(item, str) or not item.strip():
+                        self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                        return
+                    if item not in confirmed_ids:
+                        confirmed_ids.append(item)
+            if dry_run is False and confirmed_ids is None:
+                self._send(400, {"ok": False, "error": "INVALID_REQUEST"})
+                return
+            # The real server always runs manual cleanups with ignoreEnabled=true,
+            # even when the automatic-cleanup policy is disabled.
+            result = self.bridge.run_cleanup(
+                dry_run=dry_run,
+                workspace=workspace,
+                ignore_enabled=True,
+                confirmed_session_ids=confirmed_ids,
+            )
+            with self.bridge._lock:
+                self.bridge.cleanup_calls.append(
+                    {
+                        "dry_run": dry_run,
+                        "workspace": workspace,
+                        "confirmed_session_ids": confirmed_ids,
+                        "result": copy.deepcopy(result),
+                    }
+                )
+            self._send(200, result)
+            return
         if path == "/sessions":
             workspace = body.get("workspace")
             title = body.get("title")
@@ -265,6 +313,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "model_provider": "main" if model_info is None else model_info["provider"],
                     "reasoning_effort": reasoning_effort,
                 }
+                if session_id not in self.bridge.managed_session_ids:
+                    self.bridge.managed_session_ids.append(session_id)
                 created = {
                     "ok": True,
                     "session_id": session_id,
@@ -395,6 +445,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "default_workspace": workspace,
                 "default_session_id": session_id,
             }
+            if session_id not in self.bridge.managed_session_ids:
+                self.bridge.managed_session_ids.append(session_id)
             payload = dict(self.bridge._binding)
         self._send(200, {"ok": True, **payload})
 
@@ -421,6 +473,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                     status, payload = 501, {"ok": False, "error": "SESSION_DELETE_UNSUPPORTED"}
                 else:
                     del self.bridge.sessions[session_id]
+                    if session_id in self.bridge.managed_session_ids:
+                        self.bridge.managed_session_ids.remove(session_id)
                     status = 200
                     payload = {
                         "ok": True,
@@ -442,6 +496,17 @@ class MockBridge:
         self.fail_bind = False
         self.fail_create_title = False
         self.delete_unsupported = False
+        self.cleanup_calls: list[dict[str, Any]] = []
+        self.cleanup_now: int | None = None
+        self.cleanup_delete_failures: dict[str, str] = {}
+        self.last_cleanup_result: dict[str, Any] | None = None
+        self.policy: dict[str, Any] = {
+            "enabled": True,
+            "keep_per_workspace": 3,
+            "max_age_days": 7,
+            "interval_minutes": 60,
+        }
+        self.managed_session_ids: list[str] = []
         self._binding = {"default_workspace": None, "default_session_id": None}
         self.model_catalog = copy.deepcopy(MODEL_CATALOG)
         self.port = 0
@@ -542,6 +607,133 @@ class MockBridge:
     def _record(self, method: str, path: str, query: dict[str, str], body: dict[str, Any] | None) -> None:
         with self._lock:
             self.calls.append({"method": method, "path": path, "query": query, "body": body})
+
+    def _now_ms(self) -> int:
+        return int(time.time() * 1000) if self.cleanup_now is None else int(self.cleanup_now)
+
+    def run_cleanup(
+        self,
+        *,
+        dry_run: bool = False,
+        workspace: str | None = None,
+        ignore_enabled: bool = False,
+        confirmed_session_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Mirror BridgeSessionCleanupService.executeCleanup for the mock state."""
+        with self._lock:
+            ran_at = self._now_ms()
+            policy = copy.deepcopy(self.policy)
+            if not dry_run and not ignore_enabled and not policy["enabled"]:
+                result: dict[str, Any] = {
+                    "ok": True,
+                    "dry_run": False,
+                    "skipped_disabled": True,
+                    "policy": policy,
+                    "candidates": [],
+                    "deleted_session_ids": [],
+                    "skipped": [],
+                    "errors": [],
+                    "unsupported": False,
+                    "ran_at": ran_at,
+                }
+                self.last_cleanup_result = result
+                return result
+
+            bound_id = self._binding.get("default_session_id")
+            managed_ids = list(self.managed_session_ids)
+            managed_set = set(managed_ids)
+            if workspace is None and not dry_run and managed_ids:
+                missing_ids = [sid for sid in managed_ids if sid not in self.sessions]
+                if missing_ids:
+                    self.managed_session_ids = [
+                        sid for sid in self.managed_session_ids if sid not in missing_ids
+                    ]
+
+            workspace_key = None if workspace is None else _workspace_key(workspace)
+            groups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+            for session_id, session in self.sessions.items():
+                if session_id not in managed_set:
+                    continue
+                if workspace_key is not None and _workspace_key(session["workspace"]) != workspace_key:
+                    continue
+                groups.setdefault(_workspace_key(session["workspace"]), []).append((session_id, session))
+
+            max_age_ms = policy["max_age_days"] * 86_400_000
+            candidates: list[dict[str, Any]] = []
+            skipped: list[dict[str, str]] = []
+            for bucket in groups.values():
+                bucket.sort(key=lambda item: (-item[1]["updated_at"], item[0]))
+                for index in range(policy["keep_per_workspace"], len(bucket)):
+                    session_id, session = bucket[index]
+                    if bound_id is not None and session_id == bound_id:
+                        skipped.append({"session_id": session_id, "reason": "bound"})
+                        continue
+                    if session.get("running", False):
+                        skipped.append({"session_id": session_id, "reason": "busy"})
+                        continue
+                    if ran_at - session["updated_at"] < max_age_ms:
+                        continue
+                    candidates.append(
+                        {
+                            "session_id": session_id,
+                            "title": session.get("title", ""),
+                            "workspace": session["workspace"],
+                            "updated_at": session["updated_at"],
+                        }
+                    )
+
+            deleted_ids: list[str] = []
+            errors: list[dict[str, str]] = []
+            untracked_ids: list[str] = []
+            unsupported = False
+            confirmed_set = (
+                None if confirmed_session_ids is None else set(confirmed_session_ids)
+            )
+            if not dry_run:
+                for candidate in candidates:
+                    session_id = candidate["session_id"]
+                    if confirmed_set is not None and session_id not in confirmed_set:
+                        continue
+                    session = self.sessions.get(session_id)
+                    if session is None:
+                        skipped.append({"session_id": session_id, "reason": "not_found"})
+                        untracked_ids.append(session_id)
+                        continue
+                    if bound_id is not None and session_id == bound_id:
+                        skipped.append({"session_id": session_id, "reason": "bound"})
+                        continue
+                    if session.get("running", False):
+                        skipped.append({"session_id": session_id, "reason": "busy"})
+                        continue
+                    if self.delete_unsupported:
+                        unsupported = True
+                        break
+                    failure = self.cleanup_delete_failures.get(session_id)
+                    if failure is not None:
+                        errors.append({"session_id": session_id, "error": failure})
+                        continue
+                    del self.sessions[session_id]
+                    deleted_ids.append(session_id)
+                    untracked_ids.append(session_id)
+                if untracked_ids:
+                    self.managed_session_ids = [
+                        sid for sid in self.managed_session_ids if sid not in untracked_ids
+                    ]
+
+            result = {
+                "ok": True,
+                "dry_run": dry_run,
+                "skipped_disabled": False,
+                "policy": policy,
+                "candidates": candidates,
+                "deleted_session_ids": deleted_ids,
+                "skipped": skipped,
+                "errors": errors,
+                "unsupported": unsupported,
+                "ran_at": ran_at,
+            }
+            self.last_cleanup_result = result
+            return result
 
     @staticmethod
     def _session_from_wait_path(path: str) -> str | None:

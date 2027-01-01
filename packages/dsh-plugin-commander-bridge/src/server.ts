@@ -8,6 +8,8 @@ import {
 } from './errors.js';
 import { updateBridgeBinding, WorkspaceMismatchError } from './binding-service.js';
 import {
+  parseCleanupPolicyPatch,
+  parseCleanupRequestBody,
   parseCreateSessionBody,
   parseRequiredModelSelection,
   type CreateSessionInput,
@@ -25,6 +27,7 @@ import {
   type BridgeLogger,
   type BridgeSessionAdapter,
 } from './session-adapter.js';
+import { NEW_SESSION_PROTECTION_MS, type BridgeSessionCleanupService } from './session-cleanup.js';
 import type { BindingStore } from './config.js';
 import { BRIDGE_VERSION } from './version.js';
 import { aggregateWorkspaces, filterSessionsByWorkspace } from './workspace.js';
@@ -39,6 +42,8 @@ export interface BridgeServerOptions {
   readonly token: string;
   readonly adapter: BridgeSessionAdapter;
   readonly bindingStore: BindingStore;
+  /** Optional only for isolated transport tests; the plugin always wires it. */
+  readonly cleanupService?: BridgeSessionCleanupService;
   readonly logger?: BridgeLogger;
   readonly version?: string;
   readonly maxBodyBytes?: number;
@@ -141,6 +146,7 @@ export class BridgeServer {
   private readonly version: string;
   private readonly maxBodyBytes: number;
   private readonly bindingStore: BindingStore;
+  private readonly cleanupService: BridgeSessionCleanupService | undefined;
   private readonly requestedPort: number;
   private readonly waitControllers = new Set<AbortController>();
   private server: Server | undefined;
@@ -158,6 +164,7 @@ export class BridgeServer {
     this.token = options.token;
     this.adapter = options.adapter;
     this.bindingStore = options.bindingStore;
+    this.cleanupService = options.cleanupService;
     this.logger = options.logger;
     this.version = options.version ?? BRIDGE_VERSION;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
@@ -348,6 +355,8 @@ export class BridgeServer {
         if (method === 'POST') {
           const body = parseCreateSessionBody(await this.readJsonBody(request));
           const result = await this.adapter.createSession(body.workspace, body.title, body.selection);
+          this.cleanupService?.trackSession(result.session_id, NEW_SESSION_PROTECTION_MS);
+          this.cleanupService?.scheduleCleanup('create', result.workspace, [result.session_id]);
           this.sendJson(response, 200, result);
           return;
         }
@@ -378,10 +387,59 @@ export class BridgeServer {
             this.bindingStore,
             await this.readJsonBody(request),
           );
+          if (binding.default_session_id !== null) {
+            this.cleanupService?.trackSession(binding.default_session_id);
+            this.cleanupService?.scheduleCleanup(
+              'bind',
+              binding.default_workspace === null ? undefined : binding.default_workspace,
+            );
+          }
           this.sendJson(response, 200, { ok: true, ...binding });
           return;
         }
         this.methodNotAllowed(response, 'GET, PUT');
+        return;
+      }
+
+      if (pathname === '/sessions/cleanup/policy') {
+        if (this.cleanupService === undefined) {
+          this.sendJson(response, 503, { ok: false, error: 'CLEANUP_UNAVAILABLE' });
+          return;
+        }
+        if (method === 'GET') {
+          this.sendJson(response, 200, { ok: true, policy: this.cleanupService.getStatus().policy });
+          return;
+        }
+        if (method === 'PUT') {
+          const patch = parseCleanupPolicyPatch(await this.readJsonBody(request));
+          const policy = this.cleanupService.updatePolicy(patch);
+          this.sendJson(response, 200, { ok: true, policy });
+          return;
+        }
+        this.methodNotAllowed(response, 'GET, PUT');
+        return;
+      }
+
+      if (pathname === '/sessions/cleanup') {
+        if (this.cleanupService === undefined) {
+          this.sendJson(response, 503, { ok: false, error: 'CLEANUP_UNAVAILABLE' });
+          return;
+        }
+        if (method !== 'POST') {
+          this.methodNotAllowed(response, 'POST');
+          return;
+        }
+        const body = parseCleanupRequestBody(await this.readJsonBody(request));
+        const result = await this.cleanupService.runCleanup({
+          reason: 'manual',
+          ignoreEnabled: true,
+          dryRun: body.dryRun,
+          ...(body.workspace === undefined ? {} : { workspace: body.workspace }),
+          ...(body.confirmedSessionIds === undefined
+            ? {}
+            : { confirmedSessionIds: body.confirmedSessionIds }),
+        });
+        this.sendJson(response, 200, result);
         return;
       }
 
@@ -395,11 +453,12 @@ export class BridgeServer {
         if (this.bindingStore.get().default_session_id === sessionId) {
           throw new SessionBoundError(sessionId);
         }
-        const result = await this.adapter.deleteSession(sessionId, () => {
-          if (this.bindingStore.get().default_session_id === sessionId) {
-            throw new SessionBoundError(sessionId);
+        const result = await this.adapter.deleteSession(sessionId, (scopeSessionId) => {
+          if (this.bindingStore.get().default_session_id === scopeSessionId) {
+            throw new SessionBoundError(scopeSessionId);
           }
         });
+        this.cleanupService?.untrackSessions(result.deleted_session_ids);
         this.sendJson(response, 200, result);
         return;
       }

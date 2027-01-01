@@ -154,6 +154,16 @@ interface FakeBridge {
   calls: CallRecord[];
   sessions: SessionInfo[];
   binding: { current: BridgeBinding };
+  cleanup: {
+    policy: {
+      enabled: boolean;
+      keep_per_workspace: number;
+      max_age_days: number;
+      interval_minutes: number;
+    };
+    managed_count: number;
+    last_result: unknown;
+  };
 }
 
 interface SetupOptions {
@@ -311,6 +321,11 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
   const binding: { current: BridgeBinding } = {
     current: { default_workspace: 'C:\\work\\a', default_session_id: 's1' },
   };
+  const cleanup: FakeBridge['cleanup'] = {
+    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 7, interval_minutes: 60 },
+    managed_count: 0,
+    last_result: null,
+  };
   const calls: CallRecord[] = [];
 
   const remote: Record<string, (payload?: unknown) => Promise<unknown>> = {
@@ -326,6 +341,11 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
           ...model,
           reasoning_efforts: model.reasoning_efforts.map((effort) => ({ ...effort })),
         })),
+        cleanup: {
+          policy: { ...cleanup.policy },
+          managed_count: cleanup.managed_count,
+          last_result: cleanup.last_result,
+        },
       };
       if (options.includeToken) value.token = 'fixture-token-sentinel-never-render';
       return { ok: true, value };
@@ -449,9 +469,44 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
         value: { ok: true, session_id: sessionId, deleted_session_ids: [sessionId] },
       };
     },
+    async updateCleanupPolicy(payload) {
+      calls.push({ method: 'updateCleanupPolicy', payload });
+      const body = requireRecord(payload, 'cleanup policy payload');
+      const next = { ...cleanup.policy };
+      if (typeof body.enabled === 'boolean') next.enabled = body.enabled;
+      if (typeof body.keep_per_workspace === 'number') next.keep_per_workspace = body.keep_per_workspace;
+      if (typeof body.max_age_days === 'number') next.max_age_days = body.max_age_days;
+      if (typeof body.interval_minutes === 'number') next.interval_minutes = body.interval_minutes;
+      cleanup.policy = next;
+      return { ok: true, value: { ...next } };
+    },
+    async runCleanup(payload) {
+      calls.push({ method: 'runCleanup', payload });
+      const body = requireRecord(payload, 'cleanup payload');
+      if (body.dry_run !== undefined && typeof body.dry_run !== 'boolean') {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'dry_run must be boolean') };
+      }
+      const dryRun = body.dry_run === true;
+      const result = {
+        ok: true,
+        dry_run: dryRun,
+        skipped_disabled: false,
+        policy: { ...cleanup.policy },
+        candidates: dryRun
+          ? [{ session_id: 'stale', title: 'Stale', workspace: 'C:\\work\\a', updated_at: 0 }]
+          : [],
+        deleted_session_ids: dryRun ? [] : ['stale'],
+        skipped: [],
+        errors: [],
+        unsupported: false,
+        ran_at: 100,
+      };
+      cleanup.last_result = result;
+      return { ok: true, value: result };
+    },
   };
 
-  return { remote, calls, sessions, binding };
+  return { remote, calls, sessions, binding, cleanup };
 }
 
 async function act(callback: () => void | Promise<void>): Promise<void> {
@@ -579,6 +634,15 @@ async function change(renderer: RendererLike, name: string, value: string): Prom
   });
 }
 
+async function toggle(renderer: RendererLike, name: string, checked: boolean): Promise<void> {
+  const instance = renderer.root.findByProps({ name });
+  const handler = instance.props.onChange;
+  assert.equal(typeof handler, 'function', `${name} must have an onChange handler`);
+  await act(async () => {
+    (handler as (event: { target: { checked: boolean } }) => unknown)({ target: { checked } });
+  });
+}
+
 async function click(renderer: RendererLike, name: string): Promise<void> {
   const instance = renderer.root.findByProps({ name });
   const handler = instance.props.onClick;
@@ -605,7 +669,15 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   assert.equal(contribution.package, 'dsh-plugin-commander-bridge');
   assert.deepEqual(
     contribution.descriptors.map((descriptor) => descriptor.method),
-    ['getState', 'updateBinding', 'createSession', 'setSessionModel', 'deleteSession'],
+    [
+      'getState',
+      'updateBinding',
+      'createSession',
+      'setSessionModel',
+      'deleteSession',
+      'updateCleanupPolicy',
+      'runCleanup',
+    ],
   );
   for (const descriptor of contribution.descriptors) {
     assert.equal(descriptor.service, 'dshBridge');
@@ -622,7 +694,14 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   const getState = contribution.descriptors.find((descriptor) => descriptor.method === 'getState');
   assert.ok(getState);
   assert.equal(getState.parameters.length, 0);
-  for (const method of ['updateBinding', 'createSession', 'setSessionModel', 'deleteSession']) {
+  for (const method of [
+    'updateBinding',
+    'createSession',
+    'setSessionModel',
+    'deleteSession',
+    'updateCleanupPolicy',
+    'runCleanup',
+  ]) {
     const descriptor: Descriptor | undefined = contribution.descriptors.find((item) => item.method === method);
     assert.ok(descriptor, `${method} descriptor must exist`);
     assert.equal(descriptor.parameters.length, 1);
@@ -846,6 +925,103 @@ test('client: deletes an idle, unbound session only after an explicit second con
   assert.ok(!JSON.stringify(renderer.toJSON()).includes('fixture-token-sentinel-never-render'));
 });
 
+test('client: renders, validates, saves, previews, and runs old-session cleanup without exposing a token', async () => {
+  const app = await setup({ includeToken: true });
+  app.fake.cleanup.policy = {
+    enabled: true,
+    keep_per_workspace: 2,
+    max_age_days: 5,
+    interval_minutes: 10,
+  };
+  app.fake.cleanup.managed_count = 4;
+  const { renderer } = await renderPanel(app);
+
+  const section = renderer.root.findByProps({ 'data-bridge-section': 'cleanup' });
+  assert.match(textOf(section), /Automatic old-session cleanup/);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-cleanup-managed': 'true' })), /Managed sessions: 4/);
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-cleanup-result': 'true' })),
+    /No cleanup has run yet/,
+  );
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-enabled' }).props.checked, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-keep' }).props.value, '2');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-max-age' }).props.value, '5');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-interval' }).props.value, '10');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, true);
+
+  await toggle(renderer, 'bridge-cleanup-enabled', false);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-enabled' }).props.checked, false);
+
+  // Client-side validation prevents malformed policies from reaching Remote.
+  await change(renderer, 'bridge-cleanup-keep', '1.5');
+  await click(renderer, 'bridge-cleanup-save-policy');
+  assert.equal(callsOf(app, 'updateCleanupPolicy').length, 0);
+  assert.match(textOf(renderer.root.findByProps({ role: 'alert' })), /Keep count must be an integer/);
+
+  await change(renderer, 'bridge-cleanup-keep', '4');
+  await change(renderer, 'bridge-cleanup-max-age', '9');
+  await change(renderer, 'bridge-cleanup-interval', '20');
+  await click(renderer, 'bridge-cleanup-save-policy');
+  const policySaves = callsOf(app, 'updateCleanupPolicy');
+  assert.equal(policySaves.length, 1);
+  assert.deepEqual(policySaves[0]?.payload, {
+    enabled: false,
+    keep_per_workspace: 4,
+    max_age_days: 9,
+    interval_minutes: 20,
+  });
+  assert.deepEqual(app.fake.cleanup.policy, {
+    enabled: false,
+    keep_per_workspace: 4,
+    max_age_days: 9,
+    interval_minutes: 20,
+  });
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /Cleanup policy saved/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, true);
+
+  // Preview uses dry_run=true; it stays available even with automatic cleanup disabled.
+  await click(renderer, 'bridge-cleanup-preview');
+  const previews = callsOf(app, 'runCleanup');
+  assert.equal(previews.length, 1);
+  assert.deepEqual(previews[0]?.payload, { dry_run: true });
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /Preview complete: 1 session/);
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-cleanup-result': 'true' })),
+    /Preview complete: 1 session/,
+  );
+  const previewBox = renderer.root.findByProps({ 'data-bridge-cleanup-preview': 'true' });
+  assert.match(textOf(previewBox), /Cleanup cannot be undone/);
+  assert.match(textOf(previewBox), /Stale/);
+  assert.match(textOf(previewBox), /Workspace: C:\\work\\a/);
+  assert.match(textOf(previewBox), /Last updated: 1970-01-01 00:00:00 UTC/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, false);
+
+  await click(renderer, 'bridge-cleanup-run');
+  const runs = callsOf(app, 'runCleanup');
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs[1]?.payload, { dry_run: false, confirmed_session_ids: ['stale'] });
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /Cleanup complete: 1 session/);
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-cleanup-result': 'true' })),
+    /Cleanup complete: 1 session/,
+  );
+  assert.equal(renderer.root.findAllByProps({ 'data-bridge-cleanup-preview': 'true' }).length, 0);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, true);
+
+  // A successful policy save invalidates the old preview; confirmation must be regenerated.
+  await click(renderer, 'bridge-cleanup-preview');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, false);
+  await change(renderer, 'bridge-cleanup-keep', '6');
+  await click(renderer, 'bridge-cleanup-save-policy');
+  assert.equal(renderer.root.findAllByProps({ 'data-bridge-cleanup-preview': 'true' }).length, 0);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-cleanup-run' }).props.disabled, true);
+  assert.equal(callsOf(app, 'runCleanup').length, 3);
+  await click(renderer, 'bridge-cleanup-run');
+  assert.equal(callsOf(app, 'runCleanup').length, 3);
+  assert.match(textOf(renderer.root.findByProps({ role: 'alert' })), /Preview the candidates first/);
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('fixture-token-sentinel-never-render'));
+});
+
 test('client: renders Chinese copy and falls back to the registered locale service', async () => {
   const app = await setup();
   const chinese = await renderPanel(app, { locale: 'zh' });
@@ -871,8 +1047,20 @@ test('client: resolves remote:dshBridge through ctx.get under strict Cordis inje
   await click(renderer, 'bridge-apply-model');
   await click(renderer, 'bridge-delete-session');
   await click(renderer, 'bridge-confirm-delete-session');
+  await change(renderer, 'bridge-cleanup-keep', '4');
+  await click(renderer, 'bridge-cleanup-save-policy');
+  await click(renderer, 'bridge-cleanup-preview');
+  await click(renderer, 'bridge-cleanup-run');
 
-  for (const method of ['getState', 'updateBinding', 'createSession', 'setSessionModel', 'deleteSession']) {
+  for (const method of [
+    'getState',
+    'updateBinding',
+    'createSession',
+    'setSessionModel',
+    'deleteSession',
+    'updateCleanupPolicy',
+    'runCleanup',
+  ]) {
     assert.ok(callsOf(app, method).length > 0, `${method} must complete through ctx.get`);
   }
   assert.equal(app.remoteGetterReads(), 0, 'ctx.remote.dshBridge must never be read when ctx.get exists');

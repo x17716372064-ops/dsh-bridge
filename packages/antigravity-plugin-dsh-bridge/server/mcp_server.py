@@ -346,6 +346,21 @@ class BridgeClient:
         encoded = urllib.parse.quote(session_id, safe="")
         return self._request("DELETE", f"/sessions/{encoded}", timeout=30.0)
 
+    def cleanup_sessions(
+        self,
+        dry_run: bool = True,
+        workspace: str | None = None,
+        confirmed_session_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"dry_run": dry_run}
+        if workspace is not None:
+            body["workspace"] = workspace
+        if confirmed_session_ids is not None:
+            body["confirmed_session_ids"] = list(confirmed_session_ids)
+        # A real sweep can delete many sessions one by one; allow more time than
+        # a single DELETE request.
+        return self._request("POST", "/sessions/cleanup", body=body, timeout=120.0)
+
     def send_task(self, session_id: str, prompt: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(session_id, safe="")
         return self._request(
@@ -588,6 +603,64 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dsh_cleanup_sessions",
+        "description": (
+            "Preview or run batch cleanup of stale DSH sessions that were created or explicitly bound "
+            "through the bridge. cleanup_sessions deletes only managed sessions that are idle, not the "
+            "current default binding, and both beyond the per-workspace keep count and older than the "
+            "maximum idle age. The persisted DSH auto-cleanup policy defaults to enabled=true, "
+            "keep_per_workspace=3, max_age_days=7, interval_minutes=60: per workspace the newest "
+            "managed sessions (by updated_at) are kept, and an older session is only deleted when it "
+            "is both beyond keep_per_workspace and idle for at least max_age_days. Unmanaged sessions, "
+            "the bound default session, and running sessions are never deleted. dry_run defaults to "
+            "true: it returns candidates without deleting anything. Pass dry_run=false to delete, only "
+            "after confirming the candidates are no longer needed AND pass confirmed_session_ids from "
+            "that preview: it is REQUIRED when dry_run=false (an empty array is valid and deletes "
+            "nothing). Deletion is limited to the intersection of confirmed ids with sessions that are "
+            "still eligible. Deletion cannot be undone. Manual "
+            "calls run even when the automatic-cleanup policy is disabled. Optionally pass workspace "
+            "to restrict cleanup to one exact project. Returns {ok, dry_run, skipped_disabled, policy, "
+            "candidates, deleted_session_ids, skipped, errors, unsupported, ran_at}; unsupported=true "
+            "means the runtime has no native session deletion and the sweep stopped at that point; "
+            "inspect deleted_session_ids for deletions already completed in that call. Use "
+            "dsh_delete_session for one explicitly chosen session."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "If true (default), report candidates without deleting; set false to delete.",
+                },
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional exact project directory path; restricts cleanup to that workspace.",
+                },
+                "confirmed_session_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "uniqueItems": True,
+                    "description": (
+                        "Required when dry_run=false. Session ids from a prior dry-run preview; only "
+                        "these ids are considered, intersected with sessions that are still eligible. "
+                        "Pass [] to confirm an empty cleanup that deletes nothing."
+                    ),
+                },
+            },
+            "allOf": [
+                {
+                    "if": {
+                        "properties": {"dry_run": {"const": False}},
+                        "required": ["dry_run"],
+                    },
+                    "then": {"required": ["confirmed_session_ids"]},
+                }
+            ],
             "additionalProperties": False,
         },
     },
@@ -1238,6 +1311,39 @@ def _call_dsh_delete_session(arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _error_result(error.code, error.message, config.token)
 
 
+def _call_dsh_cleanup_sessions(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    dry_run = arguments.get("dry_run", True)
+    if not isinstance(dry_run, bool):
+        raise RpcError(-32602, '"dry_run" must be a boolean')
+    workspace = _optional_nonempty_string(arguments, "workspace")
+    confirmed_ids: list[str] | None = None
+    if "confirmed_session_ids" in arguments:
+        raw_ids = arguments["confirmed_session_ids"]
+        if not isinstance(raw_ids, list):
+            raise RpcError(-32602, '"confirmed_session_ids" must be an array of session ids')
+        confirmed_ids = []
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise RpcError(-32602, '"confirmed_session_ids" must contain only non-empty strings')
+            if item not in confirmed_ids:
+                confirmed_ids.append(item)
+    config = load_bridge_config()
+    if dry_run is False and confirmed_ids is None:
+        return _error_result(
+            "INVALID_REQUEST",
+            '"confirmed_session_ids" is required when "dry_run" is false '
+            "(use [] to confirm an empty cleanup)",
+            config.token,
+        )
+    client = BridgeClient(config)
+    try:
+        return _success_result(
+            client.cleanup_sessions(dry_run, workspace, confirmed_ids), config.token
+        )
+    except BridgeRequestError as error:
+        return _error_result(error.code, error.message, config.token)
+
+
 CODEX_NO_BOUND_SESSION_MESSAGE = (
     "No session_id was supplied and no default Codex session is bound. "
     "Call codex_list_workspaces then codex_list_sessions, create or bind a session, and retry."
@@ -1431,6 +1537,11 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         if name == "dsh_delete_session":
             validated = _arguments_object(arguments, frozenset({"session_id"}))
             return _call_dsh_delete_session(validated)
+        if name == "dsh_cleanup_sessions":
+            validated = _arguments_object(
+                arguments, frozenset({"dry_run", "workspace", "confirmed_session_ids"})
+            )
+            return _call_dsh_cleanup_sessions(validated)
         if name == "dsh_send_task":
             validated = _arguments_object(arguments, frozenset({"session_id", "prompt", "wait", "timeout_sec"}))
             return _call_dsh_send_task(validated)
@@ -1470,6 +1581,12 @@ def _initialize(params: Any) -> dict[str, Any]:
             "When a model id exists under several providers, pass the provider returned by "
             "dsh_list_models. Delete sessions only after confirming they are no longer needed: "
             "dsh_delete_session requires an explicit session_id and refuses running or bound sessions. "
+            "For batch stale-session cleanup use dsh_cleanup_sessions: dry_run defaults to true and "
+            "only previews candidates; pass dry_run=false after confirming they are no longer needed. "
+            "confirmed_session_ids is required when dry_run=false: pass the confirmed ids from that "
+            "preview to limit deletion to those candidates, or [] to confirm an empty cleanup. "
+            "It only touches bridge-managed sessions that are idle, unbound and both beyond "
+            "keep_per_workspace and older than max_age_days. "
             "Codex CLI sessions use the symmetric codex_* tools (codex_health, codex_list_workspaces, "
             "codex_list_sessions, codex_list_models, codex_create_session, codex_get_binding, "
             "codex_bind_session, codex_set_session_model, codex_delete_session, codex_send_task, "

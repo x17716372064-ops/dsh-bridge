@@ -1,13 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import type { RemoteErrorCode } from '@deepseek-ai/dsh-typert-protocol/types';
-import type { BridgeBinding } from './config.js';
+import type { BridgeAutoCleanupPolicy, BridgeBinding } from './config.js';
 import { BridgeError } from './errors.js';
 import type {
   BridgeCreateSessionResult,
   BridgeDeleteSessionResult,
   BridgeSetSessionModelResult,
 } from './session-adapter.js';
+import type { BridgeCleanupResult } from './session-cleanup.js';
 import type { BridgeControl, BridgeUiState } from './ui-control.js';
 
 declare module '@deepseek-ai/dsh-typert-protocol/types' {
@@ -91,5 +92,15 @@ export class BridgeRemoteService extends TypertRemoteService {
   @Remote
   async deleteSession(value: unknown): Promise<BridgeDeleteSessionResult> {
     return await translate(() => this.control.deleteSession(value));
+  }
+
+  @Remote
+  async updateCleanupPolicy(value: unknown): Promise<BridgeAutoCleanupPolicy> {
+    return await translate(() => this.control.updateCleanupPolicy(value));
+  }
+
+  @Remote
+  async runCleanup(value: unknown): Promise<BridgeCleanupResult> {
+    return await translate(() => this.control.runCleanup(value));
   }
 }

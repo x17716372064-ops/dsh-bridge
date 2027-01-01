@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -245,6 +246,89 @@ class McpBridgeE2ETests(unittest.TestCase):
         self.assertIsInstance(text, str)
         return json.loads(text), text
 
+    def _add_cleanup_session(
+        self,
+        session_id: str,
+        workspace: str,
+        updated_at: int,
+        *,
+        managed: bool = True,
+        running: bool = False,
+        title: str | None = None,
+    ) -> None:
+        self.bridge.sessions[session_id] = {
+            "title": session_id if title is None else title,
+            "workspace": workspace,
+            "updated_at": updated_at,
+            "prompt": None,
+            "running": running,
+        }
+        if managed and session_id not in self.bridge.managed_session_ids:
+            self.bridge.managed_session_ids.append(session_id)
+
+    def _remember_cleanup_state(self) -> dict[str, Any]:
+        return {
+            "sessions": copy.deepcopy(self.bridge.sessions),
+            "managed_session_ids": list(self.bridge.managed_session_ids),
+            "policy": dict(self.bridge.policy),
+            "cleanup_now": self.bridge.cleanup_now,
+            "cleanup_delete_failures": dict(self.bridge.cleanup_delete_failures),
+            "binding": dict(self.bridge._binding),
+            "delete_unsupported": self.bridge.delete_unsupported,
+        }
+
+    def _restore_cleanup_state(self, state: dict[str, Any]) -> None:
+        self.bridge._binding = dict(state["binding"])
+        self.bridge.policy = dict(state["policy"])
+        self.bridge.cleanup_now = state["cleanup_now"]
+        self.bridge.cleanup_delete_failures = dict(state["cleanup_delete_failures"])
+        self.bridge.delete_unsupported = state["delete_unsupported"]
+        self.bridge.managed_session_ids = list(state["managed_session_ids"])
+        self.bridge.sessions.clear()
+        self.bridge.sessions.update(copy.deepcopy(state["sessions"]))
+
+    def _seed_cleanup_sessions(self, prefix: str, workspace: str, now: int) -> dict[str, str]:
+        day_ms = 86_400_000
+        ids = {
+            "keep_1": f"{prefix}-keep-1",
+            "keep_2": f"{prefix}-keep-2",
+            "keep_3": f"{prefix}-keep-3",
+            "recent_overflow": f"{prefix}-recent-overflow",
+            "old_1": f"{prefix}-old-1",
+            "old_2": f"{prefix}-old-2",
+            "bound": f"{prefix}-bound",
+            "running": f"{prefix}-running",
+            "unmanaged": f"{prefix}-unmanaged",
+        }
+        self._add_cleanup_session(ids["keep_1"], workspace, now - 1 * day_ms)
+        self._add_cleanup_session(ids["keep_2"], workspace, now - 2 * day_ms)
+        self._add_cleanup_session(ids["keep_3"], workspace, now - 3 * day_ms)
+        self._add_cleanup_session(ids["recent_overflow"], workspace, now - 6 * day_ms)
+        self._add_cleanup_session(
+            ids["old_1"], workspace, now - 8 * day_ms, title=f"{prefix} old one"
+        )
+        self._add_cleanup_session(ids["old_2"], workspace, now - 10 * day_ms)
+        self._add_cleanup_session(ids["bound"], workspace, now - 20 * day_ms)
+        self._add_cleanup_session(ids["running"], workspace, now - 30 * day_ms, running=True)
+        self._add_cleanup_session(
+            ids["unmanaged"], workspace, now - 30 * day_ms, managed=False
+        )
+        return ids
+
+    def _seed_stale_other_workspace(
+        self, prefix: str, workspace: str, now: int
+    ) -> list[str]:
+        day_ms = 86_400_000
+        ids: list[str] = []
+        for index in range(1, 4):
+            session_id = f"{prefix}-keep-{index}"
+            self._add_cleanup_session(session_id, workspace, now - index * day_ms)
+            ids.append(session_id)
+        stale_id = f"{prefix}-old"
+        self._add_cleanup_session(stale_id, workspace, now - 30 * day_ms)
+        ids.append(stale_id)
+        return ids
+
     def test_01_initialize_notifications_and_ping(self) -> None:
         response = self.mcp.request(
             "initialize",
@@ -286,6 +370,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_bind_session",
                 "dsh_set_session_model",
                 "dsh_delete_session",
+                "dsh_cleanup_sessions",
                 "dsh_send_task",
                 "dsh_wait_session",
                 "codex_health",
@@ -324,6 +409,28 @@ class McpBridgeE2ETests(unittest.TestCase):
             set(set_model_schema["properties"]),
             {"session_id", "model", "provider", "reasoning_effort"},
         )
+        cleanup_schema = next(
+            tool for tool in tools if tool["name"] == "dsh_cleanup_sessions"
+        )["inputSchema"]
+        self.assertNotIn("required", cleanup_schema)
+        self.assertEqual(
+            cleanup_schema["allOf"],
+            [
+                {
+                    "if": {
+                        "properties": {"dry_run": {"const": False}},
+                        "required": ["dry_run"],
+                    },
+                    "then": {"required": ["confirmed_session_ids"]},
+                }
+            ],
+        )
+        self.assertEqual(
+            set(cleanup_schema["properties"]),
+            {"dry_run", "workspace", "confirmed_session_ids"},
+        )
+        self.assertIs(cleanup_schema["properties"]["dry_run"]["default"], True)
+        self.assertEqual(cleanup_schema["properties"]["confirmed_session_ids"]["type"], "array")
         self.assertNotIn(self.token, json.dumps(tools, ensure_ascii=False))
 
     def test_03_health(self) -> None:
@@ -526,6 +633,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "dsh_bind_session",
                 "dsh_set_session_model",
                 "dsh_delete_session",
+                "dsh_cleanup_sessions",
                 "dsh_send_task",
                 "dsh_wait_session",
                 "codex_health",
@@ -1206,6 +1314,378 @@ class McpBridgeE2ETests(unittest.TestCase):
                 self.bridge.sessions.pop(session_id, None)
             if bound_session_id is not None:
                 self.bridge.sessions.pop(bound_session_id, None)
+
+    def test_28_cleanup_preview_uses_safe_defaults_and_reports_candidates(self) -> None:
+        now = 1_700_200_000_000
+        workspace = "C:/workspace/cleanup-preview"
+        other_workspace = "C:/workspace/cleanup-other"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.assertEqual(
+            self.bridge.policy,
+            {
+                "enabled": True,
+                "keep_per_workspace": 3,
+                "max_age_days": 7,
+                "interval_minutes": 60,
+            },
+        )
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-preview", workspace, now)
+        other_ids = self._seed_stale_other_workspace(
+            "cleanup-other-preview", other_workspace, now
+        )
+        self.bridge._binding = {
+            "default_workspace": workspace,
+            "default_session_id": ids["bound"],
+        }
+        sessions_before = set(self.bridge.sessions)
+
+        # No arguments: dry_run=true is the default and nothing is removed.
+        default_payload, default_text = self._tool_ok("dsh_cleanup_sessions")
+        self.assertIs(default_payload["dry_run"], True)
+        self.assertEqual(default_payload["deleted_session_ids"], [])
+        self.assertFalse(default_payload["unsupported"])
+        self.assertNotIn(self.token, default_text)
+        self.assertEqual(self.bridge.cleanup_calls[-1]["dry_run"], True)
+        self.assertIsNone(self.bridge.cleanup_calls[-1]["workspace"])
+        self.assertEqual(set(self.bridge.sessions), sessions_before)
+
+        payload, text = self._tool_ok(
+            "dsh_cleanup_sessions", {"workspace": workspace}
+        )
+        self.assertNotIn(self.token, text)
+        self.assertIs(payload["dry_run"], True)
+        self.assertIs(payload["skipped_disabled"], False)
+        self.assertEqual(
+            payload["policy"],
+            {
+                "enabled": True,
+                "keep_per_workspace": 3,
+                "max_age_days": 7,
+                "interval_minutes": 60,
+            },
+        )
+        self.assertEqual(
+            [candidate["session_id"] for candidate in payload["candidates"]],
+            [ids["old_1"], ids["old_2"]],
+        )
+        self.assertEqual(
+            payload["candidates"][0],
+            {
+                "session_id": ids["old_1"],
+                "title": "cleanup-preview old one",
+                "workspace": workspace,
+                "updated_at": now - 8 * 86_400_000,
+            },
+        )
+        self.assertEqual(
+            payload["skipped"],
+            [
+                {"session_id": ids["bound"], "reason": "bound"},
+                {"session_id": ids["running"], "reason": "busy"},
+            ],
+        )
+        self.assertEqual(payload["deleted_session_ids"], [])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["ran_at"], now)
+        for session_id in [*ids.values(), *other_ids]:
+            self.assertIn(session_id, self.bridge.sessions)
+        self.assertNotIn(ids["unmanaged"], self.bridge.managed_session_ids)
+        self.assertEqual(self.bridge.cleanup_calls[-1]["workspace"], workspace)
+        self.assertEqual(self.bridge.cleanup_calls[-1]["result"], payload)
+        cleanup_http_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "POST" and call["path"] == "/sessions/cleanup"
+        ]
+        self.assertEqual(
+            cleanup_http_calls[-1]["body"],
+            {"dry_run": True, "workspace": workspace},
+        )
+
+    def test_29_cleanup_actual_deletes_only_eligible_managed_sessions(self) -> None:
+        now = 1_700_300_000_000
+        workspace = "C:/workspace/cleanup-run"
+        other_workspace = "C:/workspace/cleanup-other-run"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-run", workspace, now)
+        other_ids = self._seed_stale_other_workspace(
+            "cleanup-other-run", other_workspace, now
+        )
+        self.bridge._binding = {
+            "default_workspace": workspace,
+            "default_session_id": ids["bound"],
+        }
+
+        payload, text = self._tool_ok(
+            "dsh_cleanup_sessions",
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], ids["old_2"]],
+            },
+        )
+        self.assertNotIn(self.token, text)
+        self.assertIs(payload["dry_run"], False)
+        self.assertEqual(
+            payload["candidates"],
+            [
+                {
+                    "session_id": ids["old_1"],
+                    "title": "cleanup-run old one",
+                    "workspace": workspace,
+                    "updated_at": now - 8 * 86_400_000,
+                },
+                {
+                    "session_id": ids["old_2"],
+                    "title": ids["old_2"],
+                    "workspace": workspace,
+                    "updated_at": now - 10 * 86_400_000,
+                },
+            ],
+        )
+        self.assertEqual(
+            payload["deleted_session_ids"], [ids["old_1"], ids["old_2"]]
+        )
+        for session_id in (ids["old_1"], ids["old_2"]):
+            self.assertNotIn(session_id, self.bridge.sessions)
+            self.assertNotIn(session_id, self.bridge.managed_session_ids)
+        for key in (
+            "keep_1",
+            "keep_2",
+            "keep_3",
+            "recent_overflow",
+            "bound",
+            "running",
+            "unmanaged",
+        ):
+            self.assertIn(ids[key], self.bridge.sessions, key)
+        for session_id in other_ids:
+            self.assertIn(session_id, self.bridge.sessions)
+        self.assertNotIn(ids["unmanaged"], self.bridge.managed_session_ids)
+        self.assertEqual(
+            payload["skipped"],
+            [
+                {"session_id": ids["bound"], "reason": "bound"},
+                {"session_id": ids["running"], "reason": "busy"},
+            ],
+        )
+        self.assertEqual(payload["errors"], [])
+        self.assertFalse(payload["unsupported"])
+        self.assertEqual(self.bridge.cleanup_calls[-1]["result"], payload)
+        self.assertEqual(self.bridge.cleanup_calls[-1]["workspace"], workspace)
+        self.assertEqual(self.bridge.cleanup_calls[-1]["dry_run"], False)
+        cleanup_http_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "POST" and call["path"] == "/sessions/cleanup"
+        ]
+        self.assertEqual(
+            cleanup_http_calls[-1]["body"],
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], ids["old_2"]],
+            },
+        )
+
+    def test_30_cleanup_unsupported_per_session_errors_and_disabled_policy(self) -> None:
+        now = 1_700_400_000_000
+        workspace = "C:/workspace/cleanup-unsupported"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-unsupported", workspace, now)
+        self.bridge._binding = {
+            "default_workspace": workspace,
+            "default_session_id": ids["bound"],
+        }
+        # Manual calls run with ignoreEnabled=true even when auto-cleanup is off.
+        self.bridge.policy["enabled"] = False
+        self.bridge.delete_unsupported = True
+
+        payload, text = self._tool_ok(
+            "dsh_cleanup_sessions",
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], ids["old_2"]],
+            },
+        )
+        self.assertNotIn(self.token, text)
+        self.assertIs(payload["dry_run"], False)
+        self.assertIs(payload["skipped_disabled"], False)
+        self.assertIs(payload["unsupported"], True)
+        self.assertEqual(payload["deleted_session_ids"], [])
+        self.assertEqual(
+            [candidate["session_id"] for candidate in payload["candidates"]],
+            [ids["old_1"], ids["old_2"]],
+        )
+        for key, value in ids.items():
+            self.assertIn(value, self.bridge.sessions, key)
+
+        self.bridge.delete_unsupported = False
+        self.bridge.cleanup_delete_failures[ids["old_1"]] = "simulated delete failure"
+        payload, _ = self._tool_ok(
+            "dsh_cleanup_sessions",
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], ids["old_2"]],
+            },
+        )
+        self.assertEqual(payload["deleted_session_ids"], [ids["old_2"]])
+        self.assertEqual(
+            payload["errors"],
+            [{"session_id": ids["old_1"], "error": "simulated delete failure"}],
+        )
+        self.assertFalse(payload["unsupported"])
+        self.assertIn(ids["old_1"], self.bridge.sessions)
+        self.assertIn(ids["old_1"], self.bridge.managed_session_ids)
+        self.assertNotIn(ids["old_2"], self.bridge.sessions)
+
+    def test_31_cleanup_old_protocol_exposes_and_calls_prefixed_tool(self) -> None:
+        now = 1_700_500_000_000
+        workspace = "C:/workspace/cleanup-old-protocol"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-old-protocol", workspace, now)
+        self.bridge._binding = {
+            "default_workspace": workspace,
+            "default_session_id": ids["bound"],
+        }
+
+        old = McpSession(self.config_path)
+        try:
+            init = old.request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "dsh-bridge-tests", "version": "0.4.1"},
+                },
+            )
+            self.assertNotIn("error", init)
+            self.assertEqual(init["result"]["protocolVersion"], "2024-11-05")
+            old.notify("notifications/initialized", {})
+            tools = old.request("tools/list", {})
+            names = [tool["name"] for tool in tools["result"]["tools"]]
+            self.assertIn("dsh_cleanup_sessions", names)
+            # The dsh_ prefix is the tool namespace; no unprefixed alias is exposed.
+            self.assertNotIn("cleanup_sessions", names)
+            response = old.call_tool("dsh_cleanup_sessions", {"workspace": workspace})
+            self.assertNotIn("error", response)
+            result = response["result"]
+            self.assertFalse(result.get("isError", False))
+            self.assertNotIn(self.token, result["content"][0]["text"])
+            payload = json.loads(result["content"][0]["text"])
+            self.assertIs(payload["dry_run"], True)
+            self.assertEqual(payload["deleted_session_ids"], [])
+            self.assertEqual(
+                [candidate["session_id"] for candidate in payload["candidates"]],
+                [ids["old_1"], ids["old_2"]],
+            )
+            for session_id in ids.values():
+                self.assertIn(session_id, self.bridge.sessions)
+        finally:
+            old.close()
+
+    def test_32_cleanup_confirmation_limits_actual_deletion_to_confirmed_ids(self) -> None:
+        now = 1_700_600_000_000
+        workspace = "C:/workspace/cleanup-confirmed"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-confirmed", workspace, now)
+        self.bridge._binding = {
+            "default_workspace": workspace,
+            "default_session_id": ids["bound"],
+        }
+
+        preview, _ = self._tool_ok("dsh_cleanup_sessions", {"workspace": workspace})
+        self.assertEqual(
+            [candidate["session_id"] for candidate in preview["candidates"]],
+            [ids["old_1"], ids["old_2"]],
+        )
+        self.assertEqual(self.bridge.cleanup_calls[-1]["dry_run"], True)
+        self.assertIsNone(self.bridge.cleanup_calls[-1]["confirmed_session_ids"])
+
+        # Deleting only the first previewed candidate must never touch the second
+        # candidate, even though it is still eligible. Unknown confirmed ids are ignored.
+        payload, text = self._tool_ok(
+            "dsh_cleanup_sessions",
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], "not-a-managed-session"],
+            },
+        )
+        self.assertNotIn(self.token, text)
+        self.assertEqual(
+            [candidate["session_id"] for candidate in payload["candidates"]],
+            [ids["old_1"], ids["old_2"]],
+        )
+        self.assertEqual(payload["deleted_session_ids"], [ids["old_1"]])
+        self.assertNotIn(ids["old_1"], self.bridge.sessions)
+        self.assertIn(ids["old_2"], self.bridge.sessions)
+        self.assertIn(ids["old_2"], self.bridge.managed_session_ids)
+        self.assertNotIn(ids["old_1"], self.bridge.managed_session_ids)
+        for key in ("keep_1", "keep_2", "keep_3", "recent_overflow", "bound", "running", "unmanaged"):
+            self.assertIn(ids[key], self.bridge.sessions, key)
+        self.assertEqual(
+            self.bridge.cleanup_calls[-1]["confirmed_session_ids"],
+            [ids["old_1"], "not-a-managed-session"],
+        )
+        cleanup_http_calls = [
+            call
+            for call in self.bridge.calls
+            if call["method"] == "POST" and call["path"] == "/sessions/cleanup"
+        ]
+        self.assertEqual(
+            cleanup_http_calls[-1]["body"],
+            {
+                "dry_run": False,
+                "workspace": workspace,
+                "confirmed_session_ids": [ids["old_1"], "not-a-managed-session"],
+            },
+        )
+
+        # An empty confirmation list is a valid explicit choice and deletes nothing.
+        empty_payload, _ = self._tool_ok(
+            "dsh_cleanup_sessions",
+            {"dry_run": False, "workspace": workspace, "confirmed_session_ids": []},
+        )
+        self.assertEqual(empty_payload["deleted_session_ids"], [])
+        self.assertEqual(
+            [candidate["session_id"] for candidate in empty_payload["candidates"]],
+            [ids["old_2"]],
+        )
+        self.assertIn(ids["old_2"], self.bridge.sessions)
+
+    def test_33_cleanup_manual_dry_run_false_requires_confirmed_session_ids(self) -> None:
+        now = 1_700_700_000_000
+        workspace = "C:/workspace/cleanup-requires-confirmation"
+        state = self._remember_cleanup_state()
+        self.addCleanup(self._restore_cleanup_state, state)
+        self.bridge.cleanup_now = now
+        ids = self._seed_cleanup_sessions("cleanup-requires-confirmation", workspace, now)
+        cleanup_calls_before = len(self.bridge.cleanup_calls)
+        http_calls_before = len(self.bridge.calls)
+
+        payload, text = self._tool_error(
+            "dsh_cleanup_sessions", {"dry_run": False, "workspace": workspace}
+        )
+        self.assertNotIn(self.token, text)
+        self.assertEqual(payload["error"], "INVALID_REQUEST")
+        self.assertIn("confirmed_session_ids", payload["message"])
+        self.assertEqual(len(self.bridge.cleanup_calls), cleanup_calls_before)
+        self.assertEqual(len(self.bridge.calls), http_calls_before)
+        for session_id in ids.values():
+            self.assertIn(session_id, self.bridge.sessions)
 
 
 class McpCodexE2ETests(unittest.TestCase):
