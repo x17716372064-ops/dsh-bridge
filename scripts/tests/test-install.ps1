@@ -309,7 +309,7 @@ function Test-InstallIdempotentAndUninstall {
     Assert-Equal './client/index.js' ([string]$installedManifest.exports.PSObject.Properties['./client'].Value) 'installed package manifest should expose the client artifact'
     Assert-Equal 'web' ([string]$installedManifest.dsh.client.platform) 'installed package manifest should declare the web client'
     Assert-True (@($installedManifest.files) -contains 'client') 'installed package manifest should include the client directory in its files'
-    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md')) {
+    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
     }
 
@@ -395,8 +395,11 @@ function Test-HotUpdateInPlace {
         foreach ($relative in @('package.json', 'lib\index.js', 'client\index.js', 'locale\zh.json')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "hot update should install DSH payload $relative"
         }
-        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'skills\dsh-bridge\references\model-profiles.md')) {
+        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "hot update should install Antigravity payload $relative"
+        }
+        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) {
+            Assert-Equal (Get-FileHash -LiteralPath (Join-Path $RepoRoot "packages\antigravity-plugin-dsh-bridge\$relative") -Algorithm SHA256).Hash (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget $relative) -Algorithm SHA256).Hash "hot update should sync $relative byte-for-byte"
         }
         $sourceCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge\server\codex_bridge.py') -Algorithm SHA256).Hash
         $installedCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget 'server\codex_bridge.py') -Algorithm SHA256).Hash
@@ -415,6 +418,8 @@ function Test-HotUpdateInPlace {
         Assert-Equal 0 $second.ExitCode "repeated hot update should succeed while the directory is locked. Output:`n$($second.Output)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'stale-again.txt'))) 'repeated hot update should remove newly stale DSH files'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'stale-again.txt'))) 'repeated hot update should remove newly stale Antigravity files'
+        $latestBackup = @(Get-ChildItem -LiteralPath (Join-Path $fixture.DshHome 'backups\dsh-bridge') -Directory | Sort-Object Name)[-1]
+        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) { Assert-True (Test-Path -LiteralPath (Join-Path $latestBackup.FullName "antigravity-plugin-dsh-bridge\$relative") -PathType Leaf) "backup should include Antigravity payload $relative" }
     } finally {
         Stop-DirectoryLock $lock
     }
@@ -431,6 +436,12 @@ function Test-HotUpdateRollbackInPlace {
     $credentialsBefore = [System.IO.File]::ReadAllText($fixture.CredentialsPath)
     $dshBefore = Read-Json (Join-Path $fixture.Target 'package.json')
     $agyBefore = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
+    $previousFiles = @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\repo-hygiene.md',
+        'skills\dsh-bridge\references\task-and-code-quality.md') | ForEach-Object { Join-Path $fixture.AgyTarget $_ }
+    foreach ($previousFile in $previousFiles) {
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $previousFile) -Force
+        Write-Utf8NoBom -Path $previousFile -Text "previous payload`n"
+    }
 
     $result = Invoke-Install $fixture
     Assert-True ($result.ExitCode -ne 0) 'install should fail when a payload file collides with a directory'
@@ -443,6 +454,8 @@ function Test-HotUpdateRollbackInPlace {
     Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target 'old-marker.txt') -PathType Leaf) 'rollback should restore stale DSH files from backup'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'client'))) 'rollback should remove DSH files added by the failed update'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'server'))) 'rollback should remove Antigravity files added by the failed update'
+    foreach ($previousFile in $previousFiles) { Assert-Equal "previous payload`n" ([System.IO.File]::ReadAllText($previousFile)) "rollback should restore previous payload $previousFile" }
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'skills\dsh-bridge\SKILL.md'))) 'rollback should remove newly added Antigravity skill files'
     $dshAfter = Read-Json (Join-Path $fixture.Target 'package.json')
     $agyAfter = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
     Assert-Equal ([string]$dshBefore.version) ([string]$dshAfter.version) 'rollback should restore the previous DSH package manifest'

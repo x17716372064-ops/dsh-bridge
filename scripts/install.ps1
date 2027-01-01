@@ -124,6 +124,9 @@ function Copy-AgyPayload {
     Copy-Item -LiteralPath (Join-Path $AgySource 'plugin.json') -Destination (Join-Path $Destination 'plugin.json') -Force
     Copy-Item -LiteralPath (Join-Path $AgySource 'mcp_config.json') -Destination (Join-Path $Destination 'mcp_config.json') -Force
     Copy-Item -LiteralPath (Join-Path $AgySource 'skills') -Destination (Join-Path $Destination 'skills') -Recurse -Force
+    if (Test-Path -LiteralPath (Join-Path $AgySource 'rules') -PathType Container) {
+        Copy-Item -LiteralPath (Join-Path $AgySource 'rules') -Destination (Join-Path $Destination 'rules') -Recurse -Force
+    }
     $serverTarget = Join-Path $Destination 'server'
     New-Item -ItemType Directory -Path $serverTarget | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $AgySource 'server') -Filter '*.py' -File | ForEach-Object {
@@ -202,6 +205,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'server\mcp_server.py') -
 }
 if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'skills\dsh-bridge\references\model-profiles.md') -PathType Leaf)) {
     Fail 'Antigravity skill reference payload is missing: skills/dsh-bridge/references/model-profiles.md'
+}
+foreach ($requiredAgyPayload in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $AgySource $requiredAgyPayload) -PathType Leaf)) {
+        Fail "Antigravity plugin source is missing required payload: $requiredAgyPayload"
+    }
 }
 
 if (-not $SkipBuild) {

@@ -11,8 +11,11 @@ Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio 
 | `server/mcp_server.py` | 纯 Python 标准库 MCP Server（零第三方依赖，工具调用并发执行，stdout 写入加锁） |
 | `server/wait_cli.py` | 纯 Python 标准库后台等待 CLI：按 ≤120 秒分段循环等待，单段 `BRIDGE_TIMEOUT` 会在总预算内核对会话后自动续等，直到完成/人工输入/总预算耗尽，只输出脱敏 JSON 摘要 |
 | `skills/dsh-bridge/SKILL.md` | 协同工作流、红队审查与自动返修上限（2 次） |
+| `rules/dsh-bridge-commander.md` | 总指挥官常驻规则（YAML 含 `trigger: always_on`，≤60 行）：触发即读 SKILL、三权分立、≤400 行拆棒硬门禁、`idle` 才发/切/删、不伪造完成与 Token 红线 |
 | `skills/dsh-bridge/references/model-profiles.md` | 按需读取的九大厂商模型档案：逐型号推理档位、T1/T2/T3 任务选档、缓存防击穿与审查加成 |
-| `tests/` | 单元测试、基于本地 Mock Bridge 的 MCP 端到端测试与 `wait_cli` 分段/超时容错测试 |
+| `skills/dsh-bridge/references/task-and-code-quality.md` | 按需读取的任务与代码质量手册：拆棒决策表与三段拆法、发单前三项必填契约、反 AI 测试剧场清单、深模块标尺与长会话退化交接模板 |
+| `skills/dsh-bridge/references/repo-hygiene.md` | 按需读取的目录整洁规范：目录分层、`AGENTS.md`/`.editorconfig`/`.gitattributes`/`.gitignore` 模板、临时文件零污染与单一事实源检查清单 |
+| `tests/` | 单元测试、基于本地 Mock Bridge 的 MCP 端到端测试、`wait_cli` 分段/超时容错测试与插件规则自检（`test_plugin_rules.py`：常驻规则行数/触发条件、手册引用不断链、凭据不回显） |
 
 ## MCP 工具
 
@@ -56,7 +59,7 @@ MCP Server 与 `wait_cli.py` 自动读取 `~/.dsh/commander-bridge.json`，或�
 ## 测试与校验
 
 ```powershell
-python -m unittest discover -s tests -v   # 56 个测试（含模型工具、provider 消歧、会话安全删除、子进程 MCP 端到端回环、并发与 wait_cli 分段/超时容错）
+python -m unittest discover -s tests -v   # 含模型工具、provider 消歧、会话安全删除、子进程 MCP 端到端回环、并发、wait_cli 分段/超时容错与插件规则自检
 agy plugin validate .                      # 可选：清单校验
 ```
 

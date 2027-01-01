@@ -1,0 +1,451 @@
+"""Static self-checks that keep the commander rule, manuals and references healthy.
+
+Only reads plugin text files; does not execute any bridge logic or modify real files.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+import tempfile
+import unittest
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+RULE_FILE = PLUGIN_ROOT / "rules" / "dsh-bridge-commander.md"
+SKILL_FILE = PLUGIN_ROOT / "skills" / "dsh-bridge" / "SKILL.md"
+MODEL_PROFILES_FILE = PLUGIN_ROOT / "skills" / "dsh-bridge" / "references" / "model-profiles.md"
+MANIFEST_FILE = PLUGIN_ROOT / "plugin.json"
+REFERENCES_DIR = PLUGIN_ROOT / "skills" / "dsh-bridge" / "references"
+
+RULE_MAX_LINES = 60
+MANUAL_MAX_LINES = {"task-and-code-quality.md": 120, "repo-hygiene.md": 120}
+
+# Markdown inline link or HTML src/href that points to a local references/*.md file.
+_REFERENCE_LINK = re.compile(
+    r"""(?:\]\(\s*<?|\b(?:src|href)\s*=\s*["'])((?:\./)*references/[^)\s"'<>]+\.md)\b"""
+)
+
+# Private relay / third-party proxy channel prefixes that must never be baked into rules or manuals.
+# Samples are assembled at runtime so this test file itself stays free of the literal tokens.
+_PRIVATE_RELAY_PREFIXES = tuple(
+    "".join(parts)
+    for parts in (
+        ("ccs", "-", "coco"),
+        ("ccs", "_", "coco"),
+        ("relay", "-", "private"),
+    )
+)
+_FORBIDDEN_ROUTE_FILES = (RULE_FILE, MODEL_PROFILES_FILE, SKILL_FILE)
+
+# Secret detectors: (rule name, compiled pattern). Patterns never capture group 0 into output.
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sk-style-api-key", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")),
+    ("bearer-token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("api-key-assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password)\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{16,}")),
+)
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def parse_frontmatter(text: str) -> dict[str, str] | None:
+    """Parse a tiny YAML frontmatter subset; return None when the block is absent or malformed."""
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for end in range(1, len(lines)):
+        if lines[end].strip() == "---":
+            break
+    else:
+        return None
+    fields: dict[str, str] = {}
+    for raw in lines[1:end]:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            return None
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if not key or key in fields:
+            return None
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        fields[key] = value
+    return fields
+
+
+def validate_rule_text(text: str, max_lines: int = RULE_MAX_LINES) -> list[str]:
+    """Return human-readable problems for a commander rule text (empty list = valid)."""
+    problems: list[str] = []
+    fields = parse_frontmatter(text)
+    if fields is None:
+        problems.append("规则 frontmatter 缺失或格式非法")
+    elif fields.get("trigger") != "always_on":
+        problems.append("规则缺少合法 frontmatter 中的 `trigger: always_on`")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.splitlines()
+    line_count = len(lines)
+    if line_count > max_lines:
+        problems.append(f"规则行数 {line_count} 超过上限 {max_lines}")
+    body = normalized.split("---", 2)[-1] if fields is not None else normalized
+    if fields is not None and not body.strip():
+        problems.append("规则正文为空")
+    return problems
+
+
+def find_reference_links(text: str) -> list[str]:
+    """Extract referenced `references/*.md` paths from a markdown document, in order, deduplicated."""
+    seen: list[str] = []
+    for match in _REFERENCE_LINK.finditer(text):
+        target = match.group(1)
+        while target.startswith("./"):
+            target = target[2:]
+        if target not in seen:
+            seen.append(target)
+    return seen
+
+
+def check_reference_links(skill_text: str, skill_dir: Path) -> list[str]:
+    """Return broken link targets under `skill_dir`; empty list means every reference exists."""
+    broken: list[str] = []
+    for target in find_reference_links(skill_text):
+        if not (skill_dir / target).is_file():
+            broken.append(target)
+    return broken
+
+
+def find_private_relay_prefixes(text: str) -> list[str]:
+    """Return forbidden private relay prefixes present in ``text`` (empty list = neutral)."""
+    lowered = text.lower()
+    return [prefix for prefix in _PRIVATE_RELAY_PREFIXES if prefix in lowered]
+
+
+def extract_risk_matrix(text: str) -> dict[str, str]:
+    """Return the R0–R3 routing rows as ``{tier: row}`` from the markdown matrix."""
+    rows: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.match(r"^\|\s*\*\*(R[0-3])\b", line)
+        if match:
+            rows[match.group(1)] = line
+    return rows
+
+
+def scan_sensitive(text: str, label: str) -> list[str]:
+    """Return findings as ``label:line:rule`` only; matched secret text is never included."""
+    findings: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for rule_name, pattern in _SECRET_PATTERNS:
+            if pattern.search(line):
+                findings.append(f"{label}:{lineno}:{rule_name}")
+    return findings
+
+
+class TestCommanderRule(unittest.TestCase):
+    def test_rule_file_exists_and_is_utf8_readable(self) -> None:
+        self.assertTrue(RULE_FILE.is_file(), f"缺少常驻规则文件: {RULE_FILE}")
+        text = _read_text(RULE_FILE)
+        self.assertTrue(text.strip(), "常驻规则不能为空")
+
+    def test_rule_frontmatter_has_trigger_always_on(self) -> None:
+        fields = parse_frontmatter(_read_text(RULE_FILE))
+        self.assertIsNotNone(fields, "规则 frontmatter 缺失或格式非法")
+        assert fields is not None
+        self.assertEqual(fields.get("trigger"), "always_on")
+        self.assertTrue(fields.get("name"), "frontmatter 缺少 name")
+        self.assertTrue(fields.get("description"), "frontmatter 缺少 description")
+
+    def test_rule_line_count_within_limit(self) -> None:
+        text = _read_text(RULE_FILE)
+        line_count = len(text.splitlines())
+        self.assertLessEqual(line_count, RULE_MAX_LINES, f"常驻规则须 ≤{RULE_MAX_LINES} 行，实际 {line_count} 行")
+
+    def test_rule_covers_mandatory_topics(self) -> None:
+        text = _read_text(RULE_FILE)
+        required = [
+            "skills/dsh-bridge/SKILL.md",
+            "三权分立",
+            "Codex 只读红队",
+            "默认 FAIL",
+            "400 行",
+            "交接",
+            "bind=false",
+            "idle",
+            "T1/T2/T3",
+            "provider",
+            "不伪造完成",
+            "Token",
+            "2 次",
+            "不变量与竞态窗口",
+            "宿主/外部边界与降级",
+            "必测反向用例（≥3 条）",
+            "目录卫生",
+        ]
+        for needle in required:
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"常驻规则缺少必备主题: {needle}")
+
+    def test_rule_validator_accepts_real_rule(self) -> None:
+        self.assertEqual(validate_rule_text(_read_text(RULE_FILE)), [])
+
+    def test_rule_covers_double_token_saving_and_tiered_review(self) -> None:
+        text = _read_text(RULE_FILE)
+        for needle in (
+            "省总指挥官 Token",
+            "禁止因列表首位或 `is_default: true` 默认选旗舰层",
+            "diff --stat",
+            "裁决摘要",
+            "CODEX_NOT_FOUND",
+            "禁止因列表首位或 `is_default: true` 默认选旗舰层",
+            "R0 低风险",
+            "R1 常规切片",
+            "R2 中高风险",
+            "R3 极高风险",
+            "轻审/快审层",
+            "常规均衡层",
+            "旗舰重审层",
+            "首次失败才升 `xhigh`",
+            "resume",
+            "codex_list_models",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"常驻规则缺少双省 Token/分层路由要点: {needle}")
+        self.assertLessEqual(len(text.splitlines()), 25, "常驻规则应保持 ≤25 行")
+        self.assertLessEqual(len(text.splitlines()), RULE_MAX_LINES)
+
+
+class TestRuleValidatorNegative(unittest.TestCase):
+    """Reverse cases: the validator must reject bad rule text without touching the real file."""
+
+    def _write_temp(self, content: str) -> Path:
+        handle = tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False, newline="\n")
+        with handle:
+            handle.write(content)
+        path = Path(handle.name)
+        self.addCleanup(path.unlink, missing_ok=True)
+        return path
+
+    def test_rejects_missing_trigger(self) -> None:
+        text = "---\nname: bad\ndescription: no trigger\n---\n\n# 规则\n"
+        path = self._write_temp(text)
+        problems = validate_rule_text(_read_text(path))
+        self.assertTrue(any("trigger: always_on" in item for item in problems), problems)
+
+    def test_rejects_wrong_trigger_value(self) -> None:
+        text = "---\nname: bad\ntrigger: on_demand\n---\n\n# 规则\n"
+        self.assertTrue(any("trigger: always_on" in item for item in validate_rule_text(text)))
+
+    def test_rejects_missing_frontmatter(self) -> None:
+        text = "# 没有 frontmatter 的规则\n"
+        problems = validate_rule_text(text)
+        self.assertTrue(any("frontmatter" in item for item in problems), problems)
+
+    def test_rejects_over_line_limit(self) -> None:
+        text = "---\nname: long\ntrigger: always_on\n---\n" + "\n".join(f"- 条目 {i}" for i in range(1, 61)) + "\n"
+        self.assertEqual(len(text.splitlines()), 64)
+        problems = validate_rule_text(text)
+        self.assertTrue(any("超过上限" in item for item in problems), problems)
+        # 上限按参数生效：刚好达到上限边界应通过，+1 行被拒绝。
+        exact = "---\nname: edge\ntrigger: always_on\n---\n# 规则\n" + "\n".join(f"- 条目 {i}" for i in range(1, 56)) + "\n"
+        self.assertEqual(len(exact.splitlines()), 60)
+        self.assertEqual(validate_rule_text(exact), [])
+        self.assertTrue(any("超过上限" in item for item in validate_rule_text(exact + "多出的一行\n")))
+        self.assertTrue(any("超过上限" in item for item in validate_rule_text(exact, max_lines=59)))
+
+    def test_rejects_empty_body(self) -> None:
+        problems = validate_rule_text("---\nname: x\ntrigger: always_on\n---\n")
+        self.assertIn("规则正文为空", problems)
+
+    def test_rejects_unclosed_frontmatter(self) -> None:
+        problems = validate_rule_text("---\nname: x\ntrigger: always_on\n# 没闭合\n")
+        self.assertTrue(any("frontmatter" in item for item in problems), problems)
+
+
+class TestReferencesWiring(unittest.TestCase):
+    def test_skill_references_exist(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        links = find_reference_links(skill_text)
+        self.assertEqual(check_reference_links(skill_text, SKILL_FILE.parent), [])
+        for expected in (
+            "references/model-profiles.md",
+            "references/task-and-code-quality.md",
+            "references/repo-hygiene.md",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, links)
+
+    def test_checker_detects_missing_reference(self) -> None:
+        skill_text = "见 [`missing`](references/missing.md) 与 [`ok`](references/model-profiles.md)。\n"
+        broken = check_reference_links(skill_text, SKILL_FILE.parent)
+        self.assertEqual(broken, ["references/missing.md"])
+        self.assertNotIn("references/model-profiles.md", broken)
+
+    def test_rule_references_exist_from_plugin_root(self) -> None:
+        rule_text = _read_text(RULE_FILE)
+        for rel in re.findall(r"`(skills/dsh-bridge/(?:SKILL|references/[a-z-]+)\.md)`", rule_text):
+            with self.subTest(rel=rel):
+                self.assertTrue((PLUGIN_ROOT / rel).is_file(), f"规则引用了不存在的路径: {rel}")
+
+    def test_new_manuals_within_line_budget(self) -> None:
+        for name, limit in MANUAL_MAX_LINES.items():
+            with self.subTest(name=name):
+                path = REFERENCES_DIR / name
+                self.assertTrue(path.is_file(), f"缺少手册: {path}")
+                line_count = len(_read_text(path).splitlines())
+                self.assertGreater(line_count, 0)
+                self.assertLessEqual(line_count, limit)
+
+    def test_skill_wiring_contains_required_anchors(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        for needle in (
+            "references/task-and-code-quality.md",
+            "references/repo-hygiene.md",
+            "长会话退化交接",
+            "≤400 行拆棒硬门禁",
+            "hygiene_check.py",
+            "[不变量与竞态窗口]",
+            "[宿主/外部边界与降级]",
+            "[必测反向用例（≥3 条）]",
+            "R0–R3",
+            "is_default: true",
+            "省总指挥官 Token",
+            "resume",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, skill_text)
+
+    def test_skill_hygiene_check_is_formal_not_transitional(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        for phrase in ("第二棒落地后", "脚本尚不存在时跳过", "卫生检查未启用"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, skill_text, "SKILL.md 仍保留过渡说法")
+        self.assertIn('python "<PLUGIN_ROOT>/server/hygiene_check.py" --repo "<PROJECT_ROOT>"', skill_text)
+
+    def test_model_profiles_has_r0_r3_matrix(self) -> None:
+        text = _read_text(MODEL_PROFILES_FILE)
+        rows = extract_risk_matrix(text)
+        self.assertEqual(set(rows), {"R0", "R1", "R2", "R3"}, "缺少 R0–R3 路由矩阵行")
+        for tier in ("R0", "R1", "R2", "R3"):
+            self.assertRegex(rows[tier], rf"^\|\s*\*\*{tier} [^|]+\|", f"{tier} 行缺少语义标签")
+        expected = {
+            "R0": ("≤30 行", "`low`"),
+            "R1": ("≤400 行", "`medium`"),
+            "R2": ("`high`", "外部 API 适配", "原子写", "定时任务"),
+            "R3": ("`high`", "`xhigh`", "首次失败才升", "硬门槛"),
+        }
+        labels = {
+            "R0": "低风险",
+            "R1": "常规切片",
+            "R2": "中高风险",
+            "R3": "极高风险",
+        }
+        for tier, needles in expected.items():
+            with self.subTest(tier=tier):
+                self.assertIn(labels[tier], rows[tier])
+                for needle in needles:
+                    self.assertIn(needle, rows[tier], f"{tier} 路由行缺少: {needle}")
+        for needle in ("省总指挥官 Token", "严禁因列表首位或 `is_default: true` 默认选用旗舰层", "CODEX_NOT_FOUND", "相邻可用层", "标准/低成本渠道", "resume"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"模型手册缺少双省 Token/降级要点: {needle}")
+
+    def test_model_profiles_has_four_hard_gates_for_flagship(self) -> None:
+        text = _read_text(MODEL_PROFILES_FILE)
+        gates_block = text.split("**4 条旗舰层硬门槛", 1)
+        self.assertEqual(len(gates_block), 2, "缺少旗舰层硬门槛小节")
+        body = gates_block[1].split("**选型与降级", 1)[0]
+        gates = [
+            line for line in body.splitlines() if re.match(r"^\d+\.\s+\*\*", line)
+        ]
+        self.assertEqual(len(gates), 4, f"旗舰层硬门槛应恰为 4 条，实际 {len(gates)} 条")
+        gate_needles = (
+            ("不可逆删除", "资金", "安全", "权限", "生产迁移"),
+            ("常规均衡层 `high` 审后仍有争议", "返修 1 次仍未收敛"),
+            ("跨子系统深层不变量证明",),
+            ("人类", "明确"),
+        )
+        for index, (gate, needles) in enumerate(zip(gates, gate_needles), start=1):
+            for needle in needles:
+                with self.subTest(gate=index, needle=needle):
+                    self.assertIn(needle, gate, f"旗舰层第 {index} 条硬门槛缺少关键语义: {needle}")
+
+
+class TestChannelNeutrality(unittest.TestCase):
+    """Reverse cases: routing rules must stay neutral across users, machines and live catalogs."""
+
+    def test_detector_catches_assembled_sample(self) -> None:
+        sample = "默认 " + _PRIVATE_RELAY_PREFIXES[0] + "/gpt-x 作为审查模型\n"
+        self.assertEqual(find_private_relay_prefixes(sample), [_PRIVATE_RELAY_PREFIXES[0]])
+
+    def test_rule_and_manuals_have_no_private_relay_prefix(self) -> None:
+        for path in _FORBIDDEN_ROUTE_FILES:
+            with self.subTest(path=path.name):
+                self.assertTrue(path.is_file(), f"缺少文件: {path}")
+                self.assertEqual(
+                    find_private_relay_prefixes(_read_text(path)),
+                    [],
+                    f"{path.name} 不得包含私有中转渠道前缀",
+                )
+
+    def test_test_file_itself_stays_literal_free(self) -> None:
+        # 反向夹具在运行时拼接，源码里不应出现字面前缀。
+        self.assertEqual(find_private_relay_prefixes(Path(__file__).read_text(encoding="utf-8")), [])
+
+
+class TestSensitivePatterns(unittest.TestCase):
+    # 测试样本在运行时拼接，避免测试文件自身命中凭据模式。
+    FAKE_SK = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    FAKE_BEARER = "Bearer " + "eyJhbGciOiJIUzI1NiJ9." + "c2lnbmF0dXJl"
+
+    def test_real_rule_and_manuals_have_no_credentials(self) -> None:
+        targets = [RULE_FILE, REFERENCES_DIR / "task-and-code-quality.md", REFERENCES_DIR / "repo-hygiene.md"]
+        for path in targets:
+            with self.subTest(path=path.name):
+                self.assertEqual(scan_sensitive(_read_text(path), path.name), [])
+
+    def test_detects_sk_style_key(self) -> None:
+        text = "第一行\napi = \"" + self.FAKE_SK + "\"\n"
+        self.assertEqual(scan_sensitive(text, "sample.md"), ["sample.md:2:sk-style-api-key"])
+
+    def test_detects_bearer_token(self) -> None:
+        text = "Authorization: " + self.FAKE_BEARER + "\n"
+        self.assertEqual(scan_sensitive(text, "sample.md"), ["sample.md:1:bearer-token"])
+
+    def test_findings_report_location_and_rule_only_not_value(self) -> None:
+        text = "正常文本\n" + self.FAKE_SK + "\n" + "Authorization: " + self.FAKE_BEARER + "\n"
+        findings = scan_sensitive(text, "docs/leak.md")
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(
+            findings,
+            ["docs/leak.md:2:sk-style-api-key", "docs/leak.md:3:bearer-token"],
+        )
+        joined = "\n".join(findings)
+        secret_fragments = [self.FAKE_SK, self.FAKE_SK[3:], self.FAKE_BEARER.split(" ", 1)[1], "c2lnbmF0dXJl"]
+        for fragment in secret_fragments:
+            with self.subTest(fragment=fragment[:6]):
+                self.assertNotIn(fragment, joined)
+        for finding in findings:
+            with self.subTest(finding=finding):
+                self.assertRegex(finding, r"^[^:]+:\d+:[a-z0-9-]+$")
+
+    def test_plain_prose_is_not_flagged(self) -> None:
+        text = "绝不输出 Token；Authorization: Bearer <token> 仅为占位符。\n"
+        self.assertEqual(scan_sensitive(text, "sample.md"), [])
+
+
+class TestPluginManifest(unittest.TestCase):
+    def test_plugin_json_parses_and_has_required_fields(self) -> None:
+        data = json.loads(_read_text(MANIFEST_FILE))
+        self.assertIsInstance(data, dict)
+        for field in ("name", "version", "description"):
+            with self.subTest(field=field):
+                self.assertIn(field, data)
+                self.assertIsInstance(data[field], str)
+                self.assertTrue(data[field].strip())
+        self.assertEqual(data["name"], "dsh-bridge")
+
+
+if __name__ == "__main__":
+    unittest.main()

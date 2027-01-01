@@ -227,6 +227,7 @@ copy_agy_payload() {
     cp "$AGY_SOURCE/plugin.json" "$dest/plugin.json"
     cp "$AGY_SOURCE/mcp_config.json" "$dest/mcp_config.json"
     cp -R "$AGY_SOURCE/skills" "$dest/skills"
+    if [ -d "$AGY_SOURCE/rules" ]; then cp -R "$AGY_SOURCE/rules" "$dest/rules"; fi
     mkdir -p "$dest/server"
     for file in "$AGY_SOURCE"/server/*.py; do
         if [ -f "$file" ]; then cp "$file" "$dest/server/"; fi
@@ -241,6 +242,9 @@ for required in cordis.patch.yml client/index.js locale/en.json locale/zh.json a
 done
 [ -f "$AGY_SOURCE/server/mcp_server.py" ] || die "Antigravity plugin source not found: $AGY_SOURCE"
 [ -f "$AGY_SOURCE/skills/dsh-bridge/references/model-profiles.md" ] || die "Antigravity skill reference payload is missing: skills/dsh-bridge/references/model-profiles.md"
+for required in rules/dsh-bridge-commander.md skills/dsh-bridge/references/task-and-code-quality.md skills/dsh-bridge/references/repo-hygiene.md server/hygiene_check.py; do
+    [ -f "$AGY_SOURCE/$required" ] || die "Antigravity plugin source is missing required payload: $required"
+done
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     command -v npm >/dev/null 2>&1 || die "npm was not found on PATH. Install Node.js 22+ (and npm), or run with --skip-build after building the DSH package."
