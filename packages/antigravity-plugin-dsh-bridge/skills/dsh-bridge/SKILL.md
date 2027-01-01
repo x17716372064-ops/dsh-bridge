@@ -11,7 +11,7 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 
 ## 一、不可协商的红线
 
-1. **只走本地 bridge**：只使用 `dsh_*` / `codex_*` 工具与插件自带 `server/wait_cli.py`；不访问外部网络，不读取 `~/.dsh/.credentials.yaml`、`~/.codex/` 的认证/凭据文件或任何 API 密钥，不索要、不打印、不写入 Token。
+1. **只走本地 bridge**：只使用 `dsh_*` / `codex_*` 工具与插件自带 `server/wait_cli.py`、`server/bridge_cli.py`；不访问外部网络，不读取 `~/.dsh/.credentials.yaml`、`~/.codex/` 的认证/凭据文件或任何 API 密钥，不索要、不打印、不写入 Token。
 2. **先归位，再发单**：先 `dsh_list_workspaces` 让人类选项目，再 `dsh_list_sessions(workspace=...)` 核对 `session_id`、标题、工作区、状态；已有绑定用 `dsh_get_binding` 复核。身份不符或不存在时停下确认，**绝不擅自改发到另一个会话**。
 3. **模型只选 DSH 实时目录**：用 `dsh_list_models` 读取当前真实可用的模型、`provider`、`reasoning_efforts` 与默认项；只传返回的 id。绝不硬编码、猜测或拼接不存在的模型/档位。跨提供商同名模型用 `provider` 消歧，不擅自挑一个。
 4. **不撞车**：发单前确认目标 `status === "idle"`。`SESSION_BUSY`、运行中或已有在途轮次时，不重复发送、不并发塞任务、不强切模型，先等待。同一会话的返修优先于排队的新任务。
@@ -34,6 +34,8 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 - **长会话退化交接**：出现反复误解需求、重复读同一文件、返修无增量、摘要取代原文等退化信号时，按 [`references/task-and-code-quality.md`](references/task-and-code-quality.md) 的交接模板写紧凑交接（目标、已完成、剩余、坐标、失败证据、模型/档位），换新会话继续；不要在同一会话继续叠加误读。
 
 ### 2.3 旧会话清理（安全、不可恢复）
+
+**预删除标记与保留 3 条**：每棒完整完成、审查 PASS 且完整落地后，可将该棒会话（含 DSH 与对应 Codex 审查会话）标记为预删除/可清理；每个工作区最多保留最近 3 条（该棒 DSH 与对应 Codex 审查会话一并标记，不再需要的旧会话让出名额）。未完结、仍需返修/复审、运行中、默认绑定及保护期内会话不得清理，也不得为了腾名额而删除。预删除只是标记，不豁免下文的清理确认与状态保护：实际删除仍须遵守人类确认、`idle`、非默认绑定与各后端删除语义；自动清理策略以本节配置与 `keep_per_workspace=3` 为准。
 
 **手动单会话删除**（`dsh_delete_session`）：清理前必须向人类确认：“此会话确认无用，删除后不可恢复”。仅当**人工确认无用**、`status === "idle"`、且**不是当前默认绑定**时，才调用 `dsh_delete_session(session_id)`：
 
@@ -82,6 +84,8 @@ Codex 审查会话同样遵守本节：清理前必须获得人类确认“此�
 3. **升高档的门槛**：T3 首次 L3；只有手册列出的 L4 条件（超复杂架构、深层不变量、首次 L3 失败等）才升 L4。T1 不用 L4；Flash/mini/nano/快速线只用于其能力范围内的有界切片。
 4. **中途换档尊重缓存差异**：同一执行轮次不改档；返修默认保持同 `model/provider/effort`。换档只在轮次边界，并先写紧凑交接（目标、已完成、剩余、坐标、失败证据）。Anthropic、Google 等缓存高度敏感线优先新会话交接；其他线也不得在长循环中反复高低切档。
 5. **`provider` 消歧**：MCP 的 `dsh_create_session` / `dsh_set_session_model` 与 `codex_create_session` / `codex_set_session_model` 均支持可选 `provider`；同名模型跨提供商时传对应 `*_list_models` 返回的 `provider`。`provider` 必须与 `model` 同时出现，不要只传 provider。
+6. **DSH 派单四要素（显式传参 + 汇报必附）**：派发 DSH 施工时，在创建/配置会话的 `dsh_create_session` / `dsh_set_session_model` 中必须显式传 `model`、`provider`、`reasoning_effort`（`dsh_send_task` 本身不接受模型参数，不要伪造参数）；并在任务单与向用户汇报中明确附上：难度等级（T1/T2/T3）+ model + provider + reasoning_effort。若用户设置了全局 `default_model` 且 `reasoning_mode: "adaptive"`，尊重用户的 `model/provider`，只自适应传 `reasoning_effort`。
+7. **Codex 审查四要素（显式传参 + 汇报必附）**：派发 Codex 审查时，在 `codex_create_session` / `codex_set_session_model` 中必须显式传 `model`、`provider`、`reasoning_effort`，严禁省略参数掉回目录 `is_default` 兜底；并在向用户汇报中明确附上：风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort。
 
 ## 五、工具与返回语义
 
@@ -124,6 +128,15 @@ Codex 审查会话同样遵守本节：清理前必须获得人类确认“此�
 - `WORKSPACE_MISMATCH`：Codex 会话与指定工作区不符；停下复核，不猜测替代。
 - `INVALID_TITLE`：标题为空或不可见；创建时给可见标题（MCP 未传 `title` 时会自动补默认标题）。
 
+### MCP 未挂载或不可用时的兜底
+
+`call_mcp_tool` 不可用或工具未挂载（例如 DSH/Codex 服务重启后、Antigravity 的 MCP 连接断开）时，**不要直接误判 DSH/Codex 未启动**，不要反复重试 MCP，也不要另起服务。按以下顺序降级：
+
+1. 运行 `python "<PLUGIN_ROOT>/server/bridge_cli.py" diagnose`（即 `bridge_cli.py diagnose`），读取脱敏 JSON 中的 `dsh_config`、`dsh_health`、`codex_health`、`dsh_healthy`、`codex_healthy` 与 `hint`。退出码 `0` 表示配置、DSH、Codex 均健康（通常只是 MCP 未挂载），`1` 表示至少一层不健康。
+2. 只要后端在线就改用 `python "<PLUGIN_ROOT>/server/bridge_cli.py" call <tool> --args '<JSON>'` 继续协同；参数较长或含引号时改用 `--args-file <UTF-8 JSON 文件>`（与 `--args` 互斥，省略时按 `{}`）。`<tool>` 仅限 `dsh_*` / `codex_*` 白名单工具，返回与 MCP 一致的脱敏 JSON；退出码 `0` 成功、`1` 工具或参数错误、`2` 参数非法或工具调用非法。
+3. `diagnose` 仍不可达时，如实向人类汇报分层错误（配置缺失/非法、DSH 不可达或鉴权失败、Codex 缺失或不健康、仅 MCP 未挂载等），按 `hint` 处理；禁止循环轰炸，也不得把 bridge 离线误报为 DSH/Codex 未启动。
+4. `bridge_cli.py` 仅复用 `mcp_server.py` 的白名单工具与脱敏逻辑，绝不向调用方暴露或输出 Token；不得用它绕过鉴权、读取凭据、访问外部网络或暴露端口。
+
 ### 原生后台等待
 
 发送后在 Antigravity 以原生后台任务运行（用实际插件路径替换 `<PLUGIN_ROOT>`）：
@@ -147,7 +160,7 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 1. **选项目**：`dsh_list_workspaces`，由人类选；用返回的 `path`。
 2. **选/建会话与模型**：`dsh_list_sessions(workspace)`；已有合适会话则 `dsh_bind_session` 并复核绑定；无合适且获授权才 `dsh_create_session(bind=true)` 并复核。需要模型/档位时先读 `dsh_list_models` 与模型手册，按难度选档；不擅自切换用户未要求的模型。
 3. **体检**：`dsh_health`，检查 DSH 运行、profile 启用与 MCP 配置；失败就排查，不重试轰炸。
-4. **发任务单**：确认 `status === "idle"` 后 `dsh_send_task(wait=False)`，显式传 `session_id` 防串会话，记录 `turn_id`。
+4. **发任务单**：确认 `status === "idle"`、且已在 `dsh_create_session` / `dsh_set_session_model` 中显式设好 `model`、`provider`、`reasoning_effort` 后 `dsh_send_task(wait=False)`，显式传 `session_id` 防串会话，记录 `turn_id`；任务单顶部须写明难度等级（T1/T2/T3）+ model + provider + reasoning_effort。
 5. **后台等待**：启动 `wait_cli.py`；期间不轮询、不重发。
 6. **判定**：退出码 0 且 `completed=true`、`status="idle"` 才进入审查；超时/人工输入/错误按上文处理。
 7. **红队审查**：见下一节；优先按 7.1 交独立 Codex 红队审查（DSH 施工 × Codex 独立审查），Codex 离线时回落总指挥官亲自审查。默认 FAIL；只有亲自重跑全量必需回归并核验证据后才可 PASS。**验收前目录卫生**：运行 `git status -sb` 确认无临时/备份残留，并调用插件自带的只读体检 `python "<PLUGIN_ROOT>/server/hygiene_check.py" --repo "<PROJECT_ROOT>"`（退出码 0 通过 / 1 有临时文件或疑似密钥 / 2 参数或路径错误；规范见 [`references/repo-hygiene.md`](references/repo-hygiene.md)）。
@@ -162,10 +175,10 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 默认由 **DSH 施工（执行权）× Codex 独立红队（审查权）× 总指挥官（裁决与放行权）** 形成三权分立；合并 `main`、删除会话等不可逆动作仍须人类明确确认。Codex 只做独立审查，不代替 DSH 施工，也不得在审查会话里写仓库。
 
 1. **新棒审查开新 Codex 命名会话**：先用 `codex_list_workspaces` 按真实项目归位（不臆造路径），再用 `codex_create_session(workspace, title, sandbox_mode="read-only", bind=true, ...)` 开独立审查会话；标题为可见可识别的 `<棒次/主题> 审查`，例如 `审查 M9-2 梦境与演进提案`。`sandbox_mode` 保持默认 `"read-only"`；不要为“方便验证”升级为可写权限。
-2. **实时按分层路由选型（R0–R3）**：调用 `codex_list_models` 读取 Codex 当前真实目录，按 `references/model-profiles.md` 第 0 节的 R0–R3 路由矩阵选择满足门槛的最低审查层：R0→轻审/快审层（`low`）；R1→轻审层（专用审查优先）或常规均衡层（`medium`）；R2→常规均衡层（`high`）；仅命中 4 条旗舰层硬门槛才许用 R3 旗舰重审层（`high` 起步，首次失败才升 `xhigh`）。禁止因列表首位或 `is_default: true` 默认选旗舰层；只使用目录返回的 `model`、`provider`、`reasoning_efforts`，缺层按相邻可用层回退，跨提供商同名时按用户偏好传 `provider`（未指定优先标准/低成本渠道），记录选型与回退理由。
+2. **实时按分层路由选型（R0–R3）**：调用 `codex_list_models` 读取 Codex 当前真实目录，按 `references/model-profiles.md` 第 0 节的 R0–R3 路由矩阵选择满足门槛的最低审查层：R0→轻审/快审层（`low`）；R1→轻审层（专用审查优先）或常规均衡层（`medium`）；R2→常规均衡层（`high`）；仅命中 4 条旗舰层硬门槛才许用 R3 旗舰重审层（`high` 起步，首次失败才升 `xhigh`）。禁止因列表首位或 `is_default: true` 默认选旗舰层；只使用目录返回的 `model`、`provider`、`reasoning_efforts`，缺层按相邻可用层回退，跨提供商同名时按用户偏好传 `provider`（未指定优先标准/低成本渠道），记录选型与回退理由。创建/切换 Codex 审查会话时必须在 `codex_create_session` / `codex_set_session_model` 中显式传 `model`、`provider`、`reasoning_effort`，严禁省略参数掉回目录 `is_default` 兜底；向用户汇报审查安排时明确附上：风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort。
 3. **独立送审与等待**：确认审查会话 `status === "idle"` 后，用 `codex_send_task(session_id=<review_id>, prompt=<任务边界 + DSH 自验证据 + 真实 diff/测试输出 + 审查要求>, wait=false)` 投递并记录 `turn_id`；用 `codex_wait_session` 或 `wait_cli.py --backend codex --session <review_id> --timeout 3600` 等待。审查要求 Codex 以默认 FAIL 立场给出 `文件:行`、可复现反例、P0/P1/P2 分级与最干净修法。
 4. **同棒复审留在原 Codex 会话**：Codex 发现问题时，总指挥官向原 DSH 施工会话发聚焦返修单；DSH 返修完成后，回**原 Codex 审查会话**用 `codex_send_task` 投递增量证据复审，不新建 Codex 会话。桥接会自动 `resume` 原会话以复用前缀缓存；复审保持同一 `model` / `provider` / `reasoning_effort`，只在轮次边界换档。
-5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 单个会话用 `dsh_delete_session`，批量托管的陈旧会话先用 `dsh_cleanup_sessions(dry_run=True)` 预览、获人类确认后再以 `dry_run=false` 清理，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
+5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。该棒完整完成、审查 PASS 且完整落地后，即可将该棒 DSH 与对应 Codex 审查会话标记为预删除/可清理，每个工作区最多保留最近 3 条（见 2.3）；未完结、仍需返修/复审、运行中、默认绑定及保护期内会话不得清理。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 单个会话用 `dsh_delete_session`，批量托管的陈旧会话先用 `dsh_cleanup_sessions(dry_run=True)` 预览、获人类确认后再以 `dry_run=false` 清理，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
 6. **Codex 离线优雅回落**：若 Codex 侧返回 `CODEX_NOT_FOUND`（或 CLI 不可用 / 版本探测超时），记录不可用原因，不循环重试、不伪造 Codex 审查；由总指挥官亲自按 7.2 四把手术刀完成审查，并在审查结论中明确标注“Codex 离线，已回落总指挥官亲自审查”。`NO_BOUND_SESSION`、`SESSION_BUSY` 等可修复错误按错误语义先创建/绑定、等待或换显式 `session_id`，不要误判为离线。
 7. **双省 Token 轻量裁决**：代码/diff 审查一律优先交 Codex 只读沙箱完成，省总指挥官 Token；总指挥官不亲自拉取全量 diff、不逐行审源码，只看 `diff --stat`、测试退出码/计数与 Codex 裁决摘要。仅 Codex 离线、裁决矛盾、触发 2 次熔断或不可逆风险时，总指挥官才亲自读具体问题行并重跑必要验证。审查模型按 `references/model-profiles.md` 第 0 节的 R0–R3 路由选最低够用层，禁止因列表首位或 `is_default: true` 默认选旗舰层；同棒复审仍 `resume` 原审查会话吃缓存。
 
@@ -198,7 +211,7 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 
 ```text
 [任务/棒次] <id / 版本 / 第几棒>
-[难度] T1/T2/T3（判定理由）；[模型] <model/provider，可选>；[推理档] <dsh_list_models 实际 id>
+[难度] T1/T2/T3（判定理由）；[模型] <dsh_list_models 返回的 model>；[provider] <对应 provider>；[推理档] <reasoning_effort 实际 id>
 [目标] <可验证交付结果>
 [允许修改路径] <路径/文件范围；严禁触碰范围另列>
 [探路坐标] <入口、源码 文件:行、相关测试、错误类型；仅给已核实坐标>
@@ -214,4 +227,4 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 
 ## 十、向人类回复
 
-PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、实际模型与档位、审查结论（含 Codex 红队通过或离线回落说明）、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、删除不可恢复的事实或需要人类做的决定。
+PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、施工四要素（难度等级（T1/T2/T3）+ model + provider + reasoning_effort）、审查四要素（风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort）、审查结论（含 Codex 红队通过或离线回落说明）、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、删除不可恢复的事实或需要人类做的决定；汇报中不得省略施工与审查的 model / provider / reasoning_effort。

@@ -206,7 +206,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'server\mcp_server.py') -
 if (-not (Test-Path -LiteralPath (Join-Path $AgySource 'skills\dsh-bridge\references\model-profiles.md') -PathType Leaf)) {
     Fail 'Antigravity skill reference payload is missing: skills/dsh-bridge/references/model-profiles.md'
 }
-foreach ($requiredAgyPayload in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) {
+foreach ($requiredAgyPayload in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py', 'server\bridge_cli.py')) {
     if (-not (Test-Path -LiteralPath (Join-Path $AgySource $requiredAgyPayload) -PathType Leaf)) {
         Fail "Antigravity plugin source is missing required payload: $requiredAgyPayload"
     }

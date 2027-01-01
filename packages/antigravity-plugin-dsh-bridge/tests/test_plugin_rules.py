@@ -216,6 +216,28 @@ class TestCommanderRule(unittest.TestCase):
         self.assertLessEqual(len(text.splitlines()), 25, "常驻规则应保持 ≤25 行")
         self.assertLessEqual(len(text.splitlines()), RULE_MAX_LINES)
 
+    def test_rule_covers_mcp_fallback_dispatch_four_elements_and_predelete(self) -> None:
+        text = _read_text(RULE_FILE)
+        for needle in (
+            "bridge_cli.py diagnose",
+            "call <tool>",
+            "--args-file",
+            "server/bridge_cli.py",
+            "default_model",
+            'reasoning_mode: "adaptive"',
+            "尊重用户的 `model/provider`",
+            "难度等级（T1/T2/T3）",
+            "风险等级（R0/R1/R2/R3）",
+            "显式传 `model`、`provider`、`reasoning_effort`",
+            "严禁省略参数掉回目录 `is_default`",
+            "每个工作区最多保留最近 3 条",
+            "预删除",
+            "保护期内会话不得清理",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"常驻规则缺少 MCP 兜底/派单四要素/预删除要点: {needle}")
+        self.assertLessEqual(len(text.splitlines()), 32, "常驻规则应保持 ≤32 行")
+
 
 class TestRuleValidatorNegative(unittest.TestCase):
     """Reverse cases: the validator must reject bad rule text without touching the real file."""
@@ -289,6 +311,16 @@ class TestReferencesWiring(unittest.TestCase):
             with self.subTest(rel=rel):
                 self.assertTrue((PLUGIN_ROOT / rel).is_file(), f"规则引用了不存在的路径: {rel}")
 
+    def test_plugin_script_references_exist(self) -> None:
+        for path in (RULE_FILE, SKILL_FILE):
+            text = _read_text(path)
+            refs = sorted(set(re.findall(r"server/[a-z_]+\.py", text)))
+            with self.subTest(path=path.name):
+                self.assertIn("server/bridge_cli.py", refs, f"{path.name} 缺少 bridge_cli.py 引用")
+            for rel in refs:
+                with self.subTest(path=path.name, rel=rel):
+                    self.assertTrue((PLUGIN_ROOT / rel).is_file(), f"{path.name} 引用了不存在的路径: {rel}")
+
     def test_new_manuals_within_line_budget(self) -> None:
         for name, limit in MANUAL_MAX_LINES.items():
             with self.subTest(name=name):
@@ -316,6 +348,26 @@ class TestReferencesWiring(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, skill_text)
+
+    def test_skill_covers_mcp_fallback_dispatch_and_predelete(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        for needle in (
+            "bridge_cli.py diagnose",
+            "server/bridge_cli.py",
+            "call <tool>",
+            "--args-file",
+            "default_model",
+            'reasoning_mode: "adaptive"',
+            "难度等级（T1/T2/T3）",
+            "风险等级（R0/R1/R2/R3）",
+            "显式传 `model`、`provider`、`reasoning_effort`",
+            "严禁省略参数掉回目录 `is_default`",
+            "每个工作区最多保留最近 3 条",
+            "预删除",
+            "保护期内会话不得清理",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, skill_text, f"SKILL.md 缺少 MCP 兜底/派单四要素/预删除要点: {needle}")
 
     def test_skill_hygiene_check_is_formal_not_transitional(self) -> None:
         skill_text = _read_text(SKILL_FILE)
@@ -383,6 +435,17 @@ class TestChannelNeutrality(unittest.TestCase):
         for path in _FORBIDDEN_ROUTE_FILES:
             with self.subTest(path=path.name):
                 self.assertTrue(path.is_file(), f"缺少文件: {path}")
+                self.assertEqual(
+                    find_private_relay_prefixes(_read_text(path)),
+                    [],
+                    f"{path.name} 不得包含私有中转渠道前缀",
+                )
+
+    def test_rules_directory_and_skill_have_no_private_relay_prefix(self) -> None:
+        rule_files = sorted(RULE_FILE.parent.glob("*.md"))
+        self.assertTrue(rule_files, "rules/ 目录下缺少规则文件")
+        for path in [*rule_files, SKILL_FILE]:
+            with self.subTest(path=path.name):
                 self.assertEqual(
                     find_private_relay_prefixes(_read_text(path)),
                     [],

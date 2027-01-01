@@ -309,7 +309,7 @@ function Test-InstallIdempotentAndUninstall {
     Assert-Equal './client/index.js' ([string]$installedManifest.exports.PSObject.Properties['./client'].Value) 'installed package manifest should expose the client artifact'
     Assert-Equal 'web' ([string]$installedManifest.dsh.client.platform) 'installed package manifest should declare the web client'
     Assert-True (@($installedManifest.files) -contains 'client') 'installed package manifest should include the client directory in its files'
-    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
+    foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'server\bridge_cli.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\SKILL.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "Antigravity payload should include $relative"
     }
 
@@ -395,15 +395,18 @@ function Test-HotUpdateInPlace {
         foreach ($relative in @('package.json', 'lib\index.js', 'client\index.js', 'locale\zh.json')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Target $relative) -PathType Leaf) "hot update should install DSH payload $relative"
         }
-        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
+        foreach ($relative in @('plugin.json', 'mcp_config.json', 'server\mcp_server.py', 'server\codex_bridge.py', 'server\hygiene_check.py', 'server\bridge_cli.py', 'rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\model-profiles.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget $relative) -PathType Leaf) "hot update should install Antigravity payload $relative"
         }
-        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) {
+        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py', 'server\bridge_cli.py')) {
             Assert-Equal (Get-FileHash -LiteralPath (Join-Path $RepoRoot "packages\antigravity-plugin-dsh-bridge\$relative") -Algorithm SHA256).Hash (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget $relative) -Algorithm SHA256).Hash "hot update should sync $relative byte-for-byte"
         }
         $sourceCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge\server\codex_bridge.py') -Algorithm SHA256).Hash
         $installedCodexBridgeHash = (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget 'server\codex_bridge.py') -Algorithm SHA256).Hash
         Assert-Equal $sourceCodexBridgeHash $installedCodexBridgeHash 'hot update should sync codex_bridge.py byte-for-byte'
+        $sourceBridgeCliHash = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'packages\antigravity-plugin-dsh-bridge\server\bridge_cli.py') -Algorithm SHA256).Hash
+        $installedBridgeCliHash = (Get-FileHash -LiteralPath (Join-Path $fixture.AgyTarget 'server\bridge_cli.py') -Algorithm SHA256).Hash
+        Assert-Equal $sourceBridgeCliHash $installedBridgeCliHash 'hot update should sync bridge_cli.py byte-for-byte'
         $sourceDsh = Read-Json (Join-Path $DshSource 'package.json')
         $installedDsh = Read-Json (Join-Path $fixture.Target 'package.json')
         Assert-Equal ([string]$sourceDsh.version) ([string]$installedDsh.version) 'the DSH package should be replaced with the current build'
@@ -419,7 +422,7 @@ function Test-HotUpdateInPlace {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Target 'stale-again.txt'))) 'repeated hot update should remove newly stale DSH files'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'stale-again.txt'))) 'repeated hot update should remove newly stale Antigravity files'
         $latestBackup = @(Get-ChildItem -LiteralPath (Join-Path $fixture.DshHome 'backups\dsh-bridge') -Directory | Sort-Object Name)[-1]
-        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py')) { Assert-True (Test-Path -LiteralPath (Join-Path $latestBackup.FullName "antigravity-plugin-dsh-bridge\$relative") -PathType Leaf) "backup should include Antigravity payload $relative" }
+        foreach ($relative in @('rules\dsh-bridge-commander.md', 'skills\dsh-bridge\references\task-and-code-quality.md', 'skills\dsh-bridge\references\repo-hygiene.md', 'server\hygiene_check.py', 'server\bridge_cli.py')) { Assert-True (Test-Path -LiteralPath (Join-Path $latestBackup.FullName "antigravity-plugin-dsh-bridge\$relative") -PathType Leaf) "backup should include Antigravity payload $relative" }
     } finally {
         Stop-DirectoryLock $lock
     }

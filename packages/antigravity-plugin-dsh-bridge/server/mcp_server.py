@@ -18,11 +18,13 @@ initialize, notifications/initialized, ping, tools/list, and tools/call.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,6 +53,9 @@ HTTP_TIMEOUT_MARGIN_SEC = 30.0
 DEFAULT_CONFIG_RELATIVE = (".dsh", "commander-bridge.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 REDACTED = "[REDACTED]"
+TRANSIENT_RETRY_BACKOFFS = (0.25, 0.6)
+INVALID_TOOL_CALL_CODE = "INVALID_TOOL_CALL"
+LOCAL_TOOL_CALL_ERROR_FLAG = "localError"
 
 # Serializes JSON-RPC line writes from concurrent tool workers and the reader
 # thread. Logging uses stderr only and never shares this lock.
@@ -110,6 +115,32 @@ def redact(text: str, token: str | None) -> str:
     return text
 
 
+def redact_json_value(value: Any, token: str | None) -> Any:
+    """Recursively redact raw string values before JSON serialization."""
+    if not token:
+        return value
+    if isinstance(value, str):
+        return value.replace(token, REDACTED)
+    if isinstance(value, dict):
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = key.replace(token, REDACTED) if isinstance(key, str) else key
+            redacted[safe_key] = redact_json_value(item, token)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [redact_json_value(item, token) for item in value]
+    return value
+
+
+def dump_redacted_json(payload: Any, token: str | None, *, ensure_ascii: bool = False) -> str:
+    """Serialize payload after redacting its raw string values.
+
+    Redaction must happen before json.dumps: a token containing quotes or
+    backslashes is escaped in serialized JSON and would evade text replacement.
+    """
+    return json.dumps(redact_json_value(payload, token), ensure_ascii=ensure_ascii, indent=2)
+
+
 def load_bridge_config(env: Mapping[str, str] | None = None) -> BridgeConfig:
     """Read and validate the bridge config. The token is never placed in errors."""
     environment = os.environ if env is None else env
@@ -153,6 +184,31 @@ def load_bridge_config(env: Mapping[str, str] | None = None) -> BridgeConfig:
     return BridgeConfig(host="127.0.0.1", port=port, token=token, path=path)
 
 
+def _read_token_for_redaction(env: Mapping[str, str] | None = None) -> str | None:
+    """Read only the token, ignoring other config validation failures.
+
+    Used for redaction when load_bridge_config rejects the file (for example,
+    an invalid port). A missing or unreadable file simply yields no token.
+    """
+    try:
+        environment = os.environ if env is None else env
+        override = environment.get("DSH_BRIDGE_CONFIG", "").strip()
+        path = Path(override).expanduser() if override else Path.home().joinpath(*DEFAULT_CONFIG_RELATIVE)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        token = data.get("token") if isinstance(data, dict) else None
+        return token if isinstance(token, str) and token else None
+    except Exception:
+        return None
+
+
+def _redaction_token() -> str | None:
+    """Best-effort token for redacting tool output that may echo bridge data."""
+    try:
+        return load_bridge_config().token
+    except Exception:
+        return _read_token_for_redaction()
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow a redirect from the local bridge (it could leak the token)."""
 
@@ -180,6 +236,44 @@ def _build_opener() -> urllib.request.OpenerDirector:
 _OPENER = _build_opener()
 
 
+def _is_retryable_request(method: str, path: str) -> bool:
+    if method != "GET":
+        return False
+    endpoint = urllib.parse.urlsplit(path).path
+    return endpoint != "/wait" and not endpoint.endswith("/wait")
+
+
+def _is_transient_connection_error(error: BaseException) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(
+        reason,
+        (
+            http.client.RemoteDisconnected,
+            ConnectionRefusedError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+        ),
+    )
+
+
+def _open_with_retries(
+    request: urllib.request.Request, timeout: float, backoffs: tuple[float, ...]
+) -> bytes:
+    attempt = 0
+    while True:
+        try:
+            with _OPENER.open(request, timeout=timeout) as response:
+                return response.read()
+        except (urllib.error.URLError, OSError) as error:
+            if attempt >= len(backoffs) or not _is_transient_connection_error(error):
+                raise
+            time.sleep(backoffs[attempt])
+            attempt += 1
+
+
 class BridgeClient:
     """Loopback HTTP client with a fixed Authorization header."""
 
@@ -202,10 +296,11 @@ class BridgeClient:
         }
         if data is not None:
             headers["Content-Type"] = "application/json"
+        # GETs may ride out a short DSH restart; POST/PUT/DELETE and /wait must not retry.
+        backoffs = TRANSIENT_RETRY_BACKOFFS if _is_retryable_request(method, path) else ()
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with _OPENER.open(request, timeout=timeout) as response:
-                raw = response.read()
+            raw = _open_with_retries(request, timeout, backoffs)
         except urllib.error.HTTPError as error:
             try:
                 error_body = error.read()
@@ -387,8 +482,7 @@ def _format_timeout(value: float) -> str:
 
 
 def _success_result(payload: Mapping[str, Any], token: str | None) -> dict[str, Any]:
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    return {"content": [{"type": "text", "text": redact(text, token)}]}
+    return {"content": [{"type": "text", "text": dump_redacted_json(payload, token)}]}
 
 
 def _error_result(
@@ -397,11 +491,10 @@ def _error_result(
     token: str | None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"ok": False, "error": code, "message": redact(message, token)}
+    payload: dict[str, Any] = {"ok": False, "error": code, "message": message}
     if extra:
         payload.update(extra)
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    return {"content": [{"type": "text", "text": redact(text, token)}], "isError": True}
+    return {"content": [{"type": "text", "text": dump_redacted_json(payload, token)}], "isError": True}
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -1386,15 +1479,16 @@ def _resolve_codex_session(arguments: Mapping[str, Any], bridge: codex_bridge.Co
 def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """Execute one codex_* tool. CodexBridgeError is mapped by call_tool."""
     bridge = codex_bridge.CodexBridge()
+    token = _redaction_token()
     if name == "codex_health":
-        return _success_result(bridge.health(), None)
+        return _success_result(bridge.health(), token)
     if name == "codex_list_models":
-        return _success_result({"ok": True, "models": bridge.list_models()}, None)
+        return _success_result({"ok": True, "models": bridge.list_models()}, token)
     if name == "codex_list_workspaces":
-        return _success_result({"ok": True, "workspaces": bridge.list_workspaces()}, None)
+        return _success_result({"ok": True, "workspaces": bridge.list_workspaces()}, token)
     if name == "codex_list_sessions":
         workspace = _optional_nonempty_string(arguments, "workspace")
-        return _success_result({"ok": True, "sessions": bridge.list_sessions(workspace)}, None)
+        return _success_result({"ok": True, "sessions": bridge.list_sessions(workspace)}, token)
     if name == "codex_create_session":
         workspace = _nonempty_string(arguments, "workspace")
         title = _optional_nonempty_string(arguments, "title")
@@ -1419,26 +1513,26 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
             sandbox_mode=sandbox_mode,
             bind=bind,
         )
-        return _success_result(created, None)
+        return _success_result(created, token)
     if name == "codex_get_binding":
-        return _success_result(bridge.get_binding(), None)
+        return _success_result(bridge.get_binding(), token)
     if name == "codex_bind_session":
         session_id = _nonempty_string(arguments, "session_id")
         workspace = _optional_nonempty_string(arguments, "workspace")
-        return _success_result(bridge.bind_session(session_id, workspace), None)
+        return _success_result(bridge.bind_session(session_id, workspace), token)
     if name == "codex_set_session_model":
         model, provider, reasoning_effort = _model_selection_fields(arguments, required=True)
         assert model is not None
         session_id = _resolve_codex_session(arguments, bridge)
         if session_id is None:
-            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, token)
         return _success_result(
             bridge.set_session_model(session_id, model=model, provider=provider, reasoning_effort=reasoning_effort),
-            None,
+            token,
         )
     if name == "codex_delete_session":
         session_id = _nonempty_string(arguments, "session_id")
-        return _success_result(bridge.delete_session(session_id), None)
+        return _success_result(bridge.delete_session(session_id), token)
     if name == "codex_send_task":
         prompt = _nonempty_string(arguments, "prompt")
         wait = arguments.get("wait", False)
@@ -1447,10 +1541,10 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
         session_id = _resolve_codex_session(arguments, bridge)
         if session_id is None:
-            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, token)
         sent = bridge.send_task(prompt, session_id, wait=False)
         if not wait:
-            return _success_result(sent, None)
+            return _success_result(sent, token)
         accepted_id = sent.get("session_id")
         wait_id = accepted_id if isinstance(accepted_id, str) and accepted_id else session_id
         accepted_turn = sent.get("turn_id")
@@ -1467,18 +1561,18 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
                 f"but waiting for completion failed: {error.message} "
                 "Do not send the task again; call codex_wait_session with the same session_id "
                 "to continue waiting.",
-                None,
+                token,
                 extra,
             )
         if isinstance(accepted_turn, str):
             waited = {**waited, "turn_id": accepted_turn}
-        return _success_result(waited, None)
+        return _success_result(waited, token)
     if name == "codex_wait_session":
         timeout_sec = _timeout_value(arguments, "timeout_sec", DEFAULT_TOOL_WAIT_TIMEOUT_SEC)
         session_id = _resolve_codex_session(arguments, bridge)
         if session_id is None:
-            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, None)
-        return _success_result(bridge.wait_session(session_id, timeout_sec), None)
+            return _error_result("NO_BOUND_SESSION", CODEX_NO_BOUND_SESSION_MESSAGE, token)
+        return _success_result(bridge.wait_session(session_id, timeout_sec), token)
     raise RpcError(-32602, f"Unknown tool: {name}")
 
 
@@ -1494,13 +1588,13 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         except RpcError:
             raise
         except codex_bridge.CodexBridgeError as error:
-            return _error_result(error.code, error.message, None, error.payload)
+            return _error_result(error.code, error.message, _redaction_token(), error.payload)
         except Exception as error:  # noqa: BLE001 - do not leak internals or a token
             _log(f"unexpected codex tool error type={type(error).__name__}")
             return _error_result(
                 "CODEX_CLIENT_ERROR",
                 "The Codex bridge client hit an unexpected local error; no task state was changed by this failure decision.",
-                None,
+                _redaction_token(),
             )
 
     try:
@@ -1549,7 +1643,7 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
             validated = _arguments_object(arguments, frozenset({"session_id", "timeout_sec"}))
             return _call_dsh_wait_session(validated)
     except BridgeConfigError as error:
-        return _error_result("BRIDGE_CONFIG_ERROR", str(error), None)
+        return _error_result("BRIDGE_CONFIG_ERROR", str(error), _redaction_token())
     except RpcError:
         raise
     except Exception as error:  # noqa: BLE001 - do not leak internals or a token
@@ -1557,8 +1651,24 @@ def call_tool(name: str, arguments: Any) -> dict[str, Any]:
         return _error_result(
             "BRIDGE_CLIENT_ERROR",
             "The DSH bridge client hit an unexpected local error; no task state was changed by this failure decision.",
-            None,
+            _redaction_token(),
         )
+
+
+def invoke_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute one registered tool for non-MCP callers such as bridge_cli.py.
+
+    Reuses call_tool's TOOLS whitelist, argument validation, dispatch, and
+    redaction. Unknown tools and malformed arguments become a redacted JSON
+    error result tagged INVALID_TOOL_CALL_CODE instead of raising RpcError, so
+    a CLI can map them to its parameter-error exit code.
+    """
+    try:
+        return call_tool(name, arguments)
+    except RpcError as error:
+        result = _error_result(INVALID_TOOL_CALL_CODE, error.message, _redaction_token())
+        result[LOCAL_TOOL_CALL_ERROR_FLAG] = True
+        return result
 
 
 def _initialize(params: Any) -> dict[str, Any]:
