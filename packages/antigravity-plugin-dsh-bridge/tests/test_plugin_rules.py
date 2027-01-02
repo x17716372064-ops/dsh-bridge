@@ -636,5 +636,126 @@ class TestPluginManifest(unittest.TestCase):
         self.assertEqual(data["name"], "dsh-bridge")
 
 
+class TestHotSessionTieringAndThriftRules(unittest.TestCase):
+    """v0.4.7: hot-session three-tier reuse, golden thrift rules and no legacy rework cap."""
+
+    QUALITY_MANUAL = REFERENCES_DIR / "task-and-code-quality.md"
+    THRIFT_DOCS = (RULE_FILE, SKILL_FILE, QUALITY_MANUAL)
+
+    def test_skill_replaces_mechanical_new_session_with_hot_reuse_tiers(self) -> None:
+        skill = _read_text(SKILL_FILE)
+        self.assertIn("### 2.2 同项目热会话优先复用，精确三档线换新", skill)
+        self.assertNotIn("新任务/新棒次开新会话", skill)
+        section = skill.split("### 2.2 ", 1)[1].split("### 2.3 ", 1)[0]
+        for needle in (
+            "同项目热会话优先复用",
+            "<150K tokens：坚决不换",
+            "软阈值 200K",
+            "达到且当前棒次/子任务已收尾",
+            "紧凑交接换新",
+            "硬阈值 300K",
+            'status === "idle"',
+            "绝不半路强打断",
+            "下一轮边界强制紧凑交接换新",
+            "换新 4 条门槛",
+            "跨项目",
+            "退化信号（循环、反复误解、无增量）",
+            "无关大主题",
+            "人类明确要求新开",
+            "同一任务的返修/复审留在原会话",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, section, f"SKILL 2.2 缺少热会话三档线要点: {needle}")
+
+    def test_golden_rules_present_in_skill_and_quality_manual(self) -> None:
+        for path in (SKILL_FILE, self.QUALITY_MANUAL):
+            text = _read_text(path)
+            with self.subTest(path=path.name):
+                self.assertIn("「高质量 × 极致省额」7 条黄金法则", text)
+            for needle in (
+                "20% 边界一次钉死",
+                "`文件:行`",
+                "复用清单",
+                "反事实边界",
+                "禁塞大段源码或全量 diff",
+                "倒金字塔稳定前缀",
+                "固定约束置顶",
+                "变动证据置尾",
+                "同热会话锁死 `model/provider`",
+                "反巨文件",
+                ">500 行",
+                "小模块",
+                "静默验证",
+                "定向 `-q`",
+                "全量 `-q`",
+                "增量返修只传引用",
+                "`turn_id`",
+                "最干净修法",
+            ):
+                with self.subTest(path=path.name, needle=needle):
+                    self.assertIn(needle, text, f"{path.name} 缺少黄金法则要点: {needle}")
+
+    def test_rule_aligns_hot_reuse_tiers_thrift_and_line_budget(self) -> None:
+        rule = _read_text(RULE_FILE)
+        self.assertLessEqual(len(rule.splitlines()), RULE_MAX_LINES)
+        for needle in (
+            "热会话复用三档线",
+            "同项目热会话优先复用",
+            "<150K tokens 坚决不换",
+            "软阈值 200K",
+            "硬阈值 300K",
+            'status === "idle"',
+            "绝不半路强打断",
+            "下一轮边界强制紧凑交接换新",
+            "退化信号（循环/反复误解/无增量）",
+            "20% 边界一次钉死",
+            "反事实边界",
+            "倒金字塔稳定前缀",
+            "同热会话锁死 `model/provider`",
+            ">500 行定向读取",
+            "小模块",
+            "定向 `-q`",
+            "收尾 1 次全量 `-q`",
+            "`turn_id`",
+            "最干净修法",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, rule, f"常驻规则缺少热会话三档线/省额纪律: {needle}")
+        self.assertEqual(validate_rule_text(rule), [])
+
+    def test_model_profiles_cover_cold_start_cost_and_lock_model_provider(self) -> None:
+        text = _read_text(MODEL_PROFILES_FILE)
+        for needle in (
+            "冷启动",
+            "200K",
+            "<150K tokens 坚决不换",
+            "软阈值 200K",
+            "硬阈值 300K",
+            'status === "idle"',
+            "绝不半路强打断",
+            "下一轮边界强制紧凑交接换新",
+            "同热会话锁死 `model/provider`",
+            "同项目热会话优先复用",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"模型手册缺少冷启动/缓存锁定要点: {needle}")
+
+    def test_v047_docs_drop_bounded_rework_wording(self) -> None:
+        for path in (RULE_FILE, SKILL_FILE, MODEL_PROFILES_FILE, self.QUALITY_MANUAL):
+            text = _read_text(path)
+            for phrase in (
+                "最多 2 次",
+                "最多 2 次/有限返修",
+                "有限返修",
+                "返修上限",
+                "自动返修上限",
+                "最多自动返修",
+                "最多 **2 次**",
+                "返修熔断",
+            ):
+                with self.subTest(path=path.name, phrase=phrase):
+                    self.assertNotIn(phrase, text, f"{path.name} 仍保留旧返修上限表述: {phrase}")
+
+
 if __name__ == "__main__":
     unittest.main()
