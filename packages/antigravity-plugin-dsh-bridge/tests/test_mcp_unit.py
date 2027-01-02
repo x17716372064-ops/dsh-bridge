@@ -138,6 +138,8 @@ class HelperTests(unittest.TestCase):
                 "codex_set_session_model",
                 "codex_delete_session",
                 "codex_send_task",
+                "codex_get_provider_policy",
+                "codex_set_provider_policy",
                 "codex_cleanup_sessions",
                 "codex_wait_session",
             ],
@@ -680,6 +682,92 @@ class CodexCleanupToolTests(unittest.TestCase):
                     mcp_server.call_tool("codex_cleanup_sessions", {"min_age_sec": bad})
                 self.assertEqual(caught.exception.code, -32602)
         self.bridge.cleanup_sessions.assert_not_called()
+
+
+class CodexProviderPolicyToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        bridge_patch = mock.patch.object(mcp_server.codex_bridge, "CodexBridge")
+        self.bridge_class = bridge_patch.start()
+        self.addCleanup(bridge_patch.stop)
+        self.bridge = self.bridge_class.return_value
+        self.bridge.get_provider_policy.return_value = {
+            "ok": True, "primary_provider": "codex", "fallback_provider": None,
+        }
+        self.bridge.set_provider_policy.return_value = {
+            "ok": True, "primary_provider": "codex", "fallback_provider": "backup",
+        }
+        self.bridge.list_models.return_value = [
+            {"id": "m", "provider": "codex"},
+            {"id": "m", "provider": "backup"},
+        ]
+        redaction_patch = mock.patch.object(mcp_server, "_redaction_token", return_value="t" * 64)
+        redaction_patch.start()
+        self.addCleanup(redaction_patch.stop)
+
+    def _payload(self, result: dict) -> dict:
+        return json.loads(result["content"][0]["text"])
+
+    def test_provider_policy_tools_are_registered_with_closed_schemas(self) -> None:
+        tools = {tool["name"]: tool for tool in mcp_server.TOOLS}
+        self.assertIn("codex_get_provider_policy", tools)
+        self.assertIn("codex_set_provider_policy", tools)
+        self.assertEqual(
+            tools["codex_get_provider_policy"]["inputSchema"],
+            {"type": "object", "properties": {}, "additionalProperties": False},
+        )
+        set_schema = tools["codex_set_provider_policy"]["inputSchema"]
+        self.assertEqual(set(set_schema["properties"]), {"primary_provider", "fallback_provider"})
+        self.assertNotIn("required", set_schema)
+        self.assertEqual(mcp_server.CODEX_TOOL_ARGUMENTS["codex_get_provider_policy"], frozenset())
+        self.assertEqual(
+            mcp_server.CODEX_TOOL_ARGUMENTS["codex_set_provider_policy"],
+            frozenset({"primary_provider", "fallback_provider"}),
+        )
+
+    def test_codex_get_provider_policy_returns_policy_without_arguments(self) -> None:
+        result = mcp_server.call_tool("codex_get_provider_policy", {})
+        self.assertFalse(result.get("isError", False))
+        self.assertEqual(
+            self._payload(result),
+            {"ok": True, "primary_provider": "codex", "fallback_provider": None},
+        )
+        self.bridge.get_provider_policy.assert_called_once_with()
+
+    def test_codex_set_provider_policy_forwards_arguments(self) -> None:
+        result = mcp_server.call_tool(
+            "codex_set_provider_policy", {"primary_provider": "codex", "fallback_provider": "backup"},
+        )
+        self.assertFalse(result.get("isError", False))
+        self.assertEqual(
+            self._payload(result),
+            {"ok": True, "primary_provider": "codex", "fallback_provider": "backup"},
+        )
+        self.bridge.set_provider_policy.assert_called_once_with("codex", "backup")
+
+        self.bridge.set_provider_policy.reset_mock()
+        mcp_server.call_tool("codex_set_provider_policy", {"fallback_provider": None})
+        self.bridge.set_provider_policy.assert_called_once_with(None, None)
+
+        self.bridge.set_provider_policy.reset_mock()
+        mcp_server.call_tool("codex_set_provider_policy", {"fallback_provider": ""})
+        self.bridge.set_provider_policy.assert_called_once_with(None, "")
+
+    def test_codex_set_provider_policy_rejects_unknown_args_and_bad_types(self) -> None:
+        with self.assertRaises(mcp_server.RpcError) as extra:
+            mcp_server.call_tool("codex_set_provider_policy", {"unknown": "x"})
+        self.assertEqual(extra.exception.code, -32602)
+        for arguments in (
+            {"primary_provider": 7},
+            {"primary_provider": ["codex"]},
+            {"fallback_provider": 5},
+            {"fallback_provider": True},
+            {"fallback_provider": ["backup"]},
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(mcp_server.RpcError) as caught:
+                    mcp_server.call_tool("codex_set_provider_policy", arguments)
+                self.assertEqual(caught.exception.code, -32602)
+        self.bridge.set_provider_policy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -2757,5 +2757,344 @@ class CodexCleanupTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
 
 
+class CodexProviderPolicyTests(unittest.TestCase):
+    """Persistent provider policy and explicit quota-exhaustion fallback."""
+
+    SESSION_ID = REAL_THREAD
+
+    def setUp(self) -> None:
+        self._tempdir = tempfile.TemporaryDirectory(prefix="codex-policy-test-")
+        self.addCleanup(self._tempdir.cleanup)
+        self.root = Path(self._tempdir.name)
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir()
+        self.bridge = CodexBridge(codex_home=self.home, codex_bin=self.root / "fake-codex.cmd")
+
+    def write_state(self, state: dict[str, object]) -> Path:
+        path = self.home / codex_bridge.STATE_FILE_NAME
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def pending_state(self, sessions: dict[str, dict[str, object]], **extra: object) -> dict[str, object]:
+        state: dict[str, object] = {
+            "version": 1, "default_workspace": None, "default_session_id": None,
+            "pending_sessions": sessions, "session_models": {}, "last_turn": {},
+            "aliases": {}, "deleted_sessions": {},
+        }
+        state.update(extra)
+        return state
+
+    @staticmethod
+    def pending_meta(session_id: str, workspace: str, updated_at: int) -> dict[str, object]:
+        return {
+            "session_id": session_id, "title": session_id, "workspace": workspace,
+            "model": SLASH_MODEL, "provider": "codex", "reasoning_effort": "high",
+            "sandbox_mode": "read-only", "created_at": updated_at, "updated_at": updated_at,
+        }
+
+    def write_catalog(self) -> None:
+        (self.home / "config.toml").write_text(
+            'model = "' + SLASH_MODEL + '"\nmodel_provider = "codex"\nmodel_catalog_json = "policy-catalog.json"\n',
+            encoding="utf-8",
+        )
+        (self.home / "policy-catalog.json").write_text(json.dumps({"models": [
+            {"slug": SLASH_MODEL, "provider": "codex", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": SLASH_MODEL, "provider": "backup", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": ALT_MODEL, "provider": "other", "supported_reasoning_levels": [{"effort": "high"}]},
+        ]}), encoding="utf-8")
+
+    def test_default_policy_and_legacy_state_read_without_rewriting_file(self) -> None:
+        path = self.write_state(self.pending_state({}))
+        before = path.read_bytes()
+        self.assertEqual(
+            self.bridge.get_provider_policy(),
+            {"ok": True, "primary_provider": "codex", "fallback_provider": None},
+        )
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_policy_persists_preserves_state_and_rejects_invalid_without_writing(self) -> None:
+        self.write_catalog()
+        sessions = {f"codex-pending-{i}": self.pending_meta(f"codex-pending-{i}", "C:/work/a", 1_000_000 + i) for i in range(3)}
+        state = self.pending_state(sessions, default_workspace="C:/work/a", default_session_id="codex-pending-0")
+        state["archived_sessions"] = {"old": {"archived": True, "archived_at": 123}}
+        path = self.write_state(state)
+
+        saved = self.bridge.set_provider_policy("codex", "backup")
+        self.assertEqual(saved, {"ok": True, "primary_provider": "codex", "fallback_provider": "backup"})
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["provider_policy"], {"primary_provider": "codex", "fallback_provider": "backup"})
+        self.assertEqual(stored["pending_sessions"], sessions)
+        self.assertEqual(stored["default_session_id"], "codex-pending-0")
+        self.assertEqual(stored["archived_sessions"], {"old": {"archived": True, "archived_at": 123}})
+        self.assertEqual(self.bridge.get_provider_policy()["fallback_provider"], "backup")
+        for secret in ("config-secret-key", "catalog-secret-key", "CONFIG_SECRET_ENV", "api_key"):
+            self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+            self.assertNotIn(secret, json.dumps(saved))
+
+        before_bad = path.read_bytes()
+        for kwargs in (
+            {"primary_provider": "nope"}, {"primary_provider": ""}, {"primary_provider": "   "},
+            {"primary_provider": 7}, {"primary_provider": ["codex"]},
+            {"primary_provider": "codex", "fallback_provider": "missing-provider"},
+            {"primary_provider": "codex", "fallback_provider": "codex"},
+            {"primary_provider": "codex", "fallback_provider": 5},
+            {"primary_provider": "codex", "fallback_provider": True},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(CodexBridgeError) as caught:
+                    self.bridge.set_provider_policy(**kwargs)
+                self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+                self.assertEqual(path.read_bytes(), before_bad)
+        # Omitting fallback keeps it; null / "" / clear_fallback clears it.
+        self.assertEqual(self.bridge.set_provider_policy("codex")["fallback_provider"], "backup")
+        self.assertIsNone(self.bridge.set_provider_policy("backup", "")["fallback_provider"])
+        self.bridge.set_provider_policy("codex", "backup")
+        self.assertIsNone(self.bridge.set_provider_policy("codex", None)["fallback_provider"])
+        self.bridge.set_provider_policy("codex", "backup")
+        self.assertIsNone(self.bridge.set_provider_policy(fallback_provider="")["fallback_provider"])
+        self.bridge.set_provider_policy("codex", "backup")
+        self.assertIsNone(self.bridge.set_provider_policy(clear_fallback=True)["fallback_provider"])
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["provider_policy"], {"primary_provider": "codex", "fallback_provider": None})
+
+    def test_malformed_policy_state_reports_error_without_overwrite(self) -> None:
+        for malformed in ("broken", [], None, {}, {"fallback_provider": None}, {"primary_provider": "codex"},
+                          {"primary_provider": ""}, {"primary_provider": 5}, {"primary_provider": "codex", "fallback_provider": 9},
+                          {"primary_provider": "codex", "fallback_provider": ""}, {"primary_provider": "codex", "fallback_provider": "   "},
+                          {"primary_provider": "codex", "fallback_provider": "codex"}):
+            with self.subTest(malformed=malformed):
+                state = self.pending_state({})
+                state["provider_policy"] = malformed
+                path = self.write_state(state)
+                before = path.read_bytes()
+                for call in (self.bridge.get_provider_policy, self.bridge.set_provider_policy):
+                    with self.assertRaises(CodexBridgeError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, "STATE_CORRUPT")
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_quota_exhaustion_detection_is_precise(self) -> None:
+        for signal in (
+            "insufficient_quota", "Quota exceeded", "quota exhausted", "usage limit reached",
+            "usage limit exceeded", "usage limit hit", "usage limit exhausted",
+            "Rate limit reached for requests", "rate_limit_exceeded", "HTTP 429 Too Many Requests",
+            "status code 429", "error 429:", "billing hard limit reached", "Your credit balance is too low",
+            "credit balance exhausted", "credit balance is insufficient", "credit balance depleted",
+            "insufficient credits", "额度已耗尽", "配额用尽", "429", "429 Too Many Requests", "请求失败 (429)",
+        ):
+            with self.subTest(signal=signal):
+                self.assertIs(codex_bridge._is_quota_exhausted_error(signal), True)
+        for text in (
+            "", "Syntax error: unexpected token", "invalid JSON", "request timed out",
+            "401 Unauthorized", "403 Forbidden", "authentication failed", "invalid_api_key",
+            "connection reset by peer", "network is unreachable", "model gpt-5 not found",
+            "turn failed", "elapsed 429 ms", "took 429s", "code 429.5", "rate limit", "quota",
+            "limit exceeded", "credit balance check failed", "usage limit info", "usage limit remaining: 100",
+            "credit balance", "credit balance is fine", "usage limit", "usage limit warning", None, 429,
+        ):
+            with self.subTest(text=text):
+                self.assertIs(codex_bridge._is_quota_exhausted_error(text), False)
+
+    def _make_bridge(self, label: str, *, primary: str, fallback: str | None = None) -> CodexBridge:
+        home = self.root / ("home-" + label)
+        home.mkdir()
+        script = self.root / ("fake-" + label + ".py")
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "provider = next((p.split('=', 1)[1].strip('\"') for p in args if p.startswith('model_provider=')), '')\n"
+            "log = Path(os.environ['QUOTA_LOG'])\n"
+            "with log.open('a', encoding='utf-8') as handle:\n"
+            "    handle.write(json.dumps({'argv': args, 'provider': provider}) + '\\n')\n"
+            "def fail(message):\n"
+            "    print(json.dumps({'type': 'turn.failed', 'error': {'message': message}}), flush=True)\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': '" + REAL_THREAD + "'}), flush=True)\n"
+            "if provider == os.environ.get('QUOTA_FAIL_PROVIDER', 'codex'):\n"
+            "    fail(" + repr(primary) + ")\n"
+            "if " + repr(fallback) + ":\n"
+            "    fail(" + repr(fallback) + ")\n"
+            "out = args[args.index('-o') + 1] if '-o' in args else ''\n"
+            "if out:\n"
+            "    Path(out).write_text('backup answer', encoding='utf-8')\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'backup answer'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            launcher = self.root / ("fake-" + label + ".cmd")
+            launcher.write_text('@echo off\r\n"' + sys.executable + '" "' + str(script) + '" %*\r\n', encoding="utf-8")
+        else:
+            script.chmod(0o755)
+            launcher = script
+        (home / "config.toml").write_text(
+            'model = "' + SLASH_MODEL + '"\nmodel_provider = "codex"\nmodel_catalog_json = "policy-catalog.json"\n',
+            encoding="utf-8",
+        )
+        (home / "policy-catalog.json").write_text(json.dumps({"models": [
+            {"slug": SLASH_MODEL, "provider": "codex", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": SLASH_MODEL, "provider": "backup", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": ALT_MODEL, "provider": "codex", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": ALT_MODEL, "provider": "other", "supported_reasoning_levels": [{"effort": "high"}]},
+        ]}), encoding="utf-8")
+        return CodexBridge(codex_home=home, codex_bin=launcher)
+
+    def _log(self) -> list[dict[str, object]]:
+        path = self.root / "quota-log.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _run(self, bridge: CodexBridge, model: str = SLASH_MODEL, provider: str = "codex") -> dict[str, object]:
+        created = bridge.create_session(
+            str(self.workspace), "Quota", model=model, provider=provider, reasoning_effort="high", bind=True,
+        )
+        sent = bridge.send_task("do work", created["session_id"])
+        try:
+            return bridge.wait_session(sent["session_id"], 15)
+        finally:
+            with contextlib.suppress(CodexBridgeError):
+                bridge.delete_session(sent["session_id"])
+
+    def test_explicit_quota_errors_fall_back_once_and_report_source(self) -> None:
+        for label, message in (("insufficient", "insufficient_quota"), ("usage", "usage limit reached"), ("ratelimit", "HTTP 429 Too Many Requests")):
+            with self.subTest(message=message):
+                log_path = self.root / "quota-log.jsonl"
+                if log_path.exists():
+                    log_path.unlink()
+                with mock.patch.dict(os.environ, {"QUOTA_LOG": str(log_path)}):
+                    bridge = self._make_bridge(label, primary=message)
+                    self.assertEqual(bridge.set_provider_policy("codex", "backup")["fallback_provider"], "backup")
+                    done = self._run(bridge)
+                self.assertIs(done["completed"], True, done)
+                self.assertEqual(done["last_assistant_message"], "backup answer")
+                self.assertEqual(done["model_provider"], "backup")
+                self.assertEqual(done["provider_fallback"], {
+                    "from_provider": "codex", "to_provider": "backup", "reason": "quota_exhausted",
+                })
+                self.assertEqual([entry["provider"] for entry in self._log()], ["codex", "backup"])
+                turn = bridge._read_state()["last_turn"][done["session_id"]]
+                self.assertEqual(turn["provider"], "backup")
+                self.assertEqual(turn["provider_fallback"], done["provider_fallback"])
+
+    def test_non_quota_errors_never_fall_back(self) -> None:
+        for label, text in (
+            ("auth401", "401 Unauthorized: invalid API key"), ("auth403", "403 Forbidden"),
+            ("timeout", "request timed out after 30s"), ("syntax", "Syntax error: unexpected token"),
+            ("network", "connection reset by peer"), ("model", "model not found"),
+            ("credit-check", "credit balance check failed"), ("usage-info", "usage limit info"),
+        ):
+            with self.subTest(text=text):
+                log_path = self.root / "quota-log.jsonl"
+                if log_path.exists():
+                    log_path.unlink()
+                with mock.patch.dict(os.environ, {"QUOTA_LOG": str(log_path)}):
+                    bridge = self._make_bridge(label, primary=text)
+                    bridge.set_provider_policy("codex", "backup")
+                    done = self._run(bridge)
+                self.assertIs(done["completed"], False)
+                self.assertEqual(done.get("error"), text)
+                self.assertNotIn("provider_fallback", done)
+                self.assertEqual(done.get("model_provider"), "codex")
+                self.assertEqual([entry["provider"] for entry in self._log()], ["codex"])
+
+    def test_no_fallback_when_unconfigured_or_fallback_also_fails(self) -> None:
+        for label, fallback, configured in (
+            ("unconfigured", None, False), ("fallback-fails", "backup also hit usage limit", True),
+        ):
+            with self.subTest(label=label):
+                log_path = self.root / "quota-log.jsonl"
+                if log_path.exists():
+                    log_path.unlink()
+                with mock.patch.dict(os.environ, {"QUOTA_LOG": str(log_path)}):
+                    bridge = self._make_bridge(label, primary="insufficient_quota", fallback=fallback)
+                    if configured:
+                        bridge.set_provider_policy("codex", "backup")
+                    done = self._run(bridge)
+                self.assertIs(done["completed"], False)
+                self.assertEqual(
+                    [entry["provider"] for entry in self._log()], ["codex", "backup"] if configured else ["codex"],
+                )
+                if configured:
+                    self.assertEqual(done["error"], fallback)
+                    self.assertEqual(done["model_provider"], "backup")
+                    self.assertEqual(done["provider_fallback"]["to_provider"], "backup")
+                else:
+                    self.assertEqual(done["error"], "insufficient_quota")
+                    self.assertNotIn("provider_fallback", done)
+                    self.assertEqual(done.get("model_provider"), "codex")
+
+    def test_pinned_other_provider_and_missing_fallback_model_do_not_fall_back(self) -> None:
+        for label, model, policy_primary in (
+            ("pinned", SLASH_MODEL, "other"), ("no-fallback-model", ALT_MODEL, "codex"),
+        ):
+            with self.subTest(label=label):
+                log_path = self.root / "quota-log.jsonl"
+                if log_path.exists():
+                    log_path.unlink()
+                with mock.patch.dict(os.environ, {"QUOTA_LOG": str(log_path)}):
+                    bridge = self._make_bridge(
+                        label, primary="insufficient_quota", fallback="unexpected fallback invocation",
+                    )
+                    state = bridge._read_state()
+                    state["provider_policy"] = {"primary_provider": policy_primary, "fallback_provider": "backup"}
+                    bridge._write_state(state)
+                    created = bridge.create_session(
+                        str(self.workspace), "Pinned", model=model, provider="codex",
+                        reasoning_effort="high", bind=True,
+                    )
+                    sent = bridge.send_task("do work", created["session_id"])
+                    done = bridge.wait_session(sent["session_id"], 15)
+                self.assertIs(done["completed"], False)
+                self.assertNotIn("provider_fallback", done)
+                log = self._log()
+                if label == "pinned":
+                    # The session is pinned to 'codex' while the policy primary is 'other'.
+                    self.assertEqual([entry["provider"] for entry in log], ["codex"])
+                else:
+                    # ALT_MODEL is not offered by the fallback provider 'backup'.
+                    self.assertEqual([entry["provider"] for entry in log], ["codex"])
+                self.assertEqual(done.get("error"), "insufficient_quota")
+
+    def test_primary_provider_locks_model_selection_and_aligns_with_fallback(self) -> None:
+        self.write_catalog()
+        self.assertEqual(self.bridge.set_provider_policy("backup", "codex")["primary_provider"], "backup")
+        # Backup offers SLASH_MODEL too; omitting provider now locks the persisted primary.
+        created = self.bridge.create_session(str(self.workspace), "Primary", model=SLASH_MODEL, reasoning_effort="high", bind=False)
+        self.assertEqual(created["model_provider"], "backup")
+        session_id = created["session_id"]
+        self.assertEqual(self.bridge._read_state()["pending_sessions"][session_id]["provider"], "backup")
+        # Explicit provider still wins over the persisted primary.
+        explicit = self.bridge.create_session(
+            str(self.workspace), "Explicit", model=SLASH_MODEL, provider="codex", reasoning_effort="high", bind=False,
+        )
+        self.assertEqual(explicit["model_provider"], "codex")
+        # set_session_model without provider resolves via the persisted primary as well.
+        switched = self.bridge.set_session_model(session_id, model=SLASH_MODEL, reasoning_effort="high")
+        self.assertEqual(switched["model_provider"], "backup")
+        self.assertEqual(self.bridge._read_state()["pending_sessions"][session_id]["provider"], "backup")
+        switched_codex = self.bridge.set_session_model(session_id, model=SLASH_MODEL, provider="codex", reasoning_effort="high")
+        self.assertEqual(switched_codex["model_provider"], "codex")
+        # A model only offered outside the primary keeps the original unique-provider resolution.
+        other = self.bridge.create_session(str(self.workspace), "Other", model=ALT_MODEL, reasoning_effort="high", bind=False)
+        self.assertEqual(other["model_provider"], "other")
+        # The locked primary is eligible for quota fallback to the configured fallback provider.
+        log_path = self.root / "quota-log.jsonl"
+        with mock.patch.dict(os.environ, {"QUOTA_LOG": str(log_path), "QUOTA_FAIL_PROVIDER": "backup"}):
+            bridge = self._make_bridge("primary-backup", primary="insufficient_quota")
+            self.assertEqual(bridge.set_provider_policy("backup", "codex")["primary_provider"], "backup")
+            created = bridge.create_session(str(self.workspace), "Quota", model=SLASH_MODEL, reasoning_effort="high", bind=True)
+            self.assertEqual(created["model_provider"], "backup")
+            sent = bridge.send_task("do work", created["session_id"])
+            done = bridge.wait_session(sent["session_id"], 15)
+        self.assertIs(done["completed"], True, done)
+        self.assertEqual(done["model_provider"], "codex")
+        self.assertEqual(done["provider_fallback"], {"from_provider": "backup", "to_provider": "codex", "reason": "quota_exhausted"})
+        self.assertEqual([entry["provider"] for entry in self._log()], ["backup", "codex"])
+
+
 if __name__ == "__main__":
     unittest.main()

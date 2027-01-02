@@ -1084,6 +1084,43 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "codex_get_provider_policy",
+        "description": (
+            "Read the persistent Codex provider policy {primary_provider, fallback_provider}. "
+            "primary_provider defaults to 'codex'; fallback_provider is null unless chosen from "
+            "codex_list_models. An explicit quota/usage-limit failure on the primary retries once on "
+            "fallback_provider and reports provider_fallback {from_provider, to_provider, reason}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codex_set_provider_policy",
+        "description": (
+            "Update the persistent Codex provider policy. primary_provider and fallback_provider must "
+            "be provider ids from the live codex_list_models catalog; fallback_provider null or empty "
+            "clears it and must differ from primary_provider. Omitted fields keep their value. "
+            "Returns {ok, primary_provider, fallback_provider}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "primary_provider": {
+                    "type": "string",
+                    "description": "Optional provider id from codex_list_models to use as the primary channel.",
+                },
+                "fallback_provider": {
+                    "type": ["string", "null"],
+                    "description": "Optional provider id from codex_list_models to fall back to on explicit quota exhaustion; null or empty clears it.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "codex_cleanup_sessions",
         "description": (
             "Preview or run cleanup of bridge-managed Codex sessions. Per normalized workspace the newest "
@@ -1516,6 +1553,8 @@ CODEX_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
     "codex_bind_session": frozenset({"session_id", "workspace"}),
     "codex_set_session_model": frozenset({"session_id", "model", "provider", "reasoning_effort"}),
     "codex_delete_session": frozenset({"session_id"}),
+    "codex_get_provider_policy": frozenset(),
+    "codex_set_provider_policy": frozenset({"primary_provider", "fallback_provider"}),
     "codex_cleanup_sessions": frozenset({"workspace", "keep_per_workspace", "dry_run", "hard_delete", "min_age_sec"}),
     "codex_send_task": frozenset({"session_id", "prompt", "wait", "timeout_sec"}),
     "codex_wait_session": frozenset({"session_id", "timeout_sec"}),
@@ -1600,6 +1639,16 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     if name == "codex_delete_session":
         session_id = _nonempty_string(arguments, "session_id")
         return _success_result(bridge.delete_session(session_id), token)
+    if name == "codex_get_provider_policy":
+        return _success_result(bridge.get_provider_policy(), token)
+    if name == "codex_set_provider_policy":
+        primary_provider = arguments.get("primary_provider")
+        if primary_provider is not None and not isinstance(primary_provider, str):
+            raise RpcError(-32602, '"primary_provider" must be a string')
+        fallback_provider = arguments.get("fallback_provider", codex_bridge._UNSET)
+        if fallback_provider is not codex_bridge._UNSET and fallback_provider is not None and not isinstance(fallback_provider, str):
+            raise RpcError(-32602, '"fallback_provider" must be a string or null')
+        return _success_result(bridge.set_provider_policy(primary_provider, fallback_provider), token)
     if name == "codex_cleanup_sessions":
         workspace = _optional_nonempty_string(arguments, "workspace")
         keep_per_workspace = arguments.get("keep_per_workspace", 3)

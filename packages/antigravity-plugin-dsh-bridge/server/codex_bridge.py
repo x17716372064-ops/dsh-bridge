@@ -71,6 +71,18 @@ DAEMON_DEFAULT_TIMEOUT_SEC = 5.0
 _MODEL_CONFIG_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
 _WINDOWS_PATH_RE = re.compile(r"^[A-Za-z]:")
 _TURN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+DEFAULT_PROVIDER_POLICY = {"primary_provider": "codex", "fallback_provider": None}
+_UNSET = object()
+# Only explicit quota / usage-limit signals count; ordinary syntax, auth,
+# timeout, network or model errors must never trigger a provider fallback.
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"insufficient[_ ]quota|quota[_ ]?(?:exceeded|exhausted)|exceeded\s+(?:your\s+)?quota|out\s+of\s+quota"
+    r"|usage[_ ]?limit[\s_-]*(?:exceeded|reached|hit|exhausted)|billing\s+hard\s+limit|insufficient\s+credits?"
+    r"|credit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|depleted|insufficient)"
+    r"|rate[\s_-]*limit(?:s|ed|ing)?[\s_-]*(?:exceeded|reached|hit|error)|too\s+many\s+requests"
+    r"|额度(?:已)?耗尽|配额(?:已)?(?:耗尽|用尽)|用量上限|(?<![0-9A-Za-z_-])429(?![0-9A-Za-z_-])(?!\.\d)(?!\s*(?:ms|milliseconds?|seconds?|secs?|s)\b)",
+    re.IGNORECASE,
+)
 
 _REGISTRY_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, Any] = {}
@@ -342,6 +354,7 @@ def _default_state() -> dict[str, Any]:
         "deleted_sessions": {},
         "managed_session_ids": [],
         "archived_sessions": {},
+        "provider_policy": dict(DEFAULT_PROVIDER_POLICY),
     }
 
 
@@ -366,6 +379,27 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
             if trimmed and trimmed not in seen:
                 seen.add(trimmed)
                 state["managed_session_ids"].append(trimmed)
+    if "provider_policy" not in raw:
+        # Old states without the key keep the default; any present policy must
+        # be complete and valid, otherwise report corruption and never overwrite.
+        state["provider_policy"] = dict(DEFAULT_PROVIDER_POLICY)
+    else:
+        policy = raw.get("provider_policy")
+        primary = policy.get("primary_provider") if isinstance(policy, dict) else None
+        fallback = policy.get("fallback_provider") if isinstance(policy, dict) else None
+        valid = (
+            isinstance(policy, dict)
+            and {"primary_provider", "fallback_provider"} <= set(policy)
+            and isinstance(primary, str) and bool(primary.strip())
+            and (fallback is None or (isinstance(fallback, str) and bool(fallback.strip())))
+        )
+        if not valid:
+            raise CodexBridgeError("STATE_CORRUPT", "Bridge state provider_policy is incomplete or malformed.")
+        primary = primary.strip()
+        fallback = fallback.strip() if fallback is not None else None
+        if fallback == primary:
+            raise CodexBridgeError("STATE_CORRUPT", "Bridge state fallback_provider must differ from primary_provider.")
+        state["provider_policy"] = {"primary_provider": primary, "fallback_provider": fallback}
     archived = raw.get("archived_sessions")
     if isinstance(archived, dict):
         for key, value in archived.items():
@@ -449,6 +483,16 @@ def _trim(text: str, limit: int = 2000) -> str:
     value = text.strip()
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
+
+def _is_quota_exhausted_error(text: Any) -> bool:
+    """Return True only when ``text`` carries an explicit quota/limit signal."""
+    if not isinstance(text, str) or not text:
+        return False
+    return _QUOTA_EXHAUSTED_RE.search(text) is not None
+
+
+def _log_fallback_skip(reason: str) -> None:
+    print(f"codex-bridge: provider fallback skipped: {reason}", file=sys.stderr)
 
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WIN_SYNCHRONIZE = 0x00100000
@@ -1206,7 +1250,14 @@ class CodexBridge:
             and turn.get("worker_claimed") is True
         )
 
-    def _build_worker_command(self, session_id: str, turn_id: str, turn: Mapping[str, Any]) -> tuple[list[str], str, bool]:
+    def _build_worker_command(
+        self,
+        session_id: str,
+        turn_id: str,
+        turn: Mapping[str, Any],
+        *,
+        provider_override: str | None = None,
+    ) -> tuple[list[str], str, bool]:
         """Rebuild the codex argv from committed turn state (never trust job args)."""
         codex_bin = self._require_codex_bin()
         is_new = session_id.startswith(PENDING_PREFIX)
@@ -1214,13 +1265,18 @@ class CodexBridge:
         model = turn.get("model")
         reasoning_effort = turn.get("reasoning_effort")
         sandbox_mode = turn.get("sandbox_mode")
+        provider = provider_override if provider_override is not None else turn.get("provider")
         model = model if isinstance(model, str) and model else None
         reasoning_effort = reasoning_effort if isinstance(reasoning_effort, str) and reasoning_effort else None
         sandbox_mode = sandbox_mode if isinstance(sandbox_mode, str) and sandbox_mode in SANDBOX_MODES else None
+        provider = provider if isinstance(provider, str) and provider.strip() else None
         if is_new and (not workspace or not Path(workspace).is_dir()):
             raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
         output_path = self._output_path(turn_id)
-        args = self._build_command(codex_bin, session_id, is_new, workspace, sandbox_mode, model, reasoning_effort, output_path)
+        args = self._build_command(
+            codex_bin, session_id, is_new, workspace, sandbox_mode, model, reasoning_effort, output_path,
+            provider=provider,
+        )
         return args, workspace, is_new
 
     def _read_job(self, turn_id: str) -> dict[str, Any]:
@@ -1639,6 +1695,13 @@ class CodexBridge:
                 )
         return chosen
 
+    @staticmethod
+    def _preferred_provider(models: list[dict[str, Any]], model: Any, provider: Any, primary: str) -> Any:
+        """When provider is omitted, lock the persisted primary if it offers the model."""
+        if provider is None and any(item.get("id") == model and item.get("provider") == primary for item in models):
+            return primary
+        return provider
+
     # ----- binding and lifecycle -------------------------------------------
 
     def get_binding(self) -> dict[str, Any]:
@@ -1648,6 +1711,71 @@ class CodexBridge:
             "default_workspace": state.get("default_workspace"),
             "default_session_id": state.get("default_session_id"),
         }
+
+    # ----- provider policy (channel-neutral) --------------------------------
+
+    def _available_providers(self) -> set[str]:
+        return {
+            item["provider"]
+            for item in self.list_models()
+            if isinstance(item.get("provider"), str) and item["provider"].strip()
+        }
+
+    def get_provider_policy(self) -> dict[str, Any]:
+        policy = self._read_state()["provider_policy"]
+        return {
+            "ok": True,
+            "primary_provider": policy["primary_provider"],
+            "fallback_provider": policy["fallback_provider"],
+        }
+
+    def set_provider_policy(
+        self,
+        primary_provider: Any = None,
+        fallback_provider: Any = _UNSET,
+        clear_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Persist the primary / optional fallback provider after live catalog validation."""
+        if not isinstance(clear_fallback, bool):
+            raise CodexBridgeError("INVALID_REQUEST", "clear_fallback must be a boolean.")
+        state = self._read_state()
+        policy = state["provider_policy"]
+        providers = self._available_providers()
+        if primary_provider is None:
+            primary = policy["primary_provider"]
+        else:
+            if not isinstance(primary_provider, str) or not primary_provider.strip():
+                raise CodexBridgeError("INVALID_REQUEST", "primary_provider must be a non-empty string.")
+            primary = primary_provider.strip()
+            if primary not in providers:
+                raise CodexBridgeError(
+                    "INVALID_REQUEST",
+                    f"primary_provider '{primary}' is not an available provider in the live Codex catalog.",
+                )
+        if clear_fallback:
+            fallback: str | None = None
+        elif fallback_provider is _UNSET:
+            fallback = policy["fallback_provider"]
+        elif fallback_provider is None:
+            fallback = None
+        elif isinstance(fallback_provider, str):
+            candidate = fallback_provider.strip()
+            if not candidate:
+                fallback = None
+            else:
+                if candidate not in providers:
+                    raise CodexBridgeError(
+                        "INVALID_REQUEST",
+                        f"fallback_provider '{candidate}' is not an available provider in the live Codex catalog.",
+                    )
+                fallback = candidate
+        else:
+            raise CodexBridgeError("INVALID_REQUEST", "fallback_provider must be a non-empty string or null.")
+        if fallback is not None and fallback == primary:
+            raise CodexBridgeError("INVALID_REQUEST", "fallback_provider must differ from primary_provider.")
+        with self._state_transaction() as current:
+            current["provider_policy"] = {"primary_provider": primary, "fallback_provider": fallback}
+        return {"ok": True, "primary_provider": primary, "fallback_provider": fallback}
 
     def bind_session(self, session_id: str | None, workspace: str | None = None) -> dict[str, Any]:
         if session_id is None:
@@ -1724,7 +1852,10 @@ class CodexBridge:
             raise CodexBridgeError("INVALID_REQUEST", "provider/reasoning_effort require model.")
         effective_provider = provider
         if model is not None:
-            chosen = self._validate_model(self.list_models(), model, provider, reasoning_effort)
+            models = self.list_models()
+            primary = self._read_state()["provider_policy"]["primary_provider"] if provider is None else None
+            provider = self._preferred_provider(models, model, provider, primary) if primary else provider
+            chosen = self._validate_model(models, model, provider, reasoning_effort)
             effective_provider = provider if provider is not None else chosen.get("provider")
         now = _now_ms()
         session_id = PENDING_PREFIX + str(uuid.uuid4())
@@ -1787,7 +1918,10 @@ class CodexBridge:
         if not reservation.acquire():
             raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
         try:
-            chosen = self._validate_model(self.list_models(), model, provider, reasoning_effort)
+            models = self.list_models()
+            if provider is None:
+                provider = self._preferred_provider(models, model, provider, state["provider_policy"]["primary_provider"])
+            chosen = self._validate_model(models, model, provider, reasoning_effort)
             effective_provider = provider if provider is not None else chosen.get("provider")
             with self._state_transaction() as current:
                 session_id = _resolve_alias(current, session_id)
@@ -1844,6 +1978,8 @@ class CodexBridge:
         model: str | None,
         reasoning_effort: str | None,
         output_path: Path,
+        *,
+        provider: str | None = None,
     ) -> list[str]:
         if is_new:
             args = [
@@ -1857,6 +1993,8 @@ class CodexBridge:
             args += ["-m", model]
         if isinstance(reasoning_effort, str) and reasoning_effort:
             args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
+        if isinstance(provider, str) and provider:
+            args += ["-c", f'model_provider="{provider}"']
         if not is_new and sandbox_mode in SANDBOX_MODES:
             args += ["-c", f'sandbox_mode="{sandbox_mode}"']
         args.append("-")
@@ -2296,7 +2434,7 @@ class CodexBridge:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=5)
 
-    def _run_turn(
+    def _execute_codex_attempt(
         self,
         session_id: str,
         turn_id: str,
@@ -2304,17 +2442,14 @@ class CodexBridge:
         args: list[str],
         output_path: Path,
         is_new: bool,
-        reservation: _SessionReservation | None,
-        workspace: str = "",
-        job_path: Path | None = None,
-    ) -> None:
+        cwd: str | None,
+    ) -> dict[str, Any]:
+        """Execute one codex child to completion without settling the turn."""
         process: subprocess.Popen[str] | None = None
         failure: str | None = None
-        terminal_error: str | None = None
         last_item_message = ""
         new_thread_id: str | None = None
         returncode: int | None = None
-        cwd = workspace if workspace and Path(workspace).is_dir() else None
         try:
             # Re-check the .out path right before launching codex; the worker
             # must never let codex write through a link / reparse point.
@@ -2345,14 +2480,11 @@ class CodexBridge:
             except Exception:
                 recorded = False
             if not recorded:
-                # Never continue with an unregistered codex child: stop it,
-                # wait for exit, then settle the turn as failed.
-                terminal_error = "CODEX_PID_RECORD_FAILED"
+                # Never continue with an unregistered codex child: stop it and
+                # let the caller settle the turn as failed.
                 self._stop_process(process)
-                self._finish_turn(
-                    session_id, turn_id, "failed", "CODEX_PID_RECORD_FAILED", "", None, only_active=True,
-                )
-                return
+                return {"session_id": session_id, "failure": "CODEX_PID_RECORD_FAILED", "message": "",
+                        "returncode": None, "stderr": "", "pid_record_failed": True}
 
             def write_prompt() -> None:
                 try:
@@ -2410,8 +2542,9 @@ class CodexBridge:
             returncode = process.wait()
             stdin_thread.join(timeout=1.0)
             stderr_thread.join(timeout=1.0)
+            stderr_text = "".join(stderr_chunks)
             if failure is None and returncode != 0:
-                detail = _trim("".join(stderr_chunks)) or f"codex exec exited with code {returncode}"
+                detail = _trim(stderr_text) or f"codex exec exited with code {returncode}"
                 failure = detail
             if is_new and not new_thread_id:
                 failure = failure or "Codex did not report a thread_id in the thread.started event."
@@ -2423,31 +2556,141 @@ class CodexBridge:
                         final_message = written
             except OSError:
                 pass
-            self._finish_turn(
-                session_id,
-                turn_id,
-                "idle" if failure is None else "failed",
-                failure,
-                final_message,
-                returncode,
-            )
-            self._clear_codex_pid(session_id, turn_id)
+            return {"session_id": session_id, "failure": failure, "message": final_message,
+                    "returncode": returncode, "stderr": stderr_text, "pid_record_failed": False}
         except Exception as error:  # noqa: BLE001 - background worker must always settle state
             if process is not None and process.poll() is None:
                 with contextlib.suppress(OSError):
                     process.kill()
                 with contextlib.suppress(OSError):
                     process.wait(timeout=5)
-            detail = terminal_error or _trim(f"Codex execution failed: {error}")
-            self._finish_turn(session_id, turn_id, "failed", detail, last_item_message, None)
-            self._clear_codex_pid(session_id, turn_id)
+            detail = _trim(f"Codex execution failed: {error}")
+            return {"session_id": session_id, "failure": detail, "message": last_item_message,
+                    "returncode": None, "stderr": "", "pid_record_failed": False}
         finally:
             if process is not None:
                 for stream in (process.stdin, process.stdout, process.stderr):
                     if stream is not None:
                         with contextlib.suppress(OSError, ValueError):
                             stream.close()
-            reservation.release()
+
+    def _provider_fallback_plan(
+        self,
+        session_id: str,
+        turn_id: str,
+        failure: str | None,
+        stderr_text: str,
+    ) -> dict[str, str] | None:
+        """Return the single allowed quota fallback, or None when ineligible."""
+        if not (_is_quota_exhausted_error(failure) or _is_quota_exhausted_error(stderr_text)):
+            return None
+        try:
+            state = self._read_state()
+        except CodexBridgeError as error:
+            _log_fallback_skip(f"state unreadable: {error.code}")
+            return None
+        turn = state["last_turn"].get(session_id)
+        if not isinstance(turn, Mapping) or turn.get("turn_id") != turn_id:
+            return None
+        if turn.get("provider_fallback") is not None or turn.get("fallback_attempted") is True:
+            return None
+        policy = state["provider_policy"]
+        primary = policy["primary_provider"]
+        fallback = policy["fallback_provider"]
+        if not isinstance(fallback, str) or not fallback or fallback == primary:
+            return None
+        model = turn.get("model")
+        if not isinstance(model, str) or not model.strip():
+            return None
+        try:
+            models = self.list_models()
+        except CodexBridgeError as error:
+            _log_fallback_skip(f"catalog unreadable: {error.code}")
+            return None
+        current = turn.get("provider")
+        if not isinstance(current, str) or not current.strip():
+            candidates = {item.get("provider") for item in models if item.get("id") == model} - {None}
+            current = next(iter(candidates)) if len(candidates) == 1 else primary
+        current = current.strip()
+        # Only the configured primary (or an unspecified provider) falls back.
+        if current != primary or fallback == current:
+            return None
+        if not any(item.get("id") == model and item.get("provider") == fallback for item in models):
+            return None
+        return {"from_provider": current, "to_provider": fallback, "reason": "quota_exhausted"}
+
+    def _build_fallback_command(self, session_id: str, turn_id: str, provider: str) -> list[str] | None:
+        try:
+            state = self._read_state()
+            turn = state["last_turn"].get(session_id)
+            if not isinstance(turn, Mapping) or turn.get("turn_id") != turn_id:
+                return None
+            model = turn.get("model") if isinstance(turn.get("model"), str) and turn.get("model") else None
+            effort = turn.get("reasoning_effort") if isinstance(turn.get("reasoning_effort"), str) else None
+            sandbox = turn.get("sandbox_mode") if turn.get("sandbox_mode") in SANDBOX_MODES else None
+            return self._build_command(
+                self._require_codex_bin(), session_id, session_id.startswith(PENDING_PREFIX),
+                _safe_text(turn.get("workspace")), sandbox, model, effort, self._output_path(turn_id), provider=provider,
+            )
+        except CodexBridgeError as error:
+            _log_fallback_skip(f"retry command unavailable: {error.code}")
+            return None
+
+    def _begin_fallback_attempt(self, session_id: str, turn_id: str, plan: Mapping[str, str]) -> bool:
+        with self._state_transaction() as state:
+            turn = state["last_turn"].get(session_id)
+            if not isinstance(turn, dict) or turn.get("turn_id") != turn_id:
+                return False
+            turn.update(status="running", finished_at=None, error=None, returncode=None)
+            turn["provider"] = plan["to_provider"]
+            turn["provider_fallback"] = dict(plan)
+            turn["fallback_attempted"] = True
+        return True
+
+    def _run_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        prompt: str,
+        args: list[str],
+        output_path: Path,
+        is_new: bool,
+        reservation: _SessionReservation | None,
+        workspace: str = "",
+        job_path: Path | None = None,
+    ) -> None:
+        cwd = workspace if workspace and Path(workspace).is_dir() else None
+        try:
+            result = self._execute_codex_attempt(session_id, turn_id, prompt, args, output_path, is_new, cwd)
+            session_id = result["session_id"]
+            failure = result["failure"]
+            if failure is not None and not result["pid_record_failed"]:
+                plan = self._provider_fallback_plan(session_id, turn_id, failure, result["stderr"])
+                if plan is not None:
+                    retry_args = self._build_fallback_command(session_id, turn_id, plan["to_provider"])
+                    if retry_args is not None and self._begin_fallback_attempt(session_id, turn_id, plan):
+                        # Exactly one fallback attempt, never re-evaluated for another switch.
+                        result = self._execute_codex_attempt(
+                            session_id, turn_id, prompt, retry_args, output_path,
+                            session_id.startswith(PENDING_PREFIX), cwd,
+                        )
+                        session_id = result["session_id"]
+                        failure = result["failure"]
+            try:
+                if result["pid_record_failed"]:
+                    self._finish_turn(session_id, turn_id, "failed", "CODEX_PID_RECORD_FAILED", "", None, only_active=True)
+                else:
+                    self._finish_turn(
+                        session_id, turn_id, "idle" if failure is None else "failed",
+                        failure, result["message"], result["returncode"],
+                    )
+            except Exception as error:  # noqa: BLE001 - background worker must always settle state
+                detail = "CODEX_PID_RECORD_FAILED" if result["pid_record_failed"] else _trim(f"Codex execution failed: {error}")
+                self._finish_turn(session_id, turn_id, "failed", detail, result["message"], None)
+            self._clear_codex_pid(session_id, turn_id)
+        finally:
+            if reservation is not None:
+                reservation.release()
             with contextlib.suppress(OSError):
                 output_path.unlink()
             with contextlib.suppress(OSError):
@@ -2706,6 +2949,17 @@ class CodexBridge:
             if failed:
                 result["failed"] = True
                 result["error"] = error
+            if isinstance(turn, Mapping):
+                provider = turn.get("provider")
+                if isinstance(provider, str) and provider.strip():
+                    result["model_provider"] = provider
+                fallback = turn.get("provider_fallback")
+                if isinstance(fallback, Mapping) and fallback.get("to_provider"):
+                    result["provider_fallback"] = {
+                        "from_provider": fallback.get("from_provider"),
+                        "to_provider": fallback.get("to_provider"),
+                        "reason": fallback.get("reason", "quota_exhausted"),
+                    }
             return result
 
     # ----- listing ----------------------------------------------------------
@@ -3143,6 +3397,18 @@ def cleanup_sessions(
     return CodexBridge().cleanup_sessions(workspace, keep_per_workspace, dry_run, hard_delete, min_age_sec)
 
 
+def get_provider_policy() -> dict[str, Any]:
+    return CodexBridge().get_provider_policy()
+
+
+def set_provider_policy(
+    primary_provider: str | None = None,
+    fallback_provider: Any = _UNSET,
+    clear_fallback: bool = False,
+) -> dict[str, Any]:
+    return CodexBridge().set_provider_policy(primary_provider, fallback_provider, clear_fallback)
+
+
 def unarchive_session(session_id: str) -> dict[str, Any]:
     return CodexBridge().unarchive_session(session_id)
 
@@ -3291,6 +3557,7 @@ __all__ = [
     "ensure_daemon",
     "get_binding",
     "get_daemon_status",
+    "get_provider_policy",
     "health",
     "list_models",
     "list_sessions",
@@ -3299,6 +3566,7 @@ __all__ = [
     "resolve_codex_bin",
     "resolve_codex_home",
     "send_task",
+    "set_provider_policy",
     "set_session_model",
     "unarchive_session",
     "wait_session",
