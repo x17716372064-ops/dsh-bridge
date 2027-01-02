@@ -539,6 +539,60 @@ function Test-UninstallPreservesNonLocalDependency {
     Assert-True (-not (Test-Path -LiteralPath $fixture.AgyTarget)) 'uninstall should still remove the Antigravity plugin directory'
 }
 
+function Test-StaleStagingDirectoriesCleaned {
+    Write-Host '==> install removes only stale exact-pattern staging leftovers and keeps active or ordinary directories' -ForegroundColor Cyan
+    $fixture = New-TestFixture -Name 'stale-staging' -PatchMode None
+    $nodeModules = Join-Path $fixture.Profile 'node_modules'
+    $staleAgy = Join-Path $fixture.Agy '.dsh-bridge-staging-0123456789abcdef0123456789abcdef'
+    $staleDsh = Join-Path $nodeModules '.dsh-bridge-staging-fedcba9876543210fedcba9876543210'
+    $ordinary = Join-Path $fixture.Agy '.dsh-bridge-staging-not-a-guid'
+    $active = Join-Path $fixture.Agy '.dsh-bridge-staging-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $rejectedStale = Join-Path $fixture.Agy '.dsh-bridge-staging-11111111111111111111111111111111'
+    # A just-created, still-empty staging directory (directory mtime fresh).
+    $freshEmpty = Join-Path $fixture.Agy '.dsh-bridge-staging-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    $unrelated = Join-Path $fixture.Agy 'other-plugin'
+    foreach ($directory in @($staleAgy, $staleDsh, $ordinary, $active, $rejectedStale, $freshEmpty, $unrelated)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    Write-Utf8NoBom -Path (Join-Path $staleAgy 'plugin.json') -Text "{`"name`":`"dsh-bridge`",`"version`":`"0.0.1-stale`"}`n"
+    Write-Utf8NoBom -Path (Join-Path $staleDsh 'package.json') -Text "{`"name`":`"dsh-plugin-commander-bridge`"}`n"
+    Write-Utf8NoBom -Path (Join-Path $ordinary 'keep.txt') -Text "ordinary fixture`n"
+    Write-Utf8NoBom -Path (Join-Path $active 'staging.lock') -Text "active fixture`n"
+    Write-Utf8NoBom -Path (Join-Path $rejectedStale 'keep.txt') -Text "rejected fixture`n"
+    Write-Utf8NoBom -Path (Join-Path $unrelated 'plugin.json') -Text "{`"name`":`"dsh-bridge`"}`n"
+    $old = (Get-Date).ToUniversalTime().AddHours(-2)
+    foreach ($directory in @($staleAgy, $staleDsh, $rejectedStale)) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $directory -Recurse -Force)) {
+            $item.LastWriteTimeUtc = $old
+        }
+        (Get-Item -LiteralPath $directory -Force).LastWriteTimeUtc = $old
+    }
+
+    # First: a rejected configuration must not clean any staging residue.
+    $fixtureRejected = New-TestFixture -Name 'stale-staging-rejected' -PatchMode Unmanaged
+    $rejectedDir = Join-Path $fixtureRejected.Agy '.dsh-bridge-staging-22222222222222222222222222222222'
+    $null = New-Item -ItemType Directory -Path $rejectedDir -Force
+    Write-Utf8NoBom -Path (Join-Path $rejectedDir 'plugin.json') -Text "{`"name`":`"dsh-bridge`"}`n"
+    foreach ($item in @(Get-ChildItem -LiteralPath $rejectedDir -Recurse -Force)) { $item.LastWriteTimeUtc = $old }
+    (Get-Item -LiteralPath $rejectedDir -Force).LastWriteTimeUtc = $old
+    $rejected = Invoke-Install $fixtureRejected
+    Assert-True ($rejected.ExitCode -ne 0) 'unmanaged patch should still be rejected'
+    Assert-True (Test-Path -LiteralPath $rejectedDir -PathType Container) 'a rejected install must not delete staging directories'
+
+    $install = Invoke-Install $fixture
+    Assert-Equal 0 $install.ExitCode "install should succeed with stale staging directories present. Output:`n$($install.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $staleAgy)) 'stale exact-pattern Antigravity staging directory should be removed'
+    Assert-True (-not (Test-Path -LiteralPath $staleDsh)) 'stale exact-pattern DSH staging directory should be removed'
+    Assert-True (Test-Path -LiteralPath $ordinary -PathType Container) 'same-prefix ordinary directory must be preserved'
+    Assert-True (Test-Path -LiteralPath $active -PathType Container) 'recently active staging directory must be preserved'
+    Assert-True (Test-Path -LiteralPath $freshEmpty -PathType Container) 'just-created empty staging directory must be preserved by its own fresh mtime'
+    Assert-True (Test-Path -LiteralPath $unrelated -PathType Container) 'unrelated plugin directories must be preserved'
+    Assert-True (Test-Path -LiteralPath (Join-Path $fixture.AgyTarget 'plugin.json') -PathType Leaf) 'real Antigravity plugin should be installed'
+    $installedManifest = Read-Json (Join-Path $fixture.AgyTarget 'plugin.json')
+    Assert-True (-not (@($installedManifest.suggestedPrompts) -match '最多自动返修 2 次')) 'suggested prompts must not contain the old repair cap'
+    Assert-True (@($installedManifest.suggestedPrompts | Where-Object { $_ -match '不设固定次数上限' }).Count -ge 1) 'suggested prompts should describe the unbounded repair policy'
+}
+
 Write-Host "Using child PowerShell: $PowerShellExe" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
 try {
@@ -550,6 +604,7 @@ try {
     Test-ConflictLocalDependencyElsewhere
     Test-LegacyUninstall
     Test-UninstallPreservesNonLocalDependency
+    Test-StaleStagingDirectoriesCleaned
     Write-Host ''
     Write-Host "All dsh-bridge install tests passed ($($script:AssertionCount) assertions)." -ForegroundColor Green
 } finally {

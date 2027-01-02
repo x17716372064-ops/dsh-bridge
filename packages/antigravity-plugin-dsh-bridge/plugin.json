@@ -5,6 +5,6 @@
   "description": "Connect Antigravity to local DeepSeek Harness projects and sessions: browse workspaces, create or bind sessions, safely delete unused idle sessions, choose models with provider disambiguation, send task tickets, and wait for completion without blocking MCP tool calls.",
   "suggestedPrompts": [
     "先列出 DeepSeek Harness 项目和会话，选择项目创建命名会话或绑定默认会话，再把这份任务单发给它并启动后台等待。",
-    "审查 DeepSeek Harness 的完成结果；不通过时最多自动返修 2 次，仍不通过就停下向我汇报。"
+    "审查 DeepSeek Harness 的完成结果；不通过时返修不设固定次数上限，仅在无进展/退化/离线/不可逆风险时停下向我汇报。"
   ]
 }

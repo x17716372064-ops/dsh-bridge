@@ -20,7 +20,10 @@ names. List methods return Python lists; action methods return dicts carrying
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -57,12 +60,42 @@ PENDING_PREFIX = "codex-pending-"
 CODEX_VERSION_TIMEOUT_SEC = 10.0
 CODEX_DELETE_TIMEOUT_SEC = 30.0
 STATE_LOCK_TIMEOUT_SEC = 15.0
+WORKER_LOCK_TIMEOUT_SEC = 15.0
+DEFAULT_STALE_AFTER_SEC = 600.0
+STALE_JOB_AFTER_SEC = 600.0
 PREVIEW_MAX_CHARS = 120
 _MODEL_CONFIG_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
 _WINDOWS_PATH_RE = re.compile(r"^[A-Za-z]:")
+_TURN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 _REGISTRY_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, Any] = {}
+_DETACHED_WORKERS: list[Any] = []
+
+
+def _retain_detached_worker(process: Any) -> None:
+    """Remember a spawned worker so its handle is reaped without warnings."""
+    if not isinstance(process, subprocess.Popen):
+        return
+    with _REGISTRY_GUARD:
+        _DETACHED_WORKERS[:] = [item for item in _DETACHED_WORKERS if item.poll() is None]
+        _DETACHED_WORKERS.append(process)
+
+
+def _prune_detached_workers(wait_sec: float = 0.0) -> None:
+    with _REGISTRY_GUARD:
+        workers = list(_DETACHED_WORKERS)
+    if not workers:
+        return
+    for process in workers:
+        if wait_sec > 0 and process.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                process.wait(timeout=wait_sec)
+    with _REGISTRY_GUARD:
+        _DETACHED_WORKERS[:] = [item for item in workers if item.poll() is None]
+
+
+atexit.register(_prune_detached_workers, 0.0)
 
 
 class CodexBridgeError(Exception):
@@ -258,8 +291,12 @@ def _preview(raw: Any, fallback: Any = None) -> str:
 def resolve_codex_home() -> Path:
     override = os.environ.get("DSH_BRIDGE_CODEX_HOME", "").strip()
     if override:
-        return Path(override).expanduser()
-    return Path.home() / ".codex"
+        raw = os.path.expanduser(override)
+        # Lexically collapse `..` only: never follow symlinks/junctions here,
+        # so _turns_dir()/_worker_main() can still reject them explicitly.
+        return Path(os.path.normpath(os.path.abspath(raw)))
+    raw = str(Path.home() / ".codex")
+    return Path(os.path.normpath(os.path.abspath(raw)))
 
 
 def resolve_codex_bin() -> str:
@@ -383,6 +420,189 @@ def _trim(text: str, limit: int = 2000) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_WAIT_OBJECT_0 = 0x00000000
+_WIN_WAIT_TIMEOUT = 0x00000102
+_WIN_WAIT_FAILED = 0xFFFFFFFF
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_INVALID_PARAMETER = 87
+
+
+def _windows_kernel32() -> Any:
+    """Return a configured kernel32 winapi facade (tests may patch this)."""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """WaitForSingleObject-based probe; exit code 259 is *not* treated as alive."""
+    kernel32 = _windows_kernel32()
+    access = _WIN_PROCESS_QUERY_LIMITED_INFORMATION | _WIN_SYNCHRONIZE
+    handle = kernel32.OpenProcess(access, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == _WIN_ERROR_INVALID_PARAMETER:
+            return False
+        if error == _WIN_ERROR_ACCESS_DENIED:
+            return True
+        # Any other failure is uncertain; never risk reclaiming a live turn.
+        return True
+    try:
+        result = kernel32.WaitForSingleObject(handle, 0)
+        if result == _WIN_WAIT_OBJECT_0:
+            return False
+        if result == _WIN_WAIT_TIMEOUT:
+            return True
+        if result == _WIN_WAIT_FAILED:
+            error = ctypes.get_last_error()
+            if error == _WIN_ERROR_ACCESS_DENIED:
+                return True
+        # Unknown wait result: be conservative.
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_process_create_time(pid: int) -> int | None:
+    """Return the process creation FILETIME as an int, or None if unknown."""
+    from ctypes import wintypes
+
+    kernel32 = _windows_kernel32()
+    handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        creation = wintypes.FILETIME()
+        exit_time = wintypes.FILETIME()
+        kernel_time = wintypes.FILETIME()
+        user_time = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(creation), ctypes.byref(exit_time),
+            ctypes.byref(kernel_time), ctypes.byref(user_time),
+        ):
+            return None
+        return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _linux_process_start_time(pid: int) -> int | None:
+    stat = ""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        stat = ""
+    closing = stat.rfind(")")
+    if closing < 0:
+        return None
+    fields = stat[closing + 2:].split()
+    if len(fields) <= 19:
+        return None
+    return int(fields[19]) if fields[19].isdigit() else None
+
+
+def _process_create_time(pid: Any) -> int | None:
+    """Best-effort process birth marker used to detect PID reuse."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    value: int | None = None
+    try:
+        if os.name == "nt":
+            value = _windows_process_create_time(pid)
+        elif sys.platform.startswith("linux"):
+            value = _linux_process_start_time(pid)
+    except Exception:
+        value = None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _posix_pid_alive(pid: int) -> bool:
+    """POSIX probe: only ever waitpid() the exact target pid, never -1."""
+    try:
+        os.waitpid(pid, getattr(os, "WNOHANG", 1))
+    except ChildProcessError:
+        # Not our direct child (or already reaped by its own parent).
+        _ = pid
+    except OSError:
+        # Permission/platform limitation: fall through to the kill probe.
+        _ = pid
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        return True
+    # A zombie still accepts signal 0 but is not a running worker.
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+            closing = stat.rfind(")")
+            if closing >= 0 and stat[closing + 2:closing + 3] == "Z":
+                return False
+        except OSError:
+            # /proc may be unavailable; the kill probe above already succeeded.
+            return True
+    return True
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    """Best-effort liveness probe that treats permission errors as alive."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            return _windows_pid_alive(pid)
+        return _posix_pid_alive(pid)
+    except PermissionError:
+        return True
+    except OSError as error:
+        if getattr(error, "winerror", None) == 5 or error.errno == errno.EPERM:
+            return True
+        # Unknown probe failures are treated conservatively as alive.
+        return True
+    except Exception:
+        # ctypes or platform failures are uncertain; never report as dead.
+        return True
+
+
+def _is_valid_turn_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(_TURN_ID_RE.fullmatch(value))
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """True for symlinks / reparse points (and when the check itself fails)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if getattr(info, "st_reparse_tag", 0) not in (0, None):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    if isinstance(attrs, int) and attrs & 0x0400:
+        return True
+    return bool(getattr(info, "st_mode", 0) & 0o120000 == 0o120000)
+
+
 class CodexBridge:
     """Deep module implementing the Codex backend bridge semantics."""
 
@@ -393,6 +613,7 @@ class CodexBridge:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        stale_after_sec: float | None = None,
     ) -> None:
         home = resolve_codex_home() if codex_home is None else Path(os.fspath(codex_home)).expanduser()
         self.codex_home = home
@@ -400,6 +621,13 @@ class CodexBridge:
         self._clock = clock
         self._sleep = sleep
         self._home_key = os.path.normcase(str(home.resolve()))
+        if stale_after_sec is None:
+            raw_stale = os.environ.get("DSH_BRIDGE_CODEX_STALE_AFTER_SEC", "").strip()
+            try:
+                stale_after_sec = float(raw_stale) if raw_stale else DEFAULT_STALE_AFTER_SEC
+            except ValueError:
+                stale_after_sec = DEFAULT_STALE_AFTER_SEC
+        self._stale_after_sec = max(0.0, float(stale_after_sec))
 
     @property
     def state_path(self) -> Path:
@@ -422,7 +650,453 @@ class CodexBridge:
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
         env["CODEX_HOME"] = str(self.codex_home)
+        # Explicit codex_home must propagate so resolve_codex_home() in the
+        # worker matches the parent even when no env override was set.
+        env["DSH_BRIDGE_CODEX_HOME"] = str(self.codex_home)
         return env
+
+    # ----- detached worker jobs --------------------------------------------
+
+    def _turns_dir(self) -> Path:
+        turns = self.codex_home / "bridge-turns"
+        if _is_link_or_reparse(self.codex_home) or _is_link_or_reparse(turns):
+            raise CodexBridgeError("INVALID_REQUEST", "bridge-turns directory must not be a link or reparse point.")
+        return turns
+
+    def _job_path(self, turn_id: str) -> Path:
+        if not _is_valid_turn_id(turn_id):
+            raise CodexBridgeError("INVALID_REQUEST", "turn_id must be a canonical UUID.")
+        return self._turns_dir() / f"{turn_id}.job.json"
+
+    def _output_path(self, turn_id: str) -> Path:
+        if not _is_valid_turn_id(turn_id):
+            raise CodexBridgeError("INVALID_REQUEST", "turn_id must be a canonical UUID.")
+        return self._turns_dir() / f"{turn_id}.out"
+
+    def _remove_job_file(self, turn_id: str) -> bool:
+        if not _is_valid_turn_id(turn_id):
+            return False
+        try:
+            turns = self._turns_dir()
+            path = turns / f"{turn_id}.job.json"
+            if path.parent != turns or _is_link_or_reparse(path) or _is_link_or_reparse(turns):
+                return False
+            with contextlib.suppress(OSError):
+                path.unlink()
+        except (CodexBridgeError, OSError):
+            # Job cleanup is best-effort; a missing/unsafe path needs no action.
+            return False
+        return not path.exists()
+
+    def _write_job_file(self, job_path: Path, job: Mapping[str, Any]) -> None:
+        """Atomically persist a credential-free worker job (owner-readable)."""
+        turn_id = job.get("turn_id")
+        if not _is_valid_turn_id(turn_id):
+            raise CodexBridgeError("INVALID_REQUEST", "turn_id must be a canonical UUID.")
+        turns = self._turns_dir()
+        expected = turns / f"{turn_id}.job.json"
+        if job_path != expected:
+            raise CodexBridgeError("INVALID_REQUEST", "Worker job path must stay inside bridge-turns.")
+        turns.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_reparse(turns) or _is_link_or_reparse(job_path):
+            raise CodexBridgeError("INVALID_REQUEST", "Worker job path must not be a link or reparse point.")
+        descriptor, temp_name = tempfile.mkstemp(prefix=".turn-job-", suffix=".tmp", dir=str(turns))
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(job, handle, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temp_path, 0o600)
+            if _is_link_or_reparse(job_path):
+                raise CodexBridgeError("INVALID_REQUEST", "Refusing to replace a linked job path.")
+            os.replace(temp_path, job_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temp_path.unlink()
+            raise
+
+    def _spawn_worker(self, job_path: Path) -> tuple[subprocess.Popen[Any], bool]:
+        """Start a console-less worker; return ``(process, job_breakaway_requested)``.
+
+        Windows uses CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP. The legacy
+        console-detach flag is deliberately never passed: losing the console
+        handle makes grandchild processes such as codex.exe/git.exe flash
+        visible console windows, and Windows ignores CREATE_NO_WINDOW when the
+        console-detach flag is combined with it.
+
+        The returned boolean / persisted ``worker_job_breakaway`` only means
+        the CREATE_BREAKAWAY_FROM_JOB flag was accepted for this spawn; it does
+        NOT guarantee the worker escaped an ancestor Job that forbids
+        breakaway (nested jobs can still contain the child). Some host jobs
+        reject breakaway outright (ERROR_ACCESS_DENIED); we then retry without
+        that flag and record ``worker_job_breakaway: false``. POSIX uses
+        ``start_new_session`` and reports breakaway as False.
+        """
+        normalized_job = os.path.normpath(os.path.abspath(os.path.expanduser(str(job_path))))
+        command = [sys.executable, str(Path(__file__).resolve()), "--run-turn-file", normalized_job]
+        env = self._subprocess_env()
+        env["DSH_BRIDGE_CODEX_HOME"] = os.path.normpath(
+            os.path.abspath(os.path.expanduser(str(self.codex_home)))
+        )
+        if self._codex_bin is not None:
+            env["DSH_BRIDGE_CODEX_BIN"] = self._codex_bin
+        options: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+            "env": env,
+        }
+        if os.name == "nt":
+            base_flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+            breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+            try:
+                process = subprocess.Popen(command, creationflags=base_flags | breakaway_flag, **options)
+                breakaway = True
+            except OSError as error:
+                # Host job policy denied breakaway: retry without it and be
+                # explicit in state that the worker stays in the host job.
+                if getattr(error, "winerror", None) not in (None, 5, 87):
+                    raise
+                process = subprocess.Popen(command, creationflags=base_flags, **options)
+                breakaway = False
+        else:  # pragma: no cover - exercised on POSIX hosts
+            options["start_new_session"] = True
+            process = subprocess.Popen(command, **options)
+            breakaway = False
+        _retain_detached_worker(process)
+        return process, breakaway
+
+    @staticmethod
+    def _turn_is_stale(turn: Mapping[str, Any], stale_after_sec: float) -> bool:
+        """Legacy records without a worker_pid become recoverable after a grace period."""
+        if turn.get("worker_pid") is not None:
+            return False
+        started = _as_int(turn.get("started_at"))
+        # Unknown or non-epoch sentinel timestamps are not proof of staleness;
+        # leave those records alone rather than risk killing a live legacy turn.
+        if started is None or started < 1_000_000_000_000:
+            return False
+        return (_now_ms() - started) >= int(stale_after_sec * 1000)
+
+    @staticmethod
+    def _has_worker_pid(turn: Mapping[str, Any]) -> bool:
+        pid = turn.get("worker_pid")
+        return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+    def _turn_is_dead(self, turn: Mapping[str, Any]) -> bool:
+        # A live codex child keeps the turn alive even if the worker PID has
+        # exited (or was reused); permission-uncertain probes count as alive.
+        codex_pid = turn.get("codex_pid")
+        if isinstance(codex_pid, int) and not isinstance(codex_pid, bool) and codex_pid > 0:
+            try:
+                if _is_pid_alive(codex_pid):
+                    stored_codex = _as_int(turn.get("codex_create_time"))
+                    current_codex = _process_create_time(codex_pid)
+                    if stored_codex is None or stored_codex <= 0 or current_codex is None or current_codex == stored_codex:
+                        return False
+            except (PermissionError, OSError):
+                # Uncertain codex liveness: never reclaim this turn.
+                return False
+            except Exception:
+                return False
+        if not self._has_worker_pid(turn):
+            return self._turn_is_stale(turn, self._stale_after_sec)
+        pid = turn.get("worker_pid")
+        try:
+            if not _is_pid_alive(pid):
+                return True
+        except PermissionError:
+            # Permission denied is not proof of exit; keep the turn running.
+            return False
+        except OSError:
+            # Any other probe failure is uncertain; never risk killing a live turn.
+            return False
+        # The PID is alive; compare its creation time to detect PID reuse.
+        stored = _as_int(turn.get("worker_create_time"))
+        if stored is not None and stored > 0:
+            current = _process_create_time(pid)
+            if current is not None and current != stored:
+                # Same numeric PID now belongs to a different process: the
+                # original worker is gone.
+                return True
+        return False
+
+    def _reclaim_if_dead(
+        self,
+        state: dict[str, Any],
+        session_id: str,
+        *,
+        include_legacy: bool = True,
+        origin_locks_held: bool = False,
+    ) -> bool:
+        """Atomically fail a starting/running turn whose worker has exited.
+
+        Must be called inside ``_state_transaction``. The liveness probe runs
+        under the state lock; afterwards the persisted record is re-read and
+        its turn_id re-checked so a freshly started turn is never reclaimed.
+        """
+        turn = state["last_turn"].get(session_id)
+        if not isinstance(turn, dict) or turn.get("status") not in ("starting", "running"):
+            return False
+        turn_id = turn.get("turn_id")
+        if not include_legacy and not self._has_worker_pid(turn):
+            return False
+        if not self._has_worker_pid(turn) and not origin_locks_held:
+            # A promoted legacy turn may still be owned under its origin
+            # placeholder lock; if that lock is held, never reclaim here.
+            origin = turn.get("origin_session_id")
+            if isinstance(origin, str) and origin and origin != session_id:
+                origin_lock = self._session_reservation(origin)
+                if not origin_lock.acquire():
+                    return False
+                origin_lock.release()
+        if not self._turn_is_dead(turn):
+            return False
+        fresh = self._read_state()
+        fresh_turn = fresh["last_turn"].get(session_id)
+        if (
+            not isinstance(fresh_turn, Mapping)
+            or fresh_turn.get("turn_id") != turn_id
+            or fresh_turn.get("status") not in ("starting", "running")
+        ):
+            # Another turn replaced the probed record; keep the fresh state.
+            state.clear()
+            state.update(fresh)
+            return False
+        has_pid = self._has_worker_pid(turn)
+        turn["status"] = "failed"
+        turn["error"] = "WORKER_EXITED_UNEXPECTEDLY" if has_pid else "ORPHAN_RUNNING_RECOVERED"
+        turn["finished_at"] = _now_ms()
+        if not has_pid:
+            turn["recovered"] = True
+        if isinstance(turn_id, str) and turn_id:
+            self._remove_job_file(turn_id)
+        return True
+
+    def _reclaim_dead_turn(
+        self,
+        session_id: str,
+        *,
+        include_legacy: bool = True,
+        deadline: float | None = None,
+        lock_timeout: float | None = None,
+    ) -> bool:
+        """Reclaim a dead turn after acquiring the session reservation.
+
+        Legacy records without worker_pid must hold the session reservation to
+        prove no live worker is running. A caller budget of zero performs one
+        non-blocking attempt; state is only rewritten when something changed.
+        """
+        try:
+            state = self._read_state()
+            turn = state["last_turn"].get(session_id)
+            if not isinstance(turn, Mapping) or turn.get("status") not in ("starting", "running"):
+                return False
+            if not include_legacy and not self._has_worker_pid(turn):
+                return False
+            # Legacy records without a worker pid may have been promoted from a
+            # pending placeholder; both the current and origin session locks
+            # must be free to prove no live worker still owns the turn.
+            lock_ids = [session_id]
+            if not self._has_worker_pid(turn):
+                origin = turn.get("origin_session_id")
+                if isinstance(origin, str) and origin and origin != session_id:
+                    lock_ids.append(origin)
+            reservations: list[_SessionReservation] = []
+            try:
+                for lock_id in lock_ids:
+                    candidate = self._session_reservation(lock_id)
+                    acquired = candidate.acquire()
+                    if not acquired:
+                        if deadline is None:
+                            return False
+                        while not acquired and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                            acquired = candidate.acquire()
+                    if not acquired:
+                        # A session lock is still held: a live worker owns this turn.
+                        return False
+                    reservations.append(candidate)
+                # Budget the state-lock wait from the caller's remaining
+                # deadline measured only after every session lock is held.
+                state_lock_timeout = lock_timeout
+                if state_lock_timeout is None:
+                    if deadline is None:
+                        state_lock_timeout = STATE_LOCK_TIMEOUT_SEC
+                    else:
+                        state_lock_timeout = max(0.0, deadline - self._clock())
+                elif deadline is not None:
+                    state_lock_timeout = min(state_lock_timeout, max(0.0, deadline - self._clock()))
+                try:
+                    self.codex_home.mkdir(parents=True, exist_ok=True)
+                    with _exclusive_lock(
+                        self._state_lock_path,
+                        f"state:{self._home_key}",
+                        max(0.0, state_lock_timeout),
+                    ):
+                        current = self._read_state()
+                        changed = self._reclaim_if_dead(
+                            current,
+                            session_id,
+                            include_legacy=include_legacy,
+                            origin_locks_held=True,
+                        )
+                        if changed:
+                            self._write_state(current)
+                        return changed
+                except TimeoutError:
+                    # State lock busy: do not wait or write; caller retries.
+                    return False
+            finally:
+                for held in reversed(reservations):
+                    held.release()
+        except (CodexBridgeError, TimeoutError, OSError):
+            # Lock contention is transient; callers must never misreport a
+            # possibly live turn as failed just because inspection failed.
+            return False
+
+    def _claim_worker_turn(self, session_id: str, turn_id: str) -> str:
+        """Atomically claim a starting turn for this worker process.
+
+        Returns ``"claimed"`` when this worker now owns the turn, ``"duplicate"``
+        when another live PID already claimed it, or ``"inactive"`` when the
+        turn was canceled/replaced/mismatched.
+        """
+        own_pid = os.getpid()
+        with self._state_transaction() as state:
+            turn = state["last_turn"].get(session_id)
+            if not isinstance(turn, dict) or turn.get("status") not in ("starting", "running"):
+                return "inactive"
+            if turn.get("turn_id") != turn_id:
+                return "inactive"
+            status = turn.get("status")
+            pid = turn.get("worker_pid")
+            if status == "running":
+                if turn.get("worker_claimed") is True:
+                    # Already claimed (even if worker_pid equals our own PID):
+                    # a second claim attempt must never execute the turn twice.
+                    return "duplicate"
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    if pid == own_pid:
+                        # First claim of a running turn already stamped with our
+                        # PID: record ownership atomically before returning.
+                        turn["worker_claimed"] = True
+                        return "claimed"
+                    return "duplicate"
+                # running without a pid is inconsistent; treat as inactive.
+                return "inactive"
+            if pid is not None and pid != own_pid:
+                return "duplicate"
+            if turn.get("worker_claimed") is True:
+                return "duplicate"
+            if status == "starting":
+                turn["status"] = "running"
+                turn["worker_pid"] = own_pid
+                turn["worker_create_time"] = _process_create_time(own_pid)
+            turn["worker_claimed"] = True
+            return "claimed"
+
+    def _worker_holds_claim(self, session_id: str, turn_id: str) -> bool:
+        """True only if this process provably owns the active turn claim."""
+        try:
+            state = self._read_state()
+        except CodexBridgeError:
+            return False
+        turn = state["last_turn"].get(session_id)
+        return (
+            isinstance(turn, Mapping)
+            and turn.get("turn_id") == turn_id
+            and turn.get("status") == "running"
+            and turn.get("worker_pid") == os.getpid()
+            and turn.get("worker_claimed") is True
+        )
+
+    def _build_worker_command(self, session_id: str, turn_id: str, turn: Mapping[str, Any]) -> tuple[list[str], str, bool]:
+        """Rebuild the codex argv from committed turn state (never trust job args)."""
+        codex_bin = self._require_codex_bin()
+        is_new = session_id.startswith(PENDING_PREFIX)
+        workspace = _safe_text(turn.get("workspace"))
+        model = turn.get("model")
+        reasoning_effort = turn.get("reasoning_effort")
+        sandbox_mode = turn.get("sandbox_mode")
+        model = model if isinstance(model, str) and model else None
+        reasoning_effort = reasoning_effort if isinstance(reasoning_effort, str) and reasoning_effort else None
+        sandbox_mode = sandbox_mode if isinstance(sandbox_mode, str) and sandbox_mode in SANDBOX_MODES else None
+        if is_new and (not workspace or not Path(workspace).is_dir()):
+            raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
+        output_path = self._output_path(turn_id)
+        args = self._build_command(codex_bin, session_id, is_new, workspace, sandbox_mode, model, reasoning_effort, output_path)
+        return args, workspace, is_new
+
+    def _read_job(self, turn_id: str) -> dict[str, Any]:
+        """Read and validate a job bound to ``turn_id`` inside bridge-turns."""
+        if not _is_valid_turn_id(turn_id):
+            raise CodexBridgeError("INVALID_REQUEST", "turn_id must be a canonical UUID.")
+        turns = self._turns_dir()
+        if _is_link_or_reparse(turns):
+            raise CodexBridgeError("INVALID_REQUEST", "bridge-turns must not be a link or reparse point.")
+        job_path = turns / f"{turn_id}.job.json"
+        if _is_link_or_reparse(job_path):
+            raise CodexBridgeError("INVALID_REQUEST", "Worker job file must not be a link or reparse point.")
+        try:
+            raw = json.loads(job_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            raise CodexBridgeError("WORKER_JOB_MISSING", "Worker job file is missing.") from error
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise CodexBridgeError("WORKER_JOB_INVALID", f"Unable to read worker job file: {type(error).__name__}") from error
+        if not isinstance(raw, Mapping):
+            raise CodexBridgeError("WORKER_JOB_INVALID", "Worker job file is not a JSON object.")
+        if raw.get("turn_id") != turn_id:
+            raise CodexBridgeError("WORKER_JOB_INVALID", "Worker job turn_id does not match the requested turn.")
+        if "output_path" in raw and raw.get("output_path") != str(self._output_path(turn_id)):
+            raise CodexBridgeError("WORKER_JOB_INVALID", "Worker job contains an unexpected output_path.")
+        if "args" in raw:
+            raise CodexBridgeError("WORKER_JOB_INVALID", "Worker job must not carry prebuilt codex arguments.")
+        session_id = raw.get("session_id")
+        prompt = raw.get("prompt")
+        if not isinstance(session_id, str) or not session_id or not isinstance(prompt, str):
+            raise CodexBridgeError("WORKER_JOB_INVALID", "Worker job is missing session_id or prompt.")
+        return {
+            "turn_id": turn_id,
+            "session_id": session_id,
+            "prompt": prompt,
+            "job_path": job_path,
+        }
+
+    def _settle_job_session_mismatch(self, turn_id: str, job_session_id: str, detail: str) -> bool:
+        """Fail a starting turn whose committed session differs from the job."""
+        if not _is_valid_turn_id(turn_id):
+            return False
+        if not isinstance(job_session_id, str) or not job_session_id:
+            return False
+        own_pid = os.getpid()
+        try:
+            with self._state_transaction() as state:
+                for turn in state["last_turn"].values():
+                    if (
+                        isinstance(turn, dict)
+                        and turn.get("turn_id") == turn_id
+                        and turn.get("status") == "starting"
+                        and turn.get("worker_pid") in (None, 0, own_pid)
+                        and not turn.get("worker_claimed")
+                        and job_session_id
+                    ):
+                        turn["status"] = "failed"
+                        turn["finished_at"] = _now_ms()
+                        turn["error"] = detail
+                        turn["returncode"] = None
+                        return True
+        except CodexBridgeError:
+            # State lock contention: leave settlement to the next liveness probe.
+            return False
+        return False
 
     # ----- persistent bridge state -----------------------------------------
 
@@ -884,7 +1558,10 @@ class CodexBridge:
                 if session_id in current["deleted_sessions"]:
                     raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
                 turn = current["last_turn"].get(session_id)
-                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running"):
+                    self._reclaim_if_dead(current, session_id)
+                    turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running", "deleting"):
                     raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
                 pending = current["pending_sessions"].get(session_id)
                 if isinstance(pending, dict):
@@ -978,18 +1655,27 @@ class CodexBridge:
         if is_new and not isinstance(pending, Mapping):
             raise CodexBridgeError("SESSION_NOT_FOUND", f"Pending session '{session_id}' was not found.")
         codex_bin = self._require_codex_bin()
+        turn_id = str(uuid.uuid4())
+        # Derive and validate turn file paths BEFORE taking the session lock:
+        # a path-validation failure must never leak the reservation.
+        output_path = self._output_path(turn_id)
+        job_path = self._job_path(turn_id)
         reservation = self._session_reservation(session_id)
         if not reservation.acquire():
             raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
-        turn_id = str(uuid.uuid4())
-        output_path = self.codex_home / "bridge-turns" / f"{turn_id}.out"
         try:
+            # Phase 1: commit a visible "starting" record before writing any
+            # job or spawning a worker. If this transaction fails, no worker
+            # exists yet and nothing is executed.
             with self._state_transaction() as current:
                 session_id = _resolve_alias(current, session_id)
                 if session_id in current["deleted_sessions"]:
                     raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
                 turn = current["last_turn"].get(session_id)
-                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running"):
+                    self._reclaim_if_dead(current, session_id)
+                    turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running", "deleting"):
                     raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
                 pending = current["pending_sessions"].get(session_id)
                 row = None if isinstance(pending, Mapping) else self._find_db_row(session_id)
@@ -1021,13 +1707,12 @@ class CodexBridge:
                 sandbox_mode = pick("sandbox_mode")
                 if is_new and (not workspace or not Path(workspace).is_dir()):
                     raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                args = self._build_command(
-                    codex_bin, session_id, is_new, workspace, sandbox_mode, model, reasoning_effort, output_path
-                )
+                self._turns_dir().mkdir(parents=True, exist_ok=True)
+                if _is_link_or_reparse(output_path) or _is_link_or_reparse(job_path):
+                    raise CodexBridgeError("INVALID_REQUEST", "Turn files must not be links or reparse points.")
                 current["last_turn"][session_id] = {
                     "turn_id": turn_id,
-                    "status": "running",
+                    "status": "starting",
                     "started_at": _now_ms(),
                     "finished_at": None,
                     "last_assistant_message": "",
@@ -1037,23 +1722,83 @@ class CodexBridge:
                     "provider": pick("provider"),
                     "reasoning_effort": reasoning_effort,
                     "sandbox_mode": sandbox_mode,
+                    "workspace": workspace,
+                    "worker_pid": None,
+                    "worker_started_at": None,
+                    "worker_create_time": None,
+                    "worker_job_breakaway": None,
                 }
                 if isinstance(pending, dict):
                     pending["updated_at"] = _now_ms()
-            thread = threading.Thread(
-                target=self._run_turn,
-                args=(session_id, turn_id, prompt, args, output_path, is_new, reservation, workspace),
-                name=f"codex-bridge-{session_id[:8]}",
-                daemon=True,
-            )
+
+            # Phase 2: write a credential-free job bound to this turn_id.
+            job = {"version": 2, "turn_id": turn_id, "session_id": session_id, "prompt": prompt}
             try:
-                thread.start()
-            except RuntimeError as error:
-                self._finish_turn(session_id, turn_id, "failed", f"Unable to start worker: {error}", "", None)
-                raise CodexBridgeError("INTERNAL_ERROR", "Unable to start the Codex worker thread.") from error
-        except BaseException:
+                self._write_job_file(job_path, job)
+            except Exception as error:  # noqa: BLE001 - settle state on any write failure
+                detail = _trim(f"Unable to write worker job: {error}", 500)
+                self._settle_failed_turn(session_id, turn_id, detail)
+                self._remove_job_file(turn_id)
+                raise CodexBridgeError("INTERNAL_ERROR", detail) from error
+
+            # Phase 3: spawn the detached worker and register its identity.
+            process: Any = None
+            worker_pid: int | None = None
+            worker_create_time: int | None = None
+            breakaway = False
+            try:
+                spawned = self._spawn_worker(job_path)
+                if isinstance(spawned, tuple):
+                    process, breakaway = spawned
+                else:
+                    process = spawned
+                worker_pid = _as_int(getattr(process, "pid", None))
+                if worker_pid is None or worker_pid <= 0:
+                    raise OSError("worker process did not report a pid")
+                worker_create_time = _process_create_time(worker_pid)
+            except Exception as error:  # noqa: BLE001 - any spawn failure must settle state
+                detail = _trim(f"Unable to start detached worker: {error}", 500)
+                self._settle_failed_turn(session_id, turn_id, detail)
+                self._remove_job_file(turn_id)
+                raise CodexBridgeError("INTERNAL_ERROR", detail) from error
+
+            # Phase 4: publish running + worker identity. If this fails or the
+            # turn was canceled meanwhile, stop the child and clean up.
+            published = False
+            try:
+                with self._state_transaction() as current:
+                    turn = current["last_turn"].get(session_id)
+                    if (
+                        isinstance(turn, dict)
+                        and turn.get("turn_id") == turn_id
+                        and turn.get("status") == "starting"
+                    ):
+                        turn["status"] = "running"
+                        turn["worker_pid"] = worker_pid
+                        turn["worker_started_at"] = _now_ms()
+                        turn["worker_create_time"] = worker_create_time
+                        # True only means the breakaway flag was accepted at
+                        # spawn; it does not prove escape from an ancestor
+                        # Job that forbids breakaway (nested jobs still apply).
+                        turn["worker_job_breakaway"] = bool(breakaway)
+                        pending = current["pending_sessions"].get(session_id)
+                        if isinstance(pending, dict):
+                            pending["updated_at"] = _now_ms()
+                        published = True
+            except Exception as error:  # noqa: BLE001 - settle state on any publish failure
+                detail = _trim(f"Unable to publish worker registration: {error}", 500)
+                self._settle_failed_turn(session_id, turn_id, detail)
+                self._remove_job_file(turn_id)
+                self._stop_process(process)
+                raise CodexBridgeError("INTERNAL_ERROR", detail) from error
+            if not published:
+                self._remove_job_file(turn_id)
+                self._stop_process(process)
+                raise CodexBridgeError("INTERNAL_ERROR", "Turn was canceled before worker registration completed.")
+        finally:
+            # The detached worker acquires its own reservation; holding ours
+            # would deadlock it until this process exits.
             reservation.release()
-            raise
         if wait:
             result = self.wait_session(session_id, wait_limit)
             result["turn_id"] = turn_id
@@ -1072,7 +1817,12 @@ class CodexBridge:
                         state["default_workspace"] = meta["workspace"]
             old_turn = state["last_turn"].pop(old_session_id, None)
             if isinstance(old_turn, Mapping) and old_turn.get("turn_id") == turn_id:
-                state["last_turn"][new_session_id] = dict(old_turn)
+                promoted = dict(old_turn)
+                # Remember the placeholder session id so legacy no-PID
+                # recovery also checks the original session lock.
+                if not isinstance(promoted.get("origin_session_id"), str) or not promoted.get("origin_session_id"):
+                    promoted["origin_session_id"] = old_session_id
+                state["last_turn"][new_session_id] = promoted
             old_override = state["session_models"].pop(old_session_id, None)
             if isinstance(old_override, Mapping):
                 state["session_models"][new_session_id] = dict(old_override)
@@ -1091,11 +1841,15 @@ class CodexBridge:
         failure: str | None,
         message: str,
         returncode: int | None,
+        *,
+        only_active: bool = False,
     ) -> None:
         finished = _now_ms()
         with self._state_transaction() as state:
             turn = state["last_turn"].get(session_id)
             if isinstance(turn, dict) and turn.get("turn_id") == turn_id:
+                if only_active and turn.get("status") not in ("starting", "running"):
+                    return
                 turn["status"] = status
                 turn["finished_at"] = finished
                 turn["last_assistant_message"] = message
@@ -1105,6 +1859,33 @@ class CodexBridge:
             if isinstance(pending, dict):
                 pending["updated_at"] = max(_as_int(pending.get("updated_at")) or 0, finished)
 
+    def _settle_failed_turn(self, session_id: str, turn_id: str, detail: str) -> bool:
+        """Settle a turn failed only if it still matches ``turn_id``."""
+        try:
+            with self._state_transaction() as state:
+                turn = state["last_turn"].get(session_id)
+                if isinstance(turn, dict) and turn.get("turn_id") == turn_id and turn.get("status") in ("starting", "running"):
+                    turn["status"] = "failed"
+                    turn["finished_at"] = _now_ms()
+                    turn["error"] = detail
+                    turn["returncode"] = None
+                    return True
+        except CodexBridgeError:
+            # State lock contention during failure handling: the next liveness
+            # probe will see the missing/dead worker and reclaim the turn.
+            return False
+        return False
+
+    @staticmethod
+    def _stop_process(process: Any) -> None:
+        if process is None:
+            return
+        with contextlib.suppress(OSError):
+            if process.poll() is None:
+                process.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=5)
+
     def _run_turn(
         self,
         session_id: str,
@@ -1113,16 +1894,27 @@ class CodexBridge:
         args: list[str],
         output_path: Path,
         is_new: bool,
-        reservation: _SessionReservation,
+        reservation: _SessionReservation | None,
         workspace: str = "",
+        job_path: Path | None = None,
     ) -> None:
         process: subprocess.Popen[str] | None = None
         failure: str | None = None
+        terminal_error: str | None = None
         last_item_message = ""
         new_thread_id: str | None = None
         returncode: int | None = None
         cwd = workspace if workspace and Path(workspace).is_dir() else None
         try:
+            # Re-check the .out path right before launching codex; the worker
+            # must never let codex write through a link / reparse point.
+            if _is_link_or_reparse(output_path) or _is_link_or_reparse(output_path.parent):
+                raise CodexBridgeError("INVALID_REQUEST", "Turn output path must not be a link or reparse point.")
+            popen_options: dict[str, Any] = {}
+            if os.name == "nt":
+                # The worker has no console; keep codex.exe silent as well so
+                # no visible console window flashes for it or its children.
+                popen_options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             process = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,
@@ -1134,7 +1926,23 @@ class CodexBridge:
                 bufsize=1,
                 env=self._subprocess_env(),
                 cwd=cwd,
+                **popen_options,
             )
+            # Record codex child identity under the state lock so liveness
+            # checks keep the turn alive while codex still runs.
+            try:
+                recorded = self._record_codex_pid(session_id, turn_id, process)
+            except Exception:
+                recorded = False
+            if not recorded:
+                # Never continue with an unregistered codex child: stop it,
+                # wait for exit, then settle the turn as failed.
+                terminal_error = "CODEX_PID_RECORD_FAILED"
+                self._stop_process(process)
+                self._finish_turn(
+                    session_id, turn_id, "failed", "CODEX_PID_RECORD_FAILED", "", None, only_active=True,
+                )
+                return
 
             def write_prompt() -> None:
                 try:
@@ -1213,13 +2021,16 @@ class CodexBridge:
                 final_message,
                 returncode,
             )
+            self._clear_codex_pid(session_id, turn_id)
         except Exception as error:  # noqa: BLE001 - background worker must always settle state
             if process is not None and process.poll() is None:
                 with contextlib.suppress(OSError):
                     process.kill()
                 with contextlib.suppress(OSError):
                     process.wait(timeout=5)
-            self._finish_turn(session_id, turn_id, "failed", _trim(f"Codex execution failed: {error}"), last_item_message, None)
+            detail = terminal_error or _trim(f"Codex execution failed: {error}")
+            self._finish_turn(session_id, turn_id, "failed", detail, last_item_message, None)
+            self._clear_codex_pid(session_id, turn_id)
         finally:
             if process is not None:
                 for stream in (process.stdin, process.stdout, process.stderr):
@@ -1231,6 +2042,184 @@ class CodexBridge:
                 output_path.unlink()
             with contextlib.suppress(OSError):
                 output_path.parent.rmdir()
+            if job_path is not None:
+                self._remove_job_file(turn_id)
+
+    def _clear_codex_pid(self, session_id: str, turn_id: str) -> bool:
+        """Best-effort removal of codex child identity once the child exited."""
+        try:
+            with self._state_transaction() as state:
+                turn = state["last_turn"].get(session_id)
+                if isinstance(turn, dict) and turn.get("turn_id") == turn_id:
+                    turn.pop("codex_pid", None)
+                    turn.pop("codex_create_time", None)
+        except CodexBridgeError:
+            # Settled turn is already persisted; stale codex_pid is ignored
+            # because finished turns are never probed for reclamation.
+            return False
+        return True
+
+    def _record_codex_pid(self, session_id: str, turn_id: str, process: Any) -> bool:
+        """Persist the codex child pid/create time for the matching live turn."""
+        codex_pid = _as_int(getattr(process, "pid", None))
+        if codex_pid is None or codex_pid <= 0:
+            return False
+        try:
+            with self._state_transaction() as state:
+                turn = state["last_turn"].get(session_id)
+                if isinstance(turn, dict) and turn.get("turn_id") == turn_id:
+                    turn["codex_pid"] = codex_pid
+                    turn["codex_create_time"] = _process_create_time(codex_pid)
+        except CodexBridgeError:
+            # State lock contention is transient; codex keeps running and the
+            # worker pid remains the primary liveness anchor.
+            return False
+        return True
+
+    def _run_turn_file(self, job_path: Path) -> int:
+        """Detached worker entry point: validate, claim and execute one job.
+
+        Every failure path attempts to settle the bound turn as ``failed`` and
+        to remove its own job file when the turn identity can be located.
+        """
+        job_name = job_path.name
+        file_turn_id = job_name[: -len(".job.json")] if job_name.endswith(".job.json") else ""
+        if not _is_valid_turn_id(file_turn_id):
+            return 1
+        try:
+            expected_job = self._job_path(file_turn_id)
+            if Path(os.path.abspath(job_path)) != Path(os.path.abspath(expected_job)):
+                return 1
+            job = self._read_job(file_turn_id)
+        except Exception as error:  # noqa: BLE001 - worker entry must settle on all errors
+            detail = _trim(f"Worker job validation failed: {error}", 500)
+            self._settle_failed_turn_by_turn_id(file_turn_id, detail)
+            self._remove_job_file(file_turn_id)
+            return 1
+        session_id = job["session_id"]
+        turn_id = job["turn_id"]
+        prompt = job["prompt"]
+        # Bind job.session_id to the committed turn before claiming anything.
+        try:
+            committed = self._read_state()["last_turn"]
+        except CodexBridgeError:
+            committed = {}
+        owning_ids = [
+            key for key, value in committed.items()
+            if isinstance(value, Mapping) and value.get("turn_id") == turn_id
+        ]
+        committed_turn = committed.get(session_id)
+        owns_turn = isinstance(committed_turn, Mapping) and committed_turn.get("turn_id") == turn_id
+        if owning_ids and not owns_turn:
+            # The job names a session that does not own this turn.
+            self._settle_job_session_mismatch(turn_id, session_id, "JOB_SESSION_MISMATCH")
+            self._remove_job_file(turn_id)
+            return 1
+        reservation = self._session_reservation(session_id)
+        # Local proof: only a successful claim in THIS call may settle/cleanup.
+        claimed_by_self = False
+        try:
+            acquired = reservation.acquire()
+            if not acquired:
+                deadline = time.monotonic() + WORKER_LOCK_TIMEOUT_SEC
+                while not acquired and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    acquired = reservation.acquire()
+            if not acquired:
+                # Only a claim made by this very call may fail the turn and
+                # delete its job; never infer ownership from worker_pid alone.
+                if claimed_by_self:
+                    self._finish_turn(session_id, turn_id, "failed", "Unable to acquire session reservation for worker.", "", None, only_active=True)
+                    self._remove_job_file(turn_id)
+                    return 1
+                return 0
+            try:
+                claim = self._claim_worker_turn(session_id, turn_id)
+                if claim == "duplicate":
+                    # A live worker already owns this turn: exit quietly and
+                    # never touch its state or job file.
+                    return 0
+                if claim != "claimed":
+                    return 1
+                claimed_by_self = True
+                state = self._read_state()
+                turn = state["last_turn"].get(session_id)
+                if not isinstance(turn, Mapping) or turn.get("turn_id") != turn_id:
+                    if turn is None or turn.get("turn_id") != turn_id:
+                        self._settle_job_session_mismatch(turn_id, session_id, "JOB_SESSION_MISMATCH")
+                    return 1
+                # Check the job's session binding against the (possibly newly
+                # committed) record after the claim.
+                committed_origin = turn.get("origin_session_id")
+                if turn.get("worker_pid") != os.getpid() or (
+                    isinstance(committed_origin, str) and committed_origin != session_id
+                ):
+                    self._settle_job_session_mismatch(turn_id, session_id, "JOB_SESSION_MISMATCH")
+                    return 1
+                args, workspace, is_new = self._build_worker_command(session_id, turn_id, turn)
+                self._run_turn(
+                    session_id,
+                    turn_id,
+                    prompt,
+                    args,
+                    self._output_path(turn_id),
+                    is_new,
+                    reservation,
+                    workspace,
+                    job_path=job_path,
+                )
+            finally:
+                reservation.release()
+        except Exception as error:  # noqa: BLE001 - worker entry must always settle state
+            detail = _trim(f"Codex worker failed: {error}", 500)
+            if claimed_by_self and self._worker_holds_claim(session_id, turn_id):
+                self._finish_turn(session_id, turn_id, "failed", detail, "", None, only_active=True)
+            if claimed_by_self:
+                self._remove_job_file(turn_id)
+            return 1
+        finally:
+            # Only the worker that actually claimed this turn may delete its
+            # job; a duplicate/mismatched worker must leave it untouched.
+            if claimed_by_self:
+                self._remove_job_file(turn_id)
+        return 0
+
+    def _settle_failed_turn_by_turn_id(self, turn_id: str, detail: str) -> bool:
+        """Settle a failed turn located only by turn_id (e.g. corrupt job).
+
+        Only unclaimed ``starting`` turns (worker_pid None/0/own PID) or a
+        ``running`` turn already owned by this process may be failed here: a
+        duplicate worker must never fail a turn that another live PID claimed.
+        """
+        if not _is_valid_turn_id(turn_id):
+            return False
+        own_pid = os.getpid()
+        try:
+            with self._state_transaction() as state:
+                for turn in state["last_turn"].values():
+                    if not isinstance(turn, dict) or turn.get("turn_id") != turn_id:
+                        continue
+                    status = turn.get("status")
+                    pid = turn.get("worker_pid")
+                    if turn.get("worker_claimed") is True and not (status == "running" and pid == own_pid):
+                        continue
+                    if status == "starting" and pid in (None, 0, own_pid):
+                        pass
+                    elif status == "running" and pid == own_pid:
+                        pass
+                    else:
+                        continue
+                    turn["status"] = "failed"
+                    turn["finished_at"] = _now_ms()
+                    turn["error"] = detail
+                    turn["returncode"] = None
+                    turn.pop("codex_pid", None)
+                    turn.pop("codex_create_time", None)
+                    return True
+        except CodexBridgeError:
+            # State lock contention: leave settlement to the next liveness probe.
+            return False
+        return False
 
     def wait_session(self, session_id: str | None = None, timeout_sec: float = DEFAULT_TOOL_WAIT_TIMEOUT_SEC) -> dict[str, Any]:
         limit = self._wait_limit(timeout_sec)
@@ -1265,7 +2254,13 @@ class CodexBridge:
             else:
                 turn_status = turn.get("status")
                 message = _safe_text(turn.get("last_assistant_message"))
-                if turn_status in ("running", "deleting"):
+                if turn_status in ("starting", "running"):
+                    # Reclaim dead turns within the caller's remaining budget;
+                    # zero means one non-blocking attempt for both locks.
+                    remaining = max(0.0, deadline - self._clock())
+                    if self._reclaim_dead_turn(current_id, deadline=deadline, lock_timeout=remaining):
+                        continue
+                if turn_status in ("starting", "running", "deleting"):
                     if self._clock() >= deadline:
                         timed_out = True
                     else:
@@ -1297,12 +2292,23 @@ class CodexBridge:
     @staticmethod
     def _is_running(state: Mapping[str, Any], session_id: str) -> bool:
         turn = state["last_turn"].get(session_id)
-        return isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting")
+        return isinstance(turn, Mapping) and turn.get("status") in ("starting", "running", "deleting")
 
     def list_sessions(self, workspace: str | None = None) -> list[dict[str, Any]]:
         if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
             raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
         state = self._read_state()
+        running_ids = [
+            session_id
+            for session_id, turn in state["last_turn"].items()
+            if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running")
+        ]
+        if running_ids:
+            reclaimed = False
+            for session_id in running_ids:
+                reclaimed = self._reclaim_dead_turn(session_id) or reclaimed
+            if reclaimed:
+                state = self._read_state()
         deleted = state["deleted_sessions"]
         rows = {row["id"]: row for row in self._read_thread_rows() if row["id"] not in deleted}
         pending = state["pending_sessions"]
@@ -1501,7 +2507,10 @@ class CodexBridge:
                 if not isinstance(pending, Mapping) and row is None:
                     raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
                 turn = current["last_turn"].get(session_id)
-                if isinstance(turn, Mapping) and turn.get("status") in ("running", "deleting"):
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running"):
+                    self._reclaim_if_dead(current, session_id)
+                    turn = current["last_turn"].get(session_id)
+                if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running", "deleting"):
                     raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
                 bound = current.get("default_session_id")
                 if isinstance(bound, str) and _resolve_alias(current, bound) == session_id:
@@ -1608,6 +2617,79 @@ def delete_session(session_id: str) -> dict[str, Any]:
     return CodexBridge().delete_session(session_id)
 
 
+def _worker_main(argv: list[str]) -> int:
+    """CLI entry used by detached workers.
+
+    Supported forms:
+      codex_bridge.py --run-turn-file <home>/bridge-turns/<uuid>.job.json
+      codex_bridge.py --run-turn <uuid>
+
+    ``--run-turn-file`` always trusts ``resolve_codex_home()`` (CODEX_HOME or
+    the default Codex home), never the directory of the supplied path.
+    """
+    turn_id = ""
+    bridge: CodexBridge | None = None
+    trusted_path = False
+    try:
+        job_path: Path | None = None
+        if len(argv) == 2 and argv[0] == "--run-turn-file":
+            job_path = Path(argv[1]).expanduser()
+        elif len(argv) == 2 and argv[0] == "--run-turn":
+            if not _is_valid_turn_id(argv[1]):
+                return 2
+            job_path = resolve_codex_home() / "bridge-turns" / f"{argv[1]}.job.json"
+        elif argv:
+            print("usage: codex_bridge.py --run-turn-file <job.json> | --run-turn <turn-id>", file=sys.stderr)
+            return 2
+        else:
+            return 0
+        name = job_path.name
+        turn_id = name[: -len(".job.json")] if name.endswith(".job.json") else ""
+        # Independent trusted root: never derive Codex home from argv.
+        bridge = CodexBridge(codex_home=resolve_codex_home())
+        if not _is_valid_turn_id(turn_id):
+            return 1
+        expected_job = bridge._job_path(turn_id)
+        try:
+            raw_arg = argv[1] if argv and argv[0] == "--run-turn-file" else str(job_path)
+            has_parent_ref = ".." in Path(raw_arg).parts
+            resolved_arg = os.path.realpath(raw_arg)
+            resolved_expected = os.path.realpath(str(expected_job))
+            lexical_arg = Path(os.path.abspath(raw_arg))
+            lexical_expected = Path(os.path.abspath(str(expected_job)))
+            # Reject `..` references, lexical aliases (including intermediate
+            # symlinked directories) and any realpath divergence.
+            same_path = (
+                not has_parent_ref
+                and lexical_arg == lexical_expected
+                and resolved_arg == resolved_expected
+            )
+        except (OSError, ValueError):
+            same_path = False
+        if not same_path:
+            # Foreign path: reject immediately. Never settle or delete the
+            # trusted-root turn/job that merely shares this turn_id.
+            return 1
+        trusted_path = True
+        return bridge._run_turn_file(job_path)
+    except Exception:  # noqa: BLE001 - never leak tracebacks or leave the turn dangling
+        if not trusted_path:
+            return 1
+        try:
+            if _is_valid_turn_id(turn_id):
+                if bridge is None:
+                    bridge = CodexBridge(codex_home=resolve_codex_home())
+                bridge._settle_failed_turn_by_turn_id(turn_id, "Codex worker terminated unexpectedly.")
+                bridge._remove_job_file(turn_id)
+        except Exception:  # noqa: BLE001 - worker must still exit cleanly
+            return 1
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_worker_main(sys.argv[1:]))
+
+
 __all__ = [
     "CODEX_DB_NAME",
     "CODEX_VERSION_TIMEOUT_SEC",
@@ -1619,6 +2701,7 @@ __all__ = [
     "STATE_FILE_NAME",
     "CodexBridge",
     "CodexBridgeError",
+    "_is_pid_alive",
     "bind_session",
     "create_session",
     "delete_session",

@@ -108,6 +108,88 @@ function New-StagingDirectory {
     return $directory
 }
 
+function Remove-StaleStagingDirectories {
+    param(
+        [Parameter(Mandatory = $true)][string]$Parent
+    )
+    if ([string]::IsNullOrWhiteSpace($Parent) -or -not (Test-Path -LiteralPath $Parent -PathType Container)) {
+        return
+    }
+    # Never traverse a linked/reparse parent: staging residue may only be
+    # cleaned inside a real directory that belongs to this installation.
+    $parentItem = Get-Item -LiteralPath $Parent -Force -ErrorAction SilentlyContinue
+    if ($null -eq $parentItem -or ($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Write-Warning "Skipping staging cleanup because parent is a link or missing: $Parent"
+        return
+    }
+    try {
+        $resolvedParent = (Resolve-Path -LiteralPath $Parent).Path
+    } catch {
+        Write-Warning "Could not resolve staging parent ${Parent}: $($_.Exception.Message)"
+        return
+    }
+    $stagingPattern = '^\.dsh-bridge-staging-[0-9a-f]{32}$'
+    $activeWindow = [TimeSpan]::FromMinutes(10)
+    $now = [DateTime]::UtcNow
+    $entries = @(Get-ChildItem -LiteralPath $resolvedParent -Force -Directory -ErrorAction SilentlyContinue)
+    foreach ($entry in $entries) {
+        # Only the installer's exact generated pattern (32 lowercase hex).
+        if (-not [regex]::IsMatch($entry.Name, $stagingPattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            continue
+        }
+        # Never follow or remove a symlink / junction: only a real directory
+        # directly inside the plugin parent may be staging residue.
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Write-Warning "Skipping staging path that is a link: $($entry.FullName)"
+            continue
+        }
+        if ($entry.PSIsContainer -ne $true) {
+            continue
+        }
+        try {
+            $full = [System.IO.Path]::GetFullPath($entry.FullName)
+            $parentFull = [System.IO.Path]::GetFullPath($resolvedParent).TrimEnd([char[]]@('\', '/'))
+            if (-not $full.StartsWith($parentFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Warning "Skipping staging path outside plugin parent: $($entry.FullName)"
+                continue
+            }
+            # A recent timestamp on the directory itself means a concurrent
+            # install may have just created it (even if still empty); leave it.
+            if (($now - $entry.LastWriteTimeUtc) -lt $activeWindow) {
+                Write-Warning "Skipping active staging directory: $full"
+                continue
+            }
+            # Enumerate without following links; any reparse point (directory
+            # junction or file symlink) makes the whole staging dir untrusted.
+            $items = @(Get-ChildItem -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue)
+            $active = $false
+            $linked = $false
+            foreach ($candidate in $items) {
+                if (($candidate.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $linked = $true
+                    break
+                }
+                $age = $now - $candidate.LastWriteTimeUtc
+                if ($age -lt $activeWindow) {
+                    $active = $true
+                    break
+                }
+            }
+            if ($active) {
+                Write-Warning "Skipping active staging directory: $full"
+                continue
+            }
+            if ($linked) {
+                Write-Warning "Skipping staging directory containing a link or reparse point: $full"
+                continue
+            }
+            Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not remove stale staging directory $($entry.FullName): $($_.Exception.Message)"
+        }
+    }
+}
+
 function Copy-DshPayload {
     param([Parameter(Mandatory = $true)][string]$Destination)
     Copy-Item -LiteralPath (Join-Path $DshSource 'package.json') -Destination (Join-Path $Destination 'package.json') -Force
@@ -288,6 +370,13 @@ try {
 } catch {
     Fail $_.Exception.Message
 }
+
+# Only after all configuration and ownership validation has passed do we
+# remove stale installer-generated staging residues. This prevents a failed or
+# rejected install from deleting another installation's in-flight staging.
+Remove-StaleStagingDirectories $nodeModules
+Remove-StaleStagingDirectories $AntigravityPluginsDir
+
 $manifestChanged = [bool]$profilePlan.Changed
 $newManifest = $profilePlan.Manifest
 $newManifestText = ''

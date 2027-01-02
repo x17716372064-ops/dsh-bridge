@@ -8,6 +8,7 @@ read or written.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -782,6 +784,1159 @@ class CodexBridgeTestCase(unittest.TestCase):
         self.assertEqual(self.bridge.list_workspaces(), [])
         self.assert_code("SESSION_NOT_FOUND", self.bridge.bind_session, REAL_THREAD)
         self.assert_code("SESSION_NOT_FOUND", self.bridge.wait_session, REAL_THREAD, 0)
+
+    # ----- detached worker lifecycle and orphan recovery -------------------
+    def _write_turn(self, session_id: str, turn: dict[str, object]) -> None:
+        state = self.bridge._read_state()
+        state["last_turn"][session_id] = turn
+        self.bridge._write_state(state)
+
+    def _finished_pid(self) -> int:
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait(timeout=10)
+        return process.pid
+
+    def test_send_task_spawns_detached_worker_with_pid_and_job_file(self) -> None:
+        created = self.create_pending(title="Detached worker", bind=True)
+        placeholder = created["session_id"]
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_SLEEP": "0.8"}):
+            sent = self.start_turn("detached prompt")
+            self.assertEqual(sent["status"], "running")
+            state = self.bridge._read_state()
+            turn = state["last_turn"][placeholder]
+            worker_pid = turn["worker_pid"]
+            self.assertIsInstance(worker_pid, int)
+            self.assertGreater(worker_pid, 0)
+            self.assertIsInstance(turn["worker_started_at"], int)
+            job_path = self.home / "bridge-turns" / f"{turn['turn_id']}.job.json"
+            self.wait_until(job_path.is_file, message="job file creation")
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+            self.assertEqual(job["turn_id"], turn["turn_id"])
+            self.assertEqual(job["prompt"], "detached prompt")
+            self.assertNotIn("token", json.dumps(job).lower())
+            self.assertNotIn("api_key", json.dumps(job).lower())
+            self.wait_until(lambda: not job_path.exists(), timeout=12, message="job file cleanup")
+            done = self.bridge.wait_session(placeholder, 10)
+            self.assertEqual(done["status"], "idle")
+            self.assertIs(done["completed"], True)
+            self.assertEqual(done["last_assistant_message"], "Final answer from fake.")
+            self.assertFalse(job_path.exists())
+
+    def test_parent_exit_does_not_kill_detached_worker(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Survive parent")])
+        env = os.environ.copy()
+        env["FAKE_CODEX_SLEEP"] = "1.2"
+        script = "\n".join([
+            "import json, os, sys",
+            "sys.path.insert(0, " + repr(str(SERVER_DIR)) + ")",
+            "from codex_bridge import CodexBridge",
+            "bridge = CodexBridge(codex_home=os.environ['DSH_BRIDGE_CODEX_HOME'], "
+            "codex_bin=os.environ['DSH_BRIDGE_CODEX_BIN'])",
+            "sent = bridge.send_task('survive parent exit', os.environ['PARENT_SESSION_ID'])",
+            "state = bridge._read_state()",
+            "print(json.dumps({'sent': sent, 'turn': state['last_turn'][os.environ['PARENT_SESSION_ID']]}))",
+        ])
+        env["PARENT_SESSION_ID"] = REAL_THREAD
+        sender = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=20,
+        )
+        self.assertEqual(sender.returncode, 0, sender.stderr)
+        payload = json.loads(sender.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["sent"]["status"], "running")
+        worker_pid = payload["turn"]["worker_pid"]
+        self.assertIsInstance(worker_pid, int)
+        self.assertTrue(codex_bridge._is_pid_alive(worker_pid))
+        done = self.bridge.wait_session(REAL_THREAD, 15)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["completed"], True)
+        self.assertEqual(done["last_assistant_message"], "Final answer from fake.")
+        self.assertFalse(codex_bridge._is_pid_alive(worker_pid))
+        self.assertFalse((self.home / "bridge-turns" / f"{payload['turn']['turn_id']}.job.json").exists())
+
+    def test_orphan_running_with_dead_worker_pid_is_recovered(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Orphan")])
+        dead_pid = self._finished_pid()
+        turn_id = "44444444-4444-4444-8444-444444444444"
+        job_path = self.home / "bridge-turns" / f"{turn_id}.job.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text('{"turn_id": "' + turn_id + '"}\n', encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": dead_pid, "worker_started_at": codex_bridge._now_ms(),
+        })
+        sessions = self.bridge.list_sessions()
+        self.assertEqual(sessions[0]["status"], "idle")
+        state = self.bridge._read_state()
+        self.assertEqual(state["last_turn"][REAL_THREAD]["status"], "failed")
+        self.assertEqual(state["last_turn"][REAL_THREAD]["error"], "WORKER_EXITED_UNEXPECTEDLY")
+        self.assertIsNotNone(state["last_turn"][REAL_THREAD]["finished_at"])
+        self.assertFalse(job_path.exists())
+        self.assertNotEqual(self.bridge.send_task("retry after orphan", REAL_THREAD)["status"], "failed")
+        self.bridge.wait_session(REAL_THREAD, 10)
+
+    def test_orphan_running_without_pid_is_recovered_after_stale_after_sec(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Legacy orphan")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "legacy-turn", "status": "running",
+            "started_at": codex_bridge._now_ms() - 3_600_000, "finished_at": None,
+            "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        marked = self.bridge.wait_session(REAL_THREAD, 0)
+        self.assertEqual(marked["status"], "idle")
+        self.assertIs(marked["failed"], True)
+        self.assertEqual(marked["error"], "ORPHAN_RUNNING_RECOVERED")
+        state = self.bridge._read_state()
+        self.assertEqual(state["last_turn"][REAL_THREAD]["status"], "failed")
+        self.assertEqual(state["last_turn"][REAL_THREAD]["error"], "ORPHAN_RUNNING_RECOVERED")
+        self.assertIsNotNone(state["last_turn"][REAL_THREAD]["finished_at"])
+        # A stale legacy record also must not block a new send_task.
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "legacy-turn-2", "status": "running",
+            "started_at": codex_bridge._now_ms() - 3_600_000, "finished_at": None,
+            "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        self.assertEqual(self.start_turn("send after legacy orphan", REAL_THREAD)["status"], "running")
+        self.bridge.wait_session(REAL_THREAD, 10)
+
+    def test_fresh_legacy_running_without_pid_is_not_reclaimed(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Fresh")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "fresh-turn", "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        self.assertEqual(self.bridge.list_sessions()[0]["status"], "running")
+        self.assert_code("SESSION_BUSY", self.bridge.send_task, "still running", REAL_THREAD)
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "running")
+
+    def test_permission_error_is_treated_as_alive_and_not_reclaimed(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Alive")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "alive-turn", "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 424242, "worker_started_at": codex_bridge._now_ms(),
+        })
+        with mock.patch.object(codex_bridge, "_posix_pid_alive", side_effect=PermissionError("denied")), \
+                mock.patch.object(codex_bridge, "_windows_pid_alive", side_effect=PermissionError("denied")):
+            self.assertIs(codex_bridge._is_pid_alive(424242), True)
+        with mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=PermissionError("denied")):
+            self.assertEqual(self.bridge.list_sessions()[0]["status"], "running")
+            self.assertEqual(self.bridge.wait_session(REAL_THREAD, 0)["status"], "running")
+            self.assert_code("SESSION_BUSY", self.bridge.send_task, "busy", REAL_THREAD)
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "running")
+
+    def test_spawn_failure_settles_failed_and_cleans_job_file(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Spawn fail")])
+        with mock.patch.object(CodexBridge, "_spawn_worker", side_effect=OSError("spawn refused")):
+            error = self.assert_code("INTERNAL_ERROR", self.bridge.send_task, "will fail", REAL_THREAD)
+        self.assertIn("Unable to start detached worker", error.message)
+        state = self.bridge._read_state()
+        turn = state["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertIn("spawn refused", turn["error"])
+        self.assertIsNotNone(turn["finished_at"])
+        self.assertFalse(list((self.home / "bridge-turns").glob("*.job.json")))
+        self.assertEqual(self.bridge.list_sessions()[0]["status"], "idle")
+        self.assertEqual(self.start_turn("retry succeeds", REAL_THREAD)["status"], "running")
+        self.assertEqual(self.bridge.wait_session(REAL_THREAD, 10)["status"], "idle")
+
+    def test_turn_id_race_skips_reclaim_when_new_turn_replaced_record(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Race")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "old-turn", "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 424242, "worker_started_at": codex_bridge._now_ms(),
+        })
+        real_is_alive = codex_bridge._is_pid_alive
+        def race_probe(pid):
+            alive = real_is_alive(pid)
+            if pid == 424242:
+                # Simulate a new turn replacing the record between probe and persist.
+                state = self.bridge._read_state()
+                state["last_turn"][REAL_THREAD] = {
+                    "turn_id": "new-turn", "status": "running", "started_at": codex_bridge._now_ms(),
+                    "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+                    "worker_pid": os.getpid(), "worker_started_at": codex_bridge._now_ms(),
+                }
+                self.bridge._write_state(state)
+            return alive
+        with mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=race_probe):
+            self.assertFalse(self.bridge._reclaim_dead_turn(REAL_THREAD))
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["turn_id"], "new-turn")
+        self.assertEqual(turn["status"], "running")
+        self.assertIsNone(turn["finished_at"])
+
+    def test_delete_session_recovers_dead_worker_before_deleting(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Delete orphan")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "dead-turn", "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": self._finished_pid(), "worker_started_at": codex_bridge._now_ms(),
+        })
+        result = self.bridge.delete_session(REAL_THREAD)
+        self.assertEqual(result["deleted_session_ids"], [REAL_THREAD])
+
+    # ----- R2 counterfactuals: starting, job security, identity, legacy locks
+    def test_starting_commit_failure_never_spawns_worker_or_writes_job(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Starting fail")])
+        real_write = self.bridge._write_state
+        calls = {"count": 0}
+        def fail_first_write(state):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise CodexBridgeError("STATE_WRITE_FAILED", "simulated starting commit failure")
+            return real_write(state)
+        with mock.patch.object(CodexBridge, "_spawn_worker", side_effect=AssertionError("must not spawn")) as spawn, \
+                mock.patch.object(CodexBridge, "_write_state", side_effect=fail_first_write):
+            self.assert_code("STATE_WRITE_FAILED", self.bridge.send_task, "never run", REAL_THREAD)
+        spawn.assert_not_called()
+        self.assertNotIn(REAL_THREAD, self.bridge._read_state()["last_turn"])
+        turns = self.home / "bridge-turns"
+        self.assertEqual(list(turns.glob("*.job.json")) if turns.exists() else [], [])
+        self.assertEqual(self.start_turn("after failed commit", REAL_THREAD)["status"], "running")
+        self.assertEqual(self.bridge.wait_session(REAL_THREAD, 10)["status"], "idle")
+
+    def test_starting_state_is_visible_before_spawn_and_canceled_turn_is_not_claimed(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Canceled starting")])
+        observed: dict[str, object] = {}
+        real_spawn = CodexBridge._spawn_worker
+        def cancel_while_starting(bridge_self, job_path):
+            state = bridge_self._read_state()
+            turn = state["last_turn"][REAL_THREAD]
+            observed["status"] = turn["status"]
+            observed["job_exists"] = job_path.is_file()
+            observed["job"] = json.loads(job_path.read_text(encoding="utf-8"))
+            # Cancel/replace the turn while it is still "starting".
+            state["last_turn"][REAL_THREAD] = {
+                "turn_id": "44444444-4444-4444-8444-444444444444",
+                "status": "failed", "started_at": codex_bridge._now_ms(), "finished_at": codex_bridge._now_ms(),
+                "last_assistant_message": "", "error": "canceled", "returncode": None,
+            }
+            bridge_self._write_state(state)
+            return real_spawn(bridge_self, job_path)
+        with mock.patch.object(CodexBridge, "_spawn_worker", autospec=True, side_effect=cancel_while_starting):
+            self.assert_code("INTERNAL_ERROR", self.bridge.send_task, "cancel me", REAL_THREAD)
+        self.assertEqual(observed["status"], "starting")
+        self.assertIs(observed["job_exists"], True)
+        job = observed["job"]
+        self.assertEqual(set(job), {"version", "turn_id", "session_id", "prompt"})
+        self.assertNotIn("args", job)
+        self.assertNotIn("output_path", job)
+        self.assertFalse(list((self.home / "bridge-turns").glob("*.job.json")))
+        # The canceled turn must remain failed and the codex CLI never ran.
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["turn_id"], "44444444-4444-4444-8444-444444444444")
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "failed")
+        self.assertEqual([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")], [])
+
+    def test_worker_refuses_job_with_foreign_turn_id_or_prebuilt_args(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Foreign job")])
+        turn_id = "55555555-5555-4555-8555-555555555555"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": os.getpid(), "worker_created_at": None,
+        })
+        for payload in (
+            {"turn_id": "66666666-6666-4666-8666-666666666666", "session_id": REAL_THREAD, "prompt": "x"},
+            {"turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "x", "args": ["evil"]},
+            {"turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "x", "output_path": str(self.root / "evil.out")},
+        ):
+            job_path.write_text(json.dumps(payload), encoding="utf-8")
+            with mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+                self.assertEqual(self.bridge._run_turn_file(job_path), 1)
+            self.assertFalse(job_path.exists())
+        # The canonical turn is settled failed after the rejected job.
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "failed")
+        self.assertEqual([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")], [])
+
+    def test_worker_rejects_non_canonical_turn_path_and_cleans_corrupt_job(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Corrupt job")])
+        self.assertFalse(codex_bridge._is_valid_turn_id("../escape"))
+        self.assertFalse(codex_bridge._is_valid_turn_id("not-a-uuid"))
+        self.assert_code("INVALID_REQUEST", self.bridge._job_path, "../escape")
+        turn_id = "77777777-7777-4777-8777-777777777777"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "starting", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": None, "worker_started_at": None, "worker_create_time": None,
+        })
+        job_path.write_text("{not valid json", encoding="utf-8")
+        self.assertEqual(self.bridge._run_turn_file(job_path), 1)
+        self.assertFalse(job_path.exists())
+        state = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("Worker job validation failed", state["error"])
+        self.assertIsNotNone(state["finished_at"])
+        self.assertEqual([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")], [])
+
+    def test_worker_accepts_canonical_job_and_rebuilds_args_from_committed_state(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Rebuild")])
+        turn_id = "88888888-8888-4888-8888-888888888888"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps({"version": 2, "turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "hello"}), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "starting", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": None, "worker_started_at": None,
+            "worker_create_time": None, "model": SLASH_MODEL, "reasoning_effort": "high",
+            "sandbox_mode": "read-only", "workspace": str(self.workspace),
+        })
+        self.assertEqual(self.bridge._run_turn_file(job_path), 0)
+        self.assertFalse(job_path.exists())
+        state = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(state["status"], "idle")
+        self.assertEqual(state["worker_pid"], os.getpid())
+        self.assertIsInstance(state["worker_create_time"], int)
+        self.assertIs(state["worker_claimed"], True)
+        self.assertEqual(state["last_assistant_message"], "Final answer from fake.")
+        log = [entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")]
+        self.assertEqual(len(log), 1)
+        self.assertEqual(log[0]["argv"][:3], ["exec", "resume", REAL_THREAD])
+        self.assertIn(str(job_path.parent / f"{turn_id}.out"), log[0]["argv"])
+        self.assertEqual(log[0]["stdin"], "hello")
+
+    def test_worker_claims_only_matching_active_turn(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Claim")])
+        for status, turn_id in (("failed", "99999999-9999-4999-8999-999999999999"), ("idle", "99999999-9999-4999-8999-999999999999")):
+            self._write_turn(REAL_THREAD, {
+                "turn_id": turn_id, "status": status, "started_at": codex_bridge._now_ms(),
+                "finished_at": codex_bridge._now_ms(), "last_assistant_message": "", "error": None, "returncode": None,
+                "worker_pid": os.getpid(),
+            })
+            self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, turn_id), "inactive")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "99999999-9999-4999-8999-999999999999", "status": "starting",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": 987654,
+        })
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), "inactive")
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, "99999999-9999-4999-8999-999999999999"), "duplicate")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "99999999-9999-4999-8999-999999999999", "status": "starting",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": None,
+        })
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, "99999999-9999-4999-8999-999999999999"), "claimed")
+        claimed_turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(claimed_turn["status"], "running")
+        self.assertEqual(claimed_turn["worker_pid"], os.getpid())
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, "99999999-9999-4999-8999-999999999999"), "duplicate")
+        # A running turn already claimed by a different PID is a duplicate.
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "99999999-9999-4999-8999-999999999999", "status": "running",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": 987654,
+        })
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, "99999999-9999-4999-8999-999999999999"), "duplicate")
+
+    def test_windows_wait_object_marks_exited_process_dead_even_with_exit_code_259(self) -> None:
+        fake_kernel = mock.MagicMock()
+        fake_kernel.OpenProcess.return_value = 1234
+        fake_kernel.WaitForSingleObject.return_value = codex_bridge._WIN_WAIT_OBJECT_0
+        with mock.patch.object(codex_bridge, "_windows_kernel32", return_value=fake_kernel):
+            self.assertIs(codex_bridge._windows_pid_alive(4242), False)
+        fake_kernel.WaitForSingleObject.assert_called_once_with(1234, 0)
+        fake_kernel.CloseHandle.assert_called_once_with(1234)
+
+        fake_kernel2 = mock.MagicMock()
+        fake_kernel2.OpenProcess.return_value = 4321
+        fake_kernel2.WaitForSingleObject.return_value = codex_bridge._WIN_WAIT_TIMEOUT
+        with mock.patch.object(codex_bridge, "_windows_kernel32", return_value=fake_kernel2):
+            self.assertIs(codex_bridge._windows_pid_alive(4242), True)
+        self.assertFalse(hasattr(codex_bridge, "_WIN_STILL_ACTIVE"))
+
+    def test_pid_create_time_mismatch_is_treated_as_pid_reuse(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="PID reuse")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "status": "running",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": os.getpid(),
+            "worker_started_at": codex_bridge._now_ms(), "worker_create_time": 111,
+        })
+        with mock.patch.object(codex_bridge, "_is_pid_alive", return_value=True), \
+                mock.patch.object(codex_bridge, "_process_create_time", return_value=222):
+            self.assertIs(self.bridge._turn_is_dead(self.bridge._read_state()["last_turn"][REAL_THREAD]), True)
+            self.assertIs(self.bridge._reclaim_dead_turn(REAL_THREAD), True)
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "WORKER_EXITED_UNEXPECTEDLY")
+        with mock.patch.object(codex_bridge, "_is_pid_alive", return_value=True), \
+                mock.patch.object(codex_bridge, "_process_create_time", return_value=111):
+            self._write_turn(REAL_THREAD, {
+                "turn_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "status": "running",
+                "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+                "error": None, "returncode": None, "worker_pid": os.getpid(),
+                "worker_started_at": codex_bridge._now_ms(), "worker_create_time": 111,
+            })
+            self.assertIs(self.bridge._turn_is_dead(self.bridge._read_state()["last_turn"][REAL_THREAD]), False)
+            self.assertIs(self.bridge._reclaim_dead_turn(REAL_THREAD), False)
+
+    def test_legacy_orphan_held_by_session_lock_is_not_reclaimed_by_list_sessions(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Legacy alive")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd", "status": "running",
+            "started_at": codex_bridge._now_ms() - 3_600_000, "finished_at": None,
+            "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        reservation = self.bridge._session_reservation(REAL_THREAD)
+        self.assertTrue(reservation.acquire())
+        try:
+            self.assertEqual(self.bridge.list_sessions()[0]["status"], "running")
+            self.assertEqual(self.bridge.wait_session(REAL_THREAD, 0)["status"], "running")
+            self.assert_code("SESSION_BUSY", self.bridge.send_task, "blocked by live legacy turn", REAL_THREAD)
+            self.assert_code("SESSION_BUSY", self.bridge.delete_session, REAL_THREAD)
+            self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "running")
+        finally:
+            reservation.release()
+        self.assertEqual(self.bridge.list_sessions()[0]["status"], "idle")
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "ORPHAN_RUNNING_RECOVERED")
+        self.assertIsNotNone(turn["finished_at"])
+
+    def test_spawn_worker_requests_breakaway_and_falls_back_honestly(self) -> None:
+        job_path = self.home / "bridge-turns" / "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.job.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text("{}\n", encoding="utf-8")
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        base = no_window | new_group
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        fake_process = mock.MagicMock()
+        fake_process.pid = 5555
+        calls: list[dict[str, object]] = []
+        def fake_popen(command, **kwargs):
+            calls.append(dict(kwargs))
+            if len(calls) == 1:
+                raise OSError(5, "access denied")
+            return fake_process
+        with mock.patch.object(codex_bridge.os, "name", "nt"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(codex_bridge, "_retain_detached_worker"):
+            process, used_breakaway = self.bridge._spawn_worker(job_path)
+        self.assertIs(process, fake_process)
+        self.assertIs(used_breakaway, False)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["creationflags"], base | breakaway)
+        self.assertEqual(calls[1]["creationflags"], base)
+        for call in calls:
+            self.assertTrue(call["creationflags"] & no_window)
+            self.assertFalse(call["creationflags"] & detached)
+            self.assertIs(call["stdin"], subprocess.DEVNULL)
+            self.assertIs(call["stdout"], subprocess.DEVNULL)
+            self.assertIs(call["stderr"], subprocess.DEVNULL)
+            self.assertIs(call["close_fds"], True)
+        calls.clear()
+        def always_ok(command, **kwargs):
+            calls.append(dict(kwargs))
+            return fake_process
+        with mock.patch.object(codex_bridge.os, "name", "nt"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=always_ok), \
+                mock.patch.object(codex_bridge, "_retain_detached_worker"):
+            _process, used_breakaway = self.bridge._spawn_worker(job_path)
+        self.assertIs(used_breakaway, True)
+        self.assertEqual(calls[0]["creationflags"], base | breakaway)
+        self.assertTrue(calls[0]["creationflags"] & no_window)
+        self.assertFalse(calls[0]["creationflags"] & detached)
+
+    def test_run_turn_uses_create_no_window_for_codex_on_windows(self) -> None:
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        fake_process = mock.MagicMock()
+        fake_process.stdin = io.StringIO()
+        fake_process.stdout = io.StringIO()
+        fake_process.stderr = io.StringIO()
+        fake_process.wait.return_value = 0
+        fake_process.poll.return_value = 0
+        captured: dict[str, object] = {}
+        def fake_popen(args, **kwargs):
+            captured.update(kwargs)
+            return fake_process
+        output_path = self.root / "turn.out"
+        reservation = mock.MagicMock()
+        with mock.patch.object(codex_bridge.os, "name", "nt"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(CodexBridge, "_record_codex_pid"), \
+                mock.patch.object(CodexBridge, "_clear_codex_pid"), \
+                mock.patch.object(CodexBridge, "_finish_turn"):
+            self.bridge._run_turn(
+                REAL_THREAD, "ffffffff-ffff-4fff-8fff-ffffffffffff", "hello",
+                ["codex", "exec", "-"], output_path, False, reservation,
+            )
+        self.assertIn("creationflags", captured)
+        self.assertTrue(captured["creationflags"] & no_window)
+        self.assertFalse(captured["creationflags"] & detached)
+        # POSIX path must not receive Windows-only creation flags.
+        captured.clear()
+        fake_process.stdin = io.StringIO()
+        fake_process.stdout = io.StringIO()
+        fake_process.stderr = io.StringIO()
+        with mock.patch.object(codex_bridge.os, "name", "posix"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(CodexBridge, "_record_codex_pid"), \
+                mock.patch.object(CodexBridge, "_clear_codex_pid"), \
+                mock.patch.object(CodexBridge, "_finish_turn"):
+            self.bridge._run_turn(
+                REAL_THREAD, "ffffffff-ffff-4fff-8fff-ffffffffffff", "hello",
+                ["codex", "exec", "-"], output_path, False, reservation,
+            )
+        self.assertNotIn("creationflags", captured)
+
+    def test_wait_session_writes_state_only_when_reclaim_changes_it(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Budget")])
+        # Live legacy record without pid: no state write on a zero-budget poll.
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "12121212-1212-4212-8212-121212121212", "status": "running",
+            "started_at": codex_bridge._now_ms(), "finished_at": None,
+            "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        real_write = self.bridge._write_state
+        writes = {"count": 0}
+        def counting_write(state):
+            writes["count"] += 1
+            return real_write(state)
+        with mock.patch.object(CodexBridge, "_write_state", side_effect=counting_write):
+            for _ in range(3):
+                result = self.bridge.wait_session(REAL_THREAD, 0)
+                self.assertEqual(result["status"], "running")
+                self.assertIs(result["timed_out"], True)
+            self.assertEqual(writes["count"], 0)
+        # A stale legacy orphan is reclaimed exactly once, even across repeated polls.
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "13131313-1313-4313-8313-131313131313", "status": "running",
+            "started_at": codex_bridge._now_ms() - 3_600_000, "finished_at": None,
+            "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        writes["count"] = 0
+        with mock.patch.object(CodexBridge, "_write_state", side_effect=counting_write):
+            first = self.bridge.wait_session(REAL_THREAD, 0)
+            self.assertIs(first["failed"], True)
+            self.assertEqual(first["error"], "ORPHAN_RUNNING_RECOVERED")
+            self.assertEqual(writes["count"], 1)
+            for _ in range(2):
+                again = self.bridge.wait_session(REAL_THREAD, 0)
+                self.assertEqual(again["status"], "idle")
+                self.assertIs(again["failed"], True)
+            self.assertEqual(writes["count"], 1)
+
+    # ----- R2 second rework: lock leak, duplicate claim, trusted root, budgets
+    def test_send_task_path_validation_failure_releases_session_lock(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Path leak")])
+        with mock.patch.object(CodexBridge, "_job_path", side_effect=CodexBridgeError("INVALID_REQUEST", "bad path")):
+            self.assert_code("INVALID_REQUEST", self.bridge.send_task, "first", REAL_THREAD)
+        # The session reservation must have been released: a retry is not BUSY.
+        sent = self.start_turn("retry after path failure", REAL_THREAD)
+        self.assertEqual(sent["status"], "running")
+        done = self.bridge.wait_session(REAL_THREAD, 10)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["completed"], True)
+        # Same guarantee when the output-path validation itself fails.
+        with mock.patch.object(CodexBridge, "_output_path", side_effect=CodexBridgeError("INVALID_REQUEST", "bad out")):
+            self.assert_code("INVALID_REQUEST", self.bridge.send_task, "second", REAL_THREAD)
+        sent = self.start_turn("retry after out failure", REAL_THREAD)
+        self.assertEqual(sent["status"], "running")
+        self.bridge.wait_session(REAL_THREAD, 10)
+
+    def test_duplicate_worker_exits_without_failing_turn_or_deleting_job(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Duplicate")])
+        turn_id = "12121212-1212-4212-8212-121212121212"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps({"version": 2, "turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "hi"}), encoding="utf-8")
+        # Another live PID already claimed this running turn.
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 987654, "worker_started_at": codex_bridge._now_ms(), "worker_create_time": 55,
+            "worker_claimed": True, "model": SLASH_MODEL, "reasoning_effort": "high",
+            "sandbox_mode": "read-only", "workspace": str(self.workspace),
+        })
+        with mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+            self.assertEqual(self.bridge._run_turn_file(job_path), 0)
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "running")
+        self.assertEqual(turn["worker_pid"], 987654)
+        self.assertIsNone(turn["error"])
+        self.assertIsNone(turn["finished_at"])
+        self.assertTrue(job_path.is_file())
+        self.assertEqual([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")], [])
+
+    def test_worker_lock_timeout_never_fails_turn_owned_by_another_worker(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Lock timeout")])
+        turn_id = "13131313-1313-4313-8313-131313131313"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps({"version": 2, "turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "hi"}), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 987654, "worker_started_at": codex_bridge._now_ms(), "worker_create_time": 55,
+            "worker_claimed": True, "model": SLASH_MODEL, "reasoning_effort": "high",
+            "sandbox_mode": "read-only", "workspace": str(self.workspace),
+        })
+        # Somebody else (another worker) still holds the session reservation.
+        # This call did NOT claim the turn, so it must exit 0 without failing
+        # the live turn or deleting its job, even if worker_pid == our PID.
+        other = self.bridge._session_reservation(REAL_THREAD)
+        self.assertTrue(other.acquire())
+        try:
+            with mock.patch.object(codex_bridge, "WORKER_LOCK_TIMEOUT_SEC", 0.05):
+                self.assertEqual(self.bridge._run_turn_file(job_path), 0)
+            turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+            self.assertEqual(turn["status"], "running")
+            self.assertIsNone(turn["error"])
+            self.assertTrue(job_path.is_file())
+            # Even stamping our own PID without a claim made by this call must
+            # not allow a lock-timeout branch to fail the turn or delete the job.
+            state = self.bridge._read_state()
+            state["last_turn"][REAL_THREAD]["worker_pid"] = os.getpid()
+            self.bridge._write_state(state)
+            with mock.patch.object(codex_bridge, "WORKER_LOCK_TIMEOUT_SEC", 0.05):
+                self.assertEqual(self.bridge._run_turn_file(job_path), 0)
+            turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+            self.assertEqual(turn["status"], "running")
+            self.assertIsNone(turn["error"])
+            self.assertTrue(job_path.is_file())
+        finally:
+            other.release()
+
+    def test_terminal_error_survives_first_finish_turn_failure(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Terminal error")])
+        turn_id = "41414141-4141-4414-8414-414141414141"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": os.getpid(), "worker_claimed": True, "worker_create_time": None,
+        })
+        real_finish = CodexBridge._finish_turn
+        calls = {"count": 0}
+        def finish_fail_first(bridge_self, session_id, tid, status, failure, message, returncode, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("first settle write failed")
+            return real_finish(bridge_self, session_id, tid, status, failure, message, returncode, **kwargs)
+        with mock.patch.object(CodexBridge, "_record_codex_pid", return_value=False), \
+                mock.patch.object(CodexBridge, "_finish_turn", autospec=True, side_effect=finish_fail_first):
+            self.bridge._run_turn(
+                REAL_THREAD, turn_id, "never send", [sys.executable, "-c", "import time; time.sleep(30)"],
+                self.bridge._output_path(turn_id), False, mock.MagicMock(), "",
+            )
+        self.assertEqual(calls["count"], 2)
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "CODEX_PID_RECORD_FAILED")
+
+    def test_codex_home_env_with_dotdot_normalizes_and_dispatches(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Dotdot home")])
+        with_dotdot = str(self.home / "sub" / "..")
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_HOME": with_dotdot}):
+            normalized = codex_bridge.resolve_codex_home()
+        self.assertEqual(normalized, Path(os.path.realpath(str(self.home))))
+        self.assertNotIn("..", normalized.parts)
+        self.create_pending(title="Dotdot home", bind=True)
+        sent = self.start_turn("dispatch through normalized home")
+        self.assertEqual(sent["status"], "running")
+        done = self.bridge.wait_session(REAL_THREAD, 10)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["completed"], True)
+        # Malicious `..` argv to _worker_main is still rejected.
+        turn_id = "42424242-4242-4424-8424-424242424242"
+        bad = str(self.home / "bridge-turns" / ".." / "bridge-turns" / f"{turn_id}.job.json")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_HOME": str(self.home)}):
+            self.assertNotEqual(codex_bridge._worker_main(["--run-turn-file", bad]), 0)
+
+    def test_wait_session_zero_uses_nonspinning_state_lock_budget(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Zero budget")])
+        turn_id = "14141414-1414-4414-8414-141414141414"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms() - 3_600_000,
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        # Hold only the state lock from another thread so the session lock is free.
+        lock = self.bridge._session_reservation("__state_lock_holder__")
+        self.assertIsNotNone(lock)
+        release = threading.Event()
+        acquired_flag = threading.Event()
+        def hold_state_lock() -> None:
+            with codex_bridge._exclusive_lock(self.bridge._state_lock_path, "state:" + self.bridge._home_key, 5.0):
+                acquired_flag.set()
+                release.wait(5.0)
+        holder = threading.Thread(target=hold_state_lock, daemon=True)
+        holder.start()
+        self.assertTrue(acquired_flag.wait(3.0))
+        try:
+            started = time.monotonic()
+            result = self.bridge.wait_session(REAL_THREAD, 0)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0, "wait_session(0) must not block on the state lock")
+            self.assertEqual(result["status"], "running")
+            self.assertIs(result["timed_out"], True)
+            self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "running")
+        finally:
+            release.set()
+            holder.join(timeout=3.0)
+        # Once the state lock is free, the same poll reclaims the stale orphan.
+        done = self.bridge.wait_session(REAL_THREAD, 0)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["failed"], True)
+        self.assertEqual(done["error"], "ORPHAN_RUNNING_RECOVERED")
+
+    def test_posix_liveness_only_waitpids_the_exact_target_pid(self) -> None:
+        calls: list[tuple[int, int]] = []
+        real_kill = os.kill
+        def fake_waitpid(pid, options):
+            calls.append((pid, options))
+            raise ChildProcessError("not our child")
+        def fake_kill(pid, sig):
+            if pid == 424242:
+                raise ProcessLookupError("gone")
+            return None
+        with mock.patch.object(codex_bridge.os, "name", "posix"), \
+                mock.patch.object(codex_bridge.sys, "platform", "darwin"), \
+                mock.patch.object(codex_bridge.os, "waitpid", side_effect=fake_waitpid), \
+                mock.patch.object(codex_bridge.os, "kill", side_effect=fake_kill):
+            self.assertIs(codex_bridge._posix_pid_alive(424242), False)
+            self.assertIs(codex_bridge._posix_pid_alive(777777), True)
+        wnohang = getattr(os, "WNOHANG", 1)
+        self.assertEqual(calls, [(424242, wnohang), (777777, wnohang)])
+        for pid, _opts in calls:
+            self.assertNotEqual(pid, -1)
+        self.assertFalse(hasattr(codex_bridge, "_posix_reap_children"))
+
+    def test_worker_main_uses_resolved_codex_home_not_argv_directory(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Root")])
+        turn_id = "15151515-1515-4515-8515-151515151515"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps({"turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "hi"}), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "starting", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": None, "worker_create_time": None, "model": SLASH_MODEL,
+            "reasoning_effort": "high", "sandbox_mode": "read-only", "workspace": str(self.workspace),
+        })
+        # The env trust root is DSH_BRIDGE_CODEX_HOME/CODEX_HOME pointing at self.home.
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_HOME": str(self.home)}):
+            self.assertEqual(codex_bridge._worker_main(["--run-turn-file", str(job_path)]), 0)
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "idle")
+        # A job path under a different fake home must not execute.
+        fake_home = self.root / "fake-codex-home"
+        fake_jobs = fake_home / "bridge-turns"
+        fake_jobs.mkdir(parents=True, exist_ok=True)
+        fake_job = fake_jobs / f"{turn_id}.job.json"
+        fake_job.write_text(json.dumps({"turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "evil"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_HOME": str(self.home)}), \
+                mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+            self.assertEqual(codex_bridge._worker_main(["--run-turn-file", str(fake_job)]), 1)
+        self.assertEqual(len([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")]), 1)
+
+    def test_worker_rejects_out_symlink_before_spawning_codex(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Out link")])
+        turn_id = "16161616-1616-4616-8616-161616161616"
+        out_path = self.bridge._output_path(turn_id)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": os.getpid(), "worker_create_time": None,
+        })
+        with mock.patch.object(codex_bridge, "_is_link_or_reparse", side_effect=lambda p: Path(p) == out_path):
+            with mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=AssertionError("codex must not spawn")):
+                self.bridge._run_turn(
+                    REAL_THREAD, turn_id, "hi", ["codex", "exec", "-"], out_path, False, mock.MagicMock(), "",
+                )
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertIn("link", turn["error"].lower())
+
+    def test_job_session_mismatch_fails_starting_turn_and_cleans_job(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Mismatch")])
+        turn_id = "17171717-1717-4717-8717-171717171717"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps({"turn_id": turn_id, "session_id": "wrong-session", "prompt": "hi"}), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "starting", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": None, "worker_create_time": None,
+        })
+        with mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+            self.assertEqual(self.bridge._run_turn_file(job_path), 1)
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "JOB_SESSION_MISMATCH")
+        self.assertFalse(job_path.exists())
+        self.assertEqual([entry for entry in self.read_log() if entry["kind"] in ("exec", "resume")], [])
+
+    def test_promoted_turn_records_origin_and_legacy_recovery_requires_origin_lock(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Promoted")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "orig-turn", "status": "running", "started_at": 1,
+            "last_assistant_message": "", "error": None,
+        })
+        promoted = self.bridge._promote_pending(REAL_THREAD, OTHER_THREAD, "orig-turn")
+        self.assertEqual(promoted, OTHER_THREAD)
+        state = self.bridge._read_state()
+        turn = state["last_turn"][OTHER_THREAD]
+        self.assertEqual(turn["origin_session_id"], REAL_THREAD)
+        # Make it look like a stale legacy record with no worker_pid.
+        turn["started_at"] = codex_bridge._now_ms() - 3_600_000
+        turn["worker_pid"] = None
+        turn["worker_create_time"] = None
+        self.bridge._write_state(state)
+        # Hold the ORIGIN session lock: list_sessions must not reclaim.
+        origin_lock = self.bridge._session_reservation(REAL_THREAD)
+        self.assertTrue(origin_lock.acquire())
+        try:
+            # OTHER_THREAD is not in DB/pending, so exercise the shared
+            # reclaim path directly (the same one list_sessions uses).
+            self.assertFalse(self.bridge._reclaim_dead_turn(OTHER_THREAD))
+            self.assertEqual(self.bridge.wait_session(OTHER_THREAD, 0)["status"], "running")
+            self.assertEqual(self.bridge._read_state()["last_turn"][OTHER_THREAD]["status"], "running")
+        finally:
+            origin_lock.release()
+        self.assertTrue(self.bridge._reclaim_dead_turn(OTHER_THREAD))
+        self.assertEqual(self.bridge.wait_session(OTHER_THREAD, 0)["status"], "idle")
+        turn = self.bridge._read_state()["last_turn"][OTHER_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "ORPHAN_RUNNING_RECOVERED")
+
+    # ----- R2 third rework: precise line-level counterfactuals --------------
+    def _hold_session_lock(self, session_id: str):
+        reservation = self.bridge._session_reservation(session_id)
+        self.assertTrue(reservation.acquire())
+        return reservation
+
+    def test_same_pid_second_claim_is_duplicate(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Same PID claim")])
+        turn_id = "21212121-2121-4212-8212-212121212121"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "starting", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": None, "worker_create_time": None,
+        })
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, turn_id), "claimed")
+        first = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(first["status"], "running")
+        self.assertEqual(first["worker_pid"], os.getpid())
+        self.assertIs(first["worker_claimed"], True)
+        self.assertIsInstance(first["worker_create_time"], int)
+        # Same PID must NOT be able to claim the already-claimed turn twice.
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, turn_id), "duplicate")
+        second = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(second["status"], "running")
+        self.assertEqual(second["worker_pid"], os.getpid())
+
+    def test_worker_main_foreign_path_leaves_trusted_job_and_turn_untouched(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Foreign root")])
+        turn_id = "22222222-2222-4222-8222-222222222222"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_payload = {"version": 2, "turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "trusted"}
+        job_path.write_text(json.dumps(job_payload), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 987654, "worker_claimed": True, "worker_create_time": 55,
+        })
+        fake_jobs = self.root / "foreign-home" / "bridge-turns"
+        fake_jobs.mkdir(parents=True, exist_ok=True)
+        fake_job = fake_jobs / f"{turn_id}.job.json"
+        fake_job.write_text(json.dumps(job_payload), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_HOME": str(self.home)}), \
+                mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+            self.assertNotEqual(codex_bridge._worker_main(["--run-turn-file", str(fake_job)]), 0)
+        # Trusted-root legal job and running turn must be completely intact.
+        self.assertTrue(job_path.is_file())
+        self.assertEqual(job_path.read_text(encoding="utf-8"), json.dumps(job_payload))
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "running")
+        self.assertEqual(turn["worker_pid"], 987654)
+        self.assertIsNone(turn["error"])
+        self.assertIsNone(turn["finished_at"])
+        self.assertTrue(fake_job.is_file())
+
+    def test_spawn_worker_env_propagates_explicit_codex_home(self) -> None:
+        other_home = self.make_home("explicit-only-home")
+        bridge = CodexBridge(codex_home=other_home, codex_bin=self.fake_bin)
+        job_path = other_home / "bridge-turns" / "23232323-2323-4232-8232-232323232323.job.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text("{}\n", encoding="utf-8")
+        env_without_override = {k: v for k, v in os.environ.items() if k not in ("DSH_BRIDGE_CODEX_HOME", "CODEX_HOME")}
+        captured: dict[str, object] = {}
+        fake_process = mock.MagicMock()
+        fake_process.pid = 4321
+        def fake_popen(command, **kwargs):
+            captured.update(kwargs)
+            return fake_process
+        with mock.patch.dict(os.environ, env_without_override, clear=True), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(codex_bridge, "_retain_detached_worker"):
+            bridge._spawn_worker(job_path)
+        env = captured["env"]
+        self.assertEqual(env["DSH_BRIDGE_CODEX_HOME"], str(other_home))
+        self.assertEqual(env["CODEX_HOME"], str(other_home))
+
+    def test_live_codex_pid_prevents_reclaim_even_when_worker_pid_dead(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Codex alive")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "24242424-2424-4242-8242-242424242424", "status": "running",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": 424242, "worker_create_time": 11,
+            "codex_pid": os.getpid(), "codex_create_time": None,
+        })
+        def fake_alive(pid):
+            if pid == 424242:
+                return False
+            return True
+        with mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=fake_alive):
+            self.assertFalse(self.bridge._reclaim_dead_turn(REAL_THREAD))
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "running")
+        self.assertIsNone(turn["error"])
+        self.assertIsNone(turn["finished_at"])
+        # Permission-uncertain codex probe also counts as alive.
+        with mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=[False, PermissionError("denied")]):
+            self.assertFalse(self.bridge._reclaim_dead_turn(REAL_THREAD))
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "running")
+        # Once both worker and codex are dead, reclaim proceeds.
+        with mock.patch.object(codex_bridge, "_is_pid_alive", return_value=False):
+            self.assertTrue(self.bridge._reclaim_dead_turn(REAL_THREAD))
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "failed")
+        self.assertEqual(turn["error"], "WORKER_EXITED_UNEXPECTEDLY")
+
+    def test_run_turn_records_codex_pid_and_clears_it_on_completion(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Codex pid")])
+        turn_id = "25252525-2525-4252-8252-252525252525"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": os.getpid(), "worker_claimed": True, "worker_create_time": 11,
+        })
+        observed: dict[str, object] = {}
+        real_record = CodexBridge._record_codex_pid
+        def spy_record(bridge_self, session_id, tid, process):
+            ok = real_record(bridge_self, session_id, tid, process)
+            observed["turn"] = bridge_self._read_state()["last_turn"][REAL_THREAD]
+            return ok
+        with mock.patch.object(CodexBridge, "_record_codex_pid", autospec=True, side_effect=spy_record):
+            # Patch Popen with a fake child that reports a pid, while codex
+            # execution itself is real enough to settle the turn.
+            real_popen = subprocess.Popen
+            def popen_with_pid(args, **kwargs):
+                proc = real_popen(args, **kwargs)
+                observed["real_pid"] = proc.pid
+                return proc
+            with mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=popen_with_pid):
+                self.bridge._run_turn(
+                    REAL_THREAD, turn_id, "hi", [sys.executable, "-c", "import sys; sys.stdout.write('{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"ok\"}}\\n')"],
+                    self.bridge._output_path(turn_id), False, mock.MagicMock(), "",
+                )
+        self.assertIsInstance(observed["turn"]["codex_pid"], int)
+        self.assertGreater(observed["turn"]["codex_pid"], 0)
+        finished = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(finished["status"], "idle")
+        self.assertNotIn("codex_pid", finished)
+        self.assertNotIn("codex_create_time", finished)
+
+    def test_origin_lock_blocks_reclaim_in_send_delete_set_model_and_wait(self) -> None:
+        self.seed_db([
+            thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Origin holder"),
+            thread_row(id=OTHER_THREAD, cwd=str(self.workspace), title="Origin holder 2"),
+        ])
+        # A promoted legacy record with no worker_pid and an origin placeholder.
+        origin_id = "codex-pending-origin-placeholder"
+        turn_id = "26262626-2626-4262-8262-262626262626"
+        for session in (REAL_THREAD, OTHER_THREAD):
+            state = self.bridge._read_state()
+            state["last_turn"][session] = {
+                "turn_id": turn_id, "status": "running",
+                "started_at": codex_bridge._now_ms() - 3_600_000, "finished_at": None,
+                "last_assistant_message": "", "error": None, "returncode": None,
+                "origin_session_id": origin_id,
+            }
+            self.bridge._write_state(state)
+        origin_lock = self._hold_session_lock(origin_id)
+        try:
+            # send_task must not reclaim; it reports SESSION_BUSY.
+            self.assert_code("SESSION_BUSY", self.bridge.send_task, "blocked", REAL_THREAD)
+            # delete_session must not reclaim; it reports SESSION_BUSY.
+            self.assert_code("SESSION_BUSY", self.bridge.delete_session, REAL_THREAD)
+            # set_session_model must not reclaim; it reports SESSION_BUSY.
+            self.assert_code("SESSION_BUSY", self.bridge.set_session_model, REAL_THREAD, ALT_MODEL)
+            # wait_session must not reclaim while origin lock is held.
+            self.assertEqual(self.bridge.wait_session(REAL_THREAD, 0)["status"], "running")
+            for session in (REAL_THREAD, OTHER_THREAD):
+                turn = self.bridge._read_state()["last_turn"][session]
+                self.assertEqual(turn["status"], "running")
+                self.assertIsNone(turn["error"])
+                self.assertIsNone(turn["finished_at"])
+        finally:
+            origin_lock.release()
+        # Origin lock released: send_task can now reclaim and start a new turn.
+        sent = self.start_turn("after origin lock released", REAL_THREAD)
+        self.assertEqual(sent["status"], "running")
+        self.bridge.wait_session(REAL_THREAD, 10)
+        self.assertEqual(self.bridge._read_state()["last_turn"][REAL_THREAD]["status"], "idle")
+
+    def test_wait_session_positive_budget_recomputes_remaining_after_session_lock(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Budget recompute")])
+        turn_id = "27272727-2727-4272-8272-272727272727"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms() - 3_600_000,
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+        })
+        seen: dict[str, float] = {}
+        real_reclaim = CodexBridge._reclaim_dead_turn
+        def spy_reclaim(bridge_self, session_id, **kwargs):
+            seen["deadline"] = kwargs.get("deadline")
+            seen["lock_timeout"] = kwargs.get("lock_timeout")
+            return real_reclaim(bridge_self, session_id, **kwargs)
+        with mock.patch.object(CodexBridge, "_reclaim_dead_turn", autospec=True, side_effect=spy_reclaim):
+            done = self.bridge.wait_session(REAL_THREAD, 1.5)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["failed"], True)
+        self.assertEqual(done["error"], "ORPHAN_RUNNING_RECOVERED")
+        self.assertIsNotNone(seen.get("deadline"))
+        self.assertIsNotNone(seen.get("lock_timeout"))
+        self.assertLessEqual(seen["lock_timeout"], 1.5)
+        self.assertGreater(seen["lock_timeout"], 0.0)
+
+    # ----- R2 fourth rework: five precise closure counterfactuals ------------
+    def test_running_branch_first_claim_sets_worker_claimed_then_duplicate(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Running claim")])
+        turn_id = "31313131-3131-4313-8313-313131313131"
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": os.getpid(), "worker_create_time": 11,
+        })
+        self.assertIsNone(self.bridge._read_state()["last_turn"][REAL_THREAD].get("worker_claimed"))
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, turn_id), "claimed")
+        claimed = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertIs(claimed["worker_claimed"], True)
+        self.assertEqual(self.bridge._claim_worker_turn(REAL_THREAD, turn_id), "duplicate")
+
+    def test_reclaim_state_lock_budget_measured_after_session_locks_acquired(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Budget order")])
+        self._write_turn(REAL_THREAD, {
+            "turn_id": "32323232-3232-4322-8322-323232323232", "status": "running",
+            "started_at": codex_bridge._now_ms(), "finished_at": None, "last_assistant_message": "",
+            "error": None, "returncode": None, "worker_pid": os.getpid(), "worker_create_time": None,
+        })
+        # Record whether the session lock is already held when the clock is
+        # consulted for the state-lock budget.
+        lock_state = {"held": False}
+        clock_reads: list[bool] = []
+        def fake_clock() -> float:
+            clock_reads.append(lock_state["held"])
+            return 100.5
+        bridge = CodexBridge(codex_home=self.home, codex_bin=self.fake_bin, clock=fake_clock)
+        real_reservation = CodexBridge._session_reservation
+        def spy_reservation(bridge_self, session_id):
+            res = real_reservation(bridge_self, session_id)
+            real_acquire = res.acquire
+            def acquire():
+                ok = real_acquire()
+                if ok:
+                    lock_state["held"] = True
+                return ok
+            res.acquire = acquire
+            return res
+        captured: dict[str, float] = {}
+        real_exclusive = codex_bridge._exclusive_lock
+        @contextlib.contextmanager
+        def spy_exclusive(path, key, timeout):
+            captured["timeout"] = timeout
+            with real_exclusive(path, key, timeout) as entered:
+                yield entered
+        with mock.patch.object(CodexBridge, "_session_reservation", autospec=True, side_effect=spy_reservation), \
+                mock.patch.object(codex_bridge, "_exclusive_lock", side_effect=spy_exclusive), \
+                mock.patch.object(codex_bridge, "_is_pid_alive", return_value=True):
+            self.assertFalse(bridge._reclaim_dead_turn(REAL_THREAD, deadline=110.0))
+        self.assertTrue(clock_reads)
+        self.assertTrue(all(clock_reads), "budget clock must only be read after session locks are held")
+        self.assertAlmostEqual(captured["timeout"], 9.5, places=3)
+
+    def test_worker_main_rejects_dotdot_and_symlink_aliases_to_trusted_job(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Lexical bypass")])
+        turn_id = "33333333-3333-4333-8333-333333333333"
+        job_path = self.bridge._job_path(turn_id)
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 2, "turn_id": turn_id, "session_id": REAL_THREAD, "prompt": "trusted"}
+        job_path.write_text(json.dumps(payload), encoding="utf-8")
+        self._write_turn(REAL_THREAD, {
+            "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+            "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+            "worker_pid": 987654, "worker_claimed": True, "worker_create_time": 55,
+        })
+        env = {"CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_HOME": str(self.home)}
+        # 1) Lexical `..` path that resolves to the trusted job.
+        dotdot = str(self.home / "bridge-turns" / ".." / "bridge-turns" / f"{turn_id}.job.json")
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+            self.assertNotEqual(codex_bridge._worker_main(["--run-turn-file", dotdot]), 0)
+        self.assertTrue(job_path.is_file())
+        # 2) Intermediate symlink directory pointing at bridge-turns.
+        link_dir = self.root / "alias-turns"
+        try:
+            os.symlink(job_path.parent, link_dir, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            link_dir = None
+        if link_dir is not None:
+            alias = str(link_dir / f"{turn_id}.job.json")
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(CodexBridge, "_run_turn", side_effect=AssertionError("must not execute")):
+                self.assertNotEqual(codex_bridge._worker_main(["--run-turn-file", alias]), 0)
+            self.assertTrue(job_path.is_file())
+        turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+        self.assertEqual(turn["status"], "running")
+        self.assertIsNone(turn["error"])
+
+    def test_codex_pid_record_failure_kills_child_and_settles_failed_without_prompt(self) -> None:
+        self.seed_db([thread_row(id=REAL_THREAD, cwd=str(self.workspace), title="Record fail")])
+        turn_id = "34343434-3434-4434-8434-343434343434"
+        real_popen = subprocess.Popen
+        pids: list[int] = []
+        def recording_popen(args, **kwargs):
+            proc = real_popen(args, **kwargs)
+            pids.append(proc.pid)
+            return proc
+        script = "import sys, time; sys.stdin.read(); time.sleep(30)"
+        for mode in ("false", "raise"):
+            self._write_turn(REAL_THREAD, {
+                "turn_id": turn_id, "status": "running", "started_at": codex_bridge._now_ms(),
+                "finished_at": None, "last_assistant_message": "", "error": None, "returncode": None,
+                "worker_pid": os.getpid(), "worker_claimed": True, "worker_create_time": None,
+            })
+            if mode == "false":
+                patcher = mock.patch.object(CodexBridge, "_record_codex_pid", return_value=False)
+            else:
+                patcher = mock.patch.object(CodexBridge, "_record_codex_pid", side_effect=RuntimeError("lock broken"))
+            with patcher as record_mock, \
+                    mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=recording_popen):
+                self.bridge._run_turn(
+                    REAL_THREAD, turn_id, "never send", [sys.executable, "-c", script],
+                    self.bridge._output_path(turn_id), False, mock.MagicMock(), "",
+                )
+                record_mock.assert_called_once()
+            turn = self.bridge._read_state()["last_turn"][REAL_THREAD]
+            self.assertEqual(turn["status"], "failed")
+            self.assertEqual(turn["error"], "CODEX_PID_RECORD_FAILED")
+            self.assertNotIn("codex_pid", turn)
+            # The unregistered child must have been terminated and reaped.
+            self.assertEqual(len(pids), 1)
+            self.assertFalse(codex_bridge._is_pid_alive(pids[0]))
+            pids.clear()
 
 
 if __name__ == "__main__":
