@@ -340,6 +340,8 @@ def _default_state() -> dict[str, Any]:
         "last_turn": {},
         "aliases": {},
         "deleted_sessions": {},
+        "managed_session_ids": [],
+        "archived_sessions": {},
     }
 
 
@@ -354,6 +356,26 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
         value = raw.get(key)
         if isinstance(value, dict):
             state[key] = value
+    managed = raw.get("managed_session_ids")
+    if isinstance(managed, list):
+        seen: set[str] = set()
+        for item in managed:
+            if not isinstance(item, str):
+                continue
+            trimmed = item.strip()
+            if trimmed and trimmed not in seen:
+                seen.add(trimmed)
+                state["managed_session_ids"].append(trimmed)
+    archived = raw.get("archived_sessions")
+    if isinstance(archived, dict):
+        for key, value in archived.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if isinstance(value, Mapping) and value.get("archived") is True:
+                stamp = _as_int(value.get("archived_at"))
+                state["archived_sessions"][key.strip()] = {"archived": True, "archived_at": stamp if stamp is not None and stamp > 0 else None}
+            elif value is True:
+                state["archived_sessions"][key.strip()] = {"archived": True, "archived_at": None}
     return state
 
 
@@ -1316,6 +1338,52 @@ class CodexBridge:
     def _session_reservation(self, session_id: str) -> _SessionReservation:
         return _SessionReservation(self.codex_home, self._home_key, session_id)
 
+    @staticmethod
+    def _is_archived(state: Mapping[str, Any], session_id: str) -> bool:
+        archived = state.get("archived_sessions")
+        record = archived.get(session_id) if isinstance(archived, Mapping) else None
+        if record is True or (isinstance(record, Mapping) and record.get("archived") is True):
+            return True
+        pending = state.get("pending_sessions", {}).get(session_id)
+        return isinstance(pending, Mapping) and pending.get("archived") is True
+
+    @staticmethod
+    def _managed_session_ids(state: Mapping[str, Any]) -> list[str]:
+        """Ids created or explicitly bound through the bridge, alias-resolved."""
+        raw: list[Any] = []
+        managed = state.get("managed_session_ids")
+        if isinstance(managed, list):
+            raw.extend(managed)
+        pending = state.get("pending_sessions")
+        if isinstance(pending, Mapping):
+            raw.extend(pending.keys())
+        raw.append(state.get("default_session_id"))
+        result: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            resolved = _resolve_alias(state, item.strip())
+            if resolved not in result:
+                result.append(resolved)
+        return result
+
+    @staticmethod
+    def _mark_managed(state: dict[str, Any], session_id: str) -> None:
+        managed = state["managed_session_ids"]
+        if session_id not in managed:
+            managed.append(session_id)
+
+    @staticmethod
+    def _forget_managed(state: dict[str, Any], session_id: str) -> None:
+        state["managed_session_ids"] = [
+            value for value in state["managed_session_ids"] if value != session_id
+        ]
+        for key in ("pending_sessions", "last_turn", "session_models", "archived_sessions"):
+            state[key].pop(session_id, None)
+        for alias, target in list(state["aliases"].items()):
+            if target == session_id:
+                state["aliases"].pop(alias, None)
+
     # ----- read-only Codex state DB ----------------------------------------
 
     def _query_db(self, callback: Callable[[sqlite3.Connection], Any]) -> Any:
@@ -1618,6 +1686,7 @@ class CodexBridge:
                 binding_workspace = normalize_workspace_path(session_workspace) if session_workspace else None
             state["default_session_id"] = session_id
             state["default_workspace"] = binding_workspace
+            self._mark_managed(state, session_id)
         return {
             "ok": True,
             "default_workspace": binding_workspace,
@@ -1674,6 +1743,7 @@ class CodexBridge:
             if bind:
                 state["default_workspace"] = resolved_workspace
                 state["default_session_id"] = session_id
+            self._mark_managed(state, session_id)
         result = {
             "ok": True,
             "session_id": session_id,
@@ -2147,6 +2217,14 @@ class CodexBridge:
                     state["default_session_id"] = new_session_id
                     if not state.get("default_workspace") and isinstance(meta.get("workspace"), str):
                         state["default_workspace"] = meta["workspace"]
+            managed = state["managed_session_ids"]
+            had_old = old_session_id in managed or isinstance(meta, dict)
+            state["managed_session_ids"] = [value for value in managed if value != old_session_id]
+            if had_old and new_session_id not in state["managed_session_ids"]:
+                state["managed_session_ids"].append(new_session_id)
+            archived_record = state["archived_sessions"].pop(old_session_id, None)
+            if isinstance(archived_record, Mapping) and archived_record.get("archived") is True:
+                state["archived_sessions"][new_session_id] = dict(archived_record)
             old_turn = state["last_turn"].pop(old_session_id, None)
             if isinstance(old_turn, Mapping) and old_turn.get("turn_id") == turn_id:
                 promoted = dict(old_turn)
@@ -2637,21 +2715,8 @@ class CodexBridge:
         turn = state["last_turn"].get(session_id)
         return isinstance(turn, Mapping) and turn.get("status") in ("starting", "running", "deleting")
 
-    def list_sessions(self, workspace: str | None = None) -> list[dict[str, Any]]:
-        if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
-            raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
-        state = self._read_state()
-        running_ids = [
-            session_id
-            for session_id, turn in state["last_turn"].items()
-            if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running")
-        ]
-        if running_ids:
-            reclaimed = False
-            for session_id in running_ids:
-                reclaimed = self._reclaim_dead_turn(session_id) or reclaimed
-            if reclaimed:
-                state = self._read_state()
+    def _session_rows(self, state: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Build session rows from one state snapshot without lock-taking reclaim."""
         deleted = state["deleted_sessions"]
         rows = {row["id"]: row for row in self._read_thread_rows() if row["id"] not in deleted}
         pending = state["pending_sessions"]
@@ -2712,8 +2777,41 @@ class CodexBridge:
                     "sandbox_mode": pick("sandbox_mode", "sandbox_policy"),
                     "current_task_preview": preview,
                     "token_usage": None,
+                    "archived": self._is_archived(state, session_id),
                 }
             )
+        return sessions
+
+    def _reclaim_dead_sessions(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        running_ids = [
+            session_id
+            for session_id, turn in state["last_turn"].items()
+            if isinstance(turn, Mapping) and turn.get("status") in ("starting", "running")
+        ]
+        if running_ids:
+            reclaimed = False
+            for session_id in running_ids:
+                reclaimed = self._reclaim_dead_turn(session_id) or reclaimed
+            if reclaimed:
+                return self._read_state()
+        return dict(state) if not isinstance(state, dict) else state
+
+    def list_sessions(
+        self, workspace: str | None = None, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
+        if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
+            raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
+        if not isinstance(include_archived, bool):
+            raise CodexBridgeError("INVALID_REQUEST", "include_archived must be a boolean.")
+        state = self._reclaim_dead_sessions(self._read_state())
+        sessions = self._session_rows(state)
+        if not include_archived:
+            sessions = [item for item in sessions if not item["archived"]]
+        else:
+            sessions = [dict(item) for item in sessions]
+        if not include_archived:
+            for item in sessions:
+                item.pop("archived", None)
         if workspace is not None:
             key = workspace_key(workspace)
             sessions = [item for item in sessions if item["workspace"].strip() and workspace_key(item["workspace"]) == key]
@@ -2745,6 +2843,135 @@ class CodexBridge:
             groups.values(),
             key=lambda item: (-int(item["last_updated_at"]), item["path"].lower()),
         )
+
+    # ----- soft archive and cleanup -----------------------------------------
+
+    @staticmethod
+    def _validate_cleanup_args(workspace: Any, keep_per_workspace: Any, dry_run: Any, hard_delete: Any, min_age_sec: Any) -> None:
+        if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
+            raise CodexBridgeError("INVALID_REQUEST", "workspace must be a non-empty string.")
+        if isinstance(keep_per_workspace, bool) or not isinstance(keep_per_workspace, int) or not 0 <= keep_per_workspace <= 1000:
+            raise CodexBridgeError("INVALID_REQUEST", "keep_per_workspace must be an integer between 0 and 1000.")
+        if not isinstance(dry_run, bool):
+            raise CodexBridgeError("INVALID_REQUEST", "dry_run must be a boolean.")
+        if not isinstance(hard_delete, bool):
+            raise CodexBridgeError("INVALID_REQUEST", "hard_delete must be a boolean.")
+        if isinstance(min_age_sec, bool) or not isinstance(min_age_sec, (int, float)) or not math.isfinite(min_age_sec) or min_age_sec < 0:
+            raise CodexBridgeError("INVALID_REQUEST", "min_age_sec must be a non-negative number.")
+
+    def _plan_cleanup(self, state: Mapping[str, Any], managed: list[str], keep_per_workspace: int, min_age_sec: float, now_ms: int, workspace: str | None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """Pure candidate selection over one normalized state snapshot."""
+        managed_set = set(managed)
+        workspace_filter = workspace_key(workspace) if workspace is not None else None
+        groups: dict[str, list[dict[str, Any]]] = {}
+        skipped: list[dict[str, str]] = []
+        for item in self._session_rows(state):
+            session_id = item["id"]
+            if session_id not in managed_set or item["archived"]:
+                continue
+            if workspace_filter is not None and (not item["workspace"].strip() or workspace_key(item["workspace"]) != workspace_filter):
+                continue
+            normalized = normalize_workspace_path(item["workspace"])
+            if not normalized:
+                skipped.append({"session_id": session_id, "reason": "missing_workspace"})
+                continue
+            groups.setdefault(workspace_key(normalized), []).append(item)
+        bound_raw = state.get("default_session_id")
+        bound = _resolve_alias(state, bound_raw) if isinstance(bound_raw, str) and bound_raw else None
+        min_age_ms = float(min_age_sec) * 1000.0
+        candidates: list[dict[str, Any]] = []
+        for key in sorted(groups):
+            bucket = sorted(groups[key], key=lambda item: (-int(item["updated_at"]), item["id"]))
+            for item in bucket[keep_per_workspace:]:
+                session_id = item["id"]
+                if item["status"] == "running" or self._is_running(state, session_id):
+                    skipped.append({"session_id": session_id, "reason": "busy"})
+                    continue
+                if bound is not None and session_id == bound:
+                    skipped.append({"session_id": session_id, "reason": "bound"})
+                    continue
+                if now_ms - int(item["updated_at"]) < min_age_ms:
+                    skipped.append({"session_id": session_id, "reason": "protected_new_session"})
+                    continue
+                candidates.append({"session_id": session_id, "title": item["title"], "workspace": item["workspace"], "updated_at": item["updated_at"]})
+        candidates.sort(key=lambda item: (int(item["updated_at"]), str(item["session_id"])))
+        return candidates, skipped
+
+    def cleanup_sessions(self, workspace: str | None = None, keep_per_workspace: int = 3, dry_run: bool = True, hard_delete: bool = False, min_age_sec: float = 60) -> dict[str, Any]:
+        """Soft-archive (default) or hard-delete only bridge-managed stale sessions."""
+        self._validate_cleanup_args(workspace, keep_per_workspace, dry_run, hard_delete, min_age_sec)
+        state = self._read_state()
+        if not dry_run:
+            # Reclaiming dead workers writes state and removes job files, so it
+            # must never run on the read-only preview path.
+            state = self._reclaim_dead_sessions(state)
+        candidates, skipped = self._plan_cleanup(state, self._managed_session_ids(state), keep_per_workspace, min_age_sec, _now_ms(), workspace)
+        archived_ids: list[str] = []
+        deleted_ids: list[str] = []
+        result: dict[str, Any] = {"ok": True, "dry_run": dry_run, "keep_per_workspace": keep_per_workspace, "hard_delete": hard_delete, "candidates": candidates, "archived_ids": archived_ids, "deleted_ids": deleted_ids, "skipped": skipped}
+        if dry_run or not candidates:
+            return result
+        for candidate in candidates:
+            session_id = str(candidate["session_id"])
+            reservation = self._session_reservation(session_id)
+            if not reservation.acquire():
+                skipped.append({"session_id": session_id, "reason": "busy"})
+                continue
+            try:
+                try:
+                    with _exclusive_lock(self._state_lock_path, f"state:{self._home_key}", STATE_LOCK_TIMEOUT_SEC):
+                        fresh = self._read_state()
+                        if _resolve_alias(fresh, session_id) != session_id or session_id in fresh["deleted_sessions"]:
+                            skipped.append({"session_id": session_id, "reason": "changed_since_scan"})
+                            continue
+                        fresh_candidates, fresh_skipped = self._plan_cleanup(fresh, self._managed_session_ids(fresh), keep_per_workspace, min_age_sec, _now_ms(), workspace)
+                        if session_id not in {entry["session_id"] for entry in fresh_candidates}:
+                            reason = next((entry["reason"] for entry in fresh_skipped if entry["session_id"] == session_id), "retained")
+                            skipped.append({"session_id": session_id, "reason": reason})
+                            continue
+                        stamp = _now_ms()
+                        if hard_delete:
+                            self._forget_managed(fresh, session_id)
+                            fresh["deleted_sessions"][session_id] = stamp
+                            deleted_ids.append(session_id)
+                        else:
+                            fresh["archived_sessions"][session_id] = {"archived": True, "archived_at": stamp}
+                            pending = fresh["pending_sessions"].get(session_id)
+                            if isinstance(pending, dict):
+                                pending["archived"] = True
+                                pending["archived_at"] = stamp
+                            archived_ids.append(session_id)
+                        self._write_state(fresh)
+                except TimeoutError as error:
+                    raise CodexBridgeError("STATE_BUSY", "Timed out waiting for the bridge state lock.") from error
+            finally:
+                reservation.release()
+        return result
+
+    def unarchive_session(self, session_id: str) -> dict[str, Any]:
+        """Clear archived/archived_at (idempotent, no write when already visible)."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise CodexBridgeError("INVALID_REQUEST", "session_id must be a non-empty string.")
+        requested = session_id.strip()
+        target = requested
+        changed = False
+        try:
+            with _exclusive_lock(self._state_lock_path, f"state:{self._home_key}", STATE_LOCK_TIMEOUT_SEC):
+                state = self._read_state()
+                target = _resolve_alias(state, requested)
+                if target in state["archived_sessions"]:
+                    state["archived_sessions"].pop(target, None)
+                    changed = True
+                pending = state["pending_sessions"].get(target)
+                if isinstance(pending, dict) and ("archived" in pending or "archived_at" in pending):
+                    pending.pop("archived", None)
+                    pending.pop("archived_at", None)
+                    changed = True
+                if changed:
+                    self._write_state(state)
+        except TimeoutError as error:
+            raise CodexBridgeError("STATE_BUSY", "Timed out waiting for the bridge state lock.") from error
+        return {"ok": True, "session_id": target, "archived": False, "unarchived": changed}
 
     # ----- health and delete ------------------------------------------------
 
@@ -2859,12 +3086,7 @@ class CodexBridge:
                 if isinstance(bound, str) and _resolve_alias(current, bound) == session_id:
                     raise CodexBridgeError("SESSION_BOUND", f"Session '{session_id}' is the current default binding.")
                 if session_id.startswith(PENDING_PREFIX):
-                    current["pending_sessions"].pop(session_id, None)
-                    current["last_turn"].pop(session_id, None)
-                    current["session_models"].pop(session_id, None)
-                    for alias, target in list(current["aliases"].items()):
-                        if target == session_id:
-                            current["aliases"].pop(alias, None)
+                    self._forget_managed(current, session_id)
                     return {"ok": True, "session_id": session_id, "deleted_session_ids": [session_id]}
                 codex_bin = self._require_codex_bin()
                 previous_status = turn.get("status") if isinstance(turn, Mapping) else None
@@ -2875,13 +3097,8 @@ class CodexBridge:
                 marked = True
             self._delete_codex_session(codex_bin, session_id)
             with self._state_transaction() as current:
-                current["pending_sessions"].pop(session_id, None)
-                current["last_turn"].pop(session_id, None)
-                current["session_models"].pop(session_id, None)
+                self._forget_managed(current, session_id)
                 current["deleted_sessions"][session_id] = _now_ms()
-                for alias, target in list(current["aliases"].items()):
-                    if target == session_id:
-                        current["aliases"].pop(alias, None)
             deleted = True
             return {"ok": True, "session_id": session_id, "deleted_session_ids": [session_id]}
         finally:
@@ -2912,8 +3129,22 @@ def list_workspaces() -> list[dict[str, Any]]:
     return CodexBridge().list_workspaces()
 
 
-def list_sessions(workspace: str | None = None) -> list[dict[str, Any]]:
-    return CodexBridge().list_sessions(workspace)
+def list_sessions(workspace: str | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
+    return CodexBridge().list_sessions(workspace, include_archived)
+
+
+def cleanup_sessions(
+    workspace: str | None = None,
+    keep_per_workspace: int = 3,
+    dry_run: bool = True,
+    hard_delete: bool = False,
+    min_age_sec: float = 60,
+) -> dict[str, Any]:
+    return CodexBridge().cleanup_sessions(workspace, keep_per_workspace, dry_run, hard_delete, min_age_sec)
+
+
+def unarchive_session(session_id: str) -> dict[str, Any]:
+    return CodexBridge().unarchive_session(session_id)
 
 
 def list_models() -> list[dict[str, Any]]:
@@ -3054,6 +3285,7 @@ __all__ = [
     "CodexBridgeError",
     "_is_pid_alive",
     "bind_session",
+    "cleanup_sessions",
     "create_session",
     "delete_session",
     "ensure_daemon",
@@ -3068,6 +3300,7 @@ __all__ = [
     "resolve_codex_home",
     "send_task",
     "set_session_model",
+    "unarchive_session",
     "wait_session",
     "workspace_key",
     "workspace_name",

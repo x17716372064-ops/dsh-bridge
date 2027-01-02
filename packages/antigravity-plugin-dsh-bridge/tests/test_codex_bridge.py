@@ -2386,5 +2386,376 @@ class DaemonClientRegressionTests(unittest.TestCase):
             ensure.assert_called_once()
 
 
+class CodexCleanupTests(unittest.TestCase):
+    """Soft archive / cleanup tests for bridge-managed Codex sessions."""
+
+    def setUp(self) -> None:
+        self._tempdir = tempfile.TemporaryDirectory(prefix="codex-cleanup-test-")
+        self.addCleanup(self._tempdir.cleanup)
+        self.root = Path(self._tempdir.name)
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        self.bridge = CodexBridge(codex_home=self.home)
+
+    def write_state(self, state: dict[str, object]) -> Path:
+        path = self.home / codex_bridge.STATE_FILE_NAME
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def pending_state(self, sessions: dict[str, dict[str, object]], **extra: object) -> dict[str, object]:
+        state: dict[str, object] = {
+            "version": 1,
+            "default_workspace": None,
+            "default_session_id": None,
+            "pending_sessions": sessions,
+            "session_models": {},
+            "last_turn": {},
+            "aliases": {},
+            "deleted_sessions": {},
+        }
+        state.update(extra)
+        return state
+
+    @staticmethod
+    def pending_meta(
+        session_id: str,
+        workspace: str,
+        updated_at: int,
+        *,
+        created_at: int | None = None,
+        title: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "session_id": session_id,
+            "title": title or session_id,
+            "workspace": workspace,
+            "model": ALT_MODEL,
+            "provider": "openai",
+            "reasoning_effort": "low",
+            "sandbox_mode": "read-only",
+            "created_at": created_at if created_at is not None else updated_at,
+            "updated_at": updated_at,
+        }
+
+    def test_defaults_are_dry_run_keep_3_soft_archive_and_legacy_state_reads_unarchived(self) -> None:
+        old = 1_000_000
+        state = self.pending_state(
+            {
+                f"codex-pending-{index}": self.pending_meta(f"codex-pending-{index}", "C:/work/a", old + index)
+                for index in range(5)
+            }
+        )
+        path = self.write_state(state)
+        before = path.read_bytes()
+        result = self.bridge.cleanup_sessions()
+        self.assertEqual(
+            set(result),
+            {"ok", "dry_run", "keep_per_workspace", "hard_delete", "candidates", "archived_ids", "deleted_ids", "skipped"},
+        )
+        self.assertEqual(result["ok"], True)
+        self.assertIs(result["dry_run"], True)
+        self.assertEqual(result["keep_per_workspace"], 3)
+        self.assertIs(result["hard_delete"], False)
+        self.assertEqual([c["session_id"] for c in result["candidates"]], ["codex-pending-0", "codex-pending-1"])
+        self.assertEqual(result["archived_ids"], [])
+        self.assertEqual(result["deleted_ids"], [])
+        self.assertEqual(path.read_bytes(), before)
+        # Legacy records without archived/archived_at are visible and not archived.
+        sessions = self.bridge.list_sessions(include_archived=True)
+        self.assertTrue(all(session["archived"] is False for session in sessions))
+        self.assertEqual(len(self.bridge.list_sessions()), 5)
+
+    def test_soft_archive_then_unarchive_round_trip(self) -> None:
+        old = 1_000_000
+        state = self.pending_state(
+            {
+                f"codex-pending-{index}": self.pending_meta(f"codex-pending-{index}", "C:\\work\\A", old + index)
+                for index in range(5)
+            }
+        )
+        path = self.write_state(state)
+        result = self.bridge.cleanup_sessions(dry_run=False)
+        self.assertIs(result["dry_run"], False)
+        self.assertIs(result["hard_delete"], False)
+        self.assertEqual([c["session_id"] for c in result["candidates"]], ["codex-pending-0", "codex-pending-1"])
+        self.assertEqual(result["archived_ids"], ["codex-pending-0", "codex-pending-1"])
+        self.assertEqual(result["deleted_ids"], [])
+
+        visible = self.bridge.list_sessions()
+        self.assertEqual([s["id"] for s in visible], ["codex-pending-4", "codex-pending-3", "codex-pending-2"])
+        all_sessions = self.bridge.list_sessions(include_archived=True)
+        self.assertEqual(len(all_sessions), 5)
+        flags = {s["id"]: s["archived"] for s in all_sessions}
+        self.assertEqual(flags, {
+            "codex-pending-0": True,
+            "codex-pending-1": True,
+            "codex-pending-2": False,
+            "codex-pending-3": False,
+            "codex-pending-4": False,
+        })
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        for archived_id in ("codex-pending-0", "codex-pending-1"):
+            self.assertIs(stored["archived_sessions"][archived_id]["archived"], True)
+            self.assertIsInstance(stored["pending_sessions"][archived_id]["archived_at"], int)
+
+        # Archived sessions are excluded from active retention: 3 active sessions are all kept.
+        second = self.bridge.cleanup_sessions(dry_run=True)
+        self.assertEqual(second["candidates"], [])
+        # Restore one and it becomes visible again.
+        removed = self.bridge.unarchive_session("codex-pending-0")
+        self.assertEqual(removed["ok"], True)
+        self.assertIs(removed["archived"], False)
+        ids = [s["id"] for s in self.bridge.list_sessions()]
+        self.assertIn("codex-pending-0", ids)
+        self.assertNotIn("codex-pending-1", ids)
+        # Idempotent unarchive (repeat and unknown id) is a no-op without rewriting the file.
+        unchanged = path.read_bytes()
+        self.assertIs(self.bridge.unarchive_session("codex-pending-0")["unarchived"], False)
+        self.assertEqual(path.read_bytes(), unchanged)
+        self.bridge.unarchive_session("never-seen")
+
+        # Token/secret material never appears in results or stored state.
+        self.assertNotIn("token", path.read_text(encoding="utf-8").lower())
+        for secret in ("config-secret-key", "catalog-secret-key", "CONFIG_SECRET_ENV"):
+            self.assertNotIn(secret, json.dumps(result))
+            self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+
+    def test_protection_invariants_for_running_bound_and_fresh_sessions(self) -> None:
+        now = codex_bridge._now_ms()
+        old = now - 10 * 86_400_000
+        sessions = {
+            "running": self.pending_meta("running", "C:/work/a", old),
+            "bound": self.pending_meta("bound", "C:/work/a", old + 1),
+            "fresh": self.pending_meta("fresh", "C:/work/a", now - 10_000),
+            "stale-a": self.pending_meta("stale-a", "C:/work/a", old + 2),
+            "newest": self.pending_meta("newest", "C:/work/a", old + 3),
+        }
+        state = self.pending_state(
+            sessions,
+            default_workspace="C:/work/a",
+            default_session_id="bound",
+            last_turn={
+                "running": {
+                    "turn_id": "t",
+                    "status": "running",
+                    "started_at": old,
+                    "finished_at": None,
+                    "via_daemon": True,
+                }
+            },
+        )
+        path = self.write_state(state)
+        before = path.read_bytes()
+        preview = self.bridge.cleanup_sessions(dry_run=True, keep_per_workspace=0, min_age_sec=60)
+        self.assertEqual([c["session_id"] for c in preview["candidates"]], ["stale-a", "newest"])
+        reasons = {item["session_id"]: item["reason"] for item in preview["skipped"]}
+        self.assertEqual(reasons, {
+            "running": "busy",
+            "bound": "bound",
+            "fresh": "protected_new_session",
+        })
+        self.assertEqual(path.read_bytes(), before)
+
+        # Real soft archive skips them all; only the stale unbound idle candidate is archived.
+        soft = self.bridge.cleanup_sessions(dry_run=False, keep_per_workspace=0, min_age_sec=60)
+        self.assertEqual(soft["archived_ids"], ["stale-a", "newest"])
+        self.assertEqual(soft["deleted_ids"], [])
+        stored = self.bridge._read_state()
+        self.assertEqual(set(stored["archived_sessions"]), {"stale-a", "newest"})
+        for protected in ("running", "bound", "fresh"):
+            self.assertIn(protected, self.bridge._read_state()["pending_sessions"])
+            self.assertNotIn(protected, stored["archived_sessions"])
+
+        # Hard delete obeys the same protections; already archived candidates are skipped.
+        hard = self.bridge.cleanup_sessions(dry_run=False, hard_delete=True, keep_per_workspace=0, min_age_sec=60)
+        self.assertEqual(hard["archived_ids"], [])
+        self.assertEqual(hard["deleted_ids"], [])
+        for archived_id in ("stale-a", "newest"):
+            self.assertNotIn(archived_id, hard["deleted_ids"])
+        self.assertIn("running", [s["id"] for s in self.bridge.list_sessions()])
+        self.assertIn("bound", [s["id"] for s in self.bridge.list_sessions()])
+        self.assertIn("fresh", [s["id"] for s in self.bridge.list_sessions()])
+
+        # With keep_per_workspace=1 the fresh session is the retained slot; a newer
+        # but still protected session beyond keep is skipped, never archived.
+        later = now - 120_000
+        sessions2 = {
+            "p1": self.pending_meta("p1", "C:/work/p", later),
+            "p2": self.pending_meta("p2", "C:/work/p", later - 1),
+            "r1": self.pending_meta("r1", "C:/work/p", now - 10_000),
+            "r2": self.pending_meta("r2", "C:/work/p", now - 20_000),
+            "r3": self.pending_meta("r3", "C:/work/p", now - 30_000),
+        }
+        self.write_state(self.pending_state(sessions2))
+        retention = self.bridge.cleanup_sessions(dry_run=True, keep_per_workspace=2, min_age_sec=60)
+        self.assertEqual([c["session_id"] for c in retention["candidates"]], ["p2", "p1"])
+        self.assertEqual(
+            retention["skipped"],
+            [{"session_id": "r3", "reason": "protected_new_session"}],
+        )
+
+    def test_running_worker_detected_for_landed_thread_rows(self) -> None:
+        now = codex_bridge._now_ms()
+        old = now - 30 * 86_400_000
+        state = self.pending_state({})
+        state["last_turn"] = {
+            "r1": {
+                "turn_id": "t",
+                "status": "running",
+                "started_at": old,
+                "finished_at": None,
+                "via_daemon": True,
+            }
+        }
+        state["managed_session_ids"] = ["r1"]
+        self.write_state(state)
+        # No DB row: pending metadata is required; use a fake row via a patched reader.
+        rows = [{"id": "r1", "cwd": "C:/work/a", "title": "R", "archived": 0, "updated_at_ms": old}]
+        with mock.patch.object(self.bridge, "_read_thread_rows", return_value=rows):
+            result = self.bridge.cleanup_sessions(dry_run=False, keep_per_workspace=0)
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["archived_ids"], [])
+        self.assertEqual(result["skipped"], [{"session_id": "r1", "reason": "busy"}])
+
+    def test_workspace_isolation_and_filter(self) -> None:
+        old = 1_000_000
+        sessions = {}
+        for workspace, prefix in (("C:/work/a", "a"), ("C:/work/b", "b")):
+            for index in range(4):
+                sid = f"{prefix}-{index}"
+                sessions[sid] = self.pending_meta(sid, workspace, old + index)
+        self.write_state(self.pending_state(sessions))
+        result = self.bridge.cleanup_sessions(dry_run=False, keep_per_workspace=3)
+        self.assertEqual(result["archived_ids"], ["a-0", "b-0"])
+        visible = [s["id"] for s in self.bridge.list_sessions()]
+        self.assertEqual(sorted(visible), ["a-1", "a-2", "a-3", "b-1", "b-2", "b-3"])
+
+        # Workspace filter only touches the selected workspace and normalized variants match.
+        self.write_state(self.pending_state(sessions))
+        filtered = self.bridge.cleanup_sessions(workspace="c:\\WORK\\B\\", dry_run=False, keep_per_workspace=3)
+        self.assertEqual(filtered["archived_ids"], ["b-0"])
+        self.assertEqual([s["id"] for s in self.bridge.list_sessions(workspace="C:/work/a")], ["a-3", "a-2", "a-1", "a-0"])
+        self.assertEqual([s["id"] for s in self.bridge.list_sessions(workspace="C:/work/b")], ["b-3", "b-2", "b-1"])
+
+    def test_hard_delete_removes_only_records_and_preserves_protected(self) -> None:
+        now = codex_bridge._now_ms()
+        old = now - 10 * 86_400_000
+        sessions = {
+            "old-1": self.pending_meta("old-1", "C:/work/a", old),
+            "old-2": self.pending_meta("old-2", "C:/work/a", old + 1),
+            "new-1": self.pending_meta("new-1", "C:/work/a", old + 2),
+            "new-2": self.pending_meta("new-2", "C:/work/a", old + 3),
+            "new-3": self.pending_meta("new-3", "C:/work/a", old + 4),
+        }
+        path = self.write_state(self.pending_state(sessions, managed_session_ids=["old-1", "old-2"]))
+        result = self.bridge.cleanup_sessions(dry_run=False, hard_delete=True, keep_per_workspace=3, min_age_sec=60)
+        self.assertEqual(result["archived_ids"], [])
+        self.assertEqual(result["deleted_ids"], ["old-1", "old-2"])
+        self.assertIs(result["hard_delete"], True)
+        remaining = self.bridge._read_state()
+        for gone in ("old-1", "old-2"):
+            self.assertNotIn(gone, remaining["pending_sessions"])
+            self.assertNotIn(gone, remaining["managed_session_ids"])
+            self.assertIn(gone, remaining["deleted_sessions"])
+        self.assertEqual([s["id"] for s in self.bridge.list_sessions()], ["new-3", "new-2", "new-1"])
+        self.assertEqual(len(self.bridge.list_sessions(include_archived=True)), 3)
+        self.assertTrue(path.exists())
+
+    def test_cleanup_never_touches_unmanaged_sessions(self) -> None:
+        now = codex_bridge._now_ms()
+        old = now - 10 * 86_400_000
+        state = self.pending_state(
+            {"managed": self.pending_meta("managed", "C:/work/a", old)},
+            managed_session_ids=["managed"],
+        )
+        self.write_state(state)
+        rows = [
+            {"id": "external-1", "cwd": "C:/work/a", "title": "Ext", "archived": 0, "updated_at_ms": old},
+            {"id": "external-2", "cwd": "C:/work/a", "title": "Ext", "archived": 0, "updated_at_ms": old + 1},
+        ]
+        with mock.patch.object(self.bridge, "_read_thread_rows", return_value=rows):
+            result = self.bridge.cleanup_sessions(dry_run=False, keep_per_workspace=0, min_age_sec=60)
+        self.assertEqual(result["archived_ids"], ["managed"])
+        self.assertEqual(result["deleted_ids"], [])
+        self.assertNotIn("external-1", json.dumps(self.bridge._read_state()["archived_sessions"]))
+        self.assertNotIn("external-2", json.dumps(self.bridge._read_state()["archived_sessions"]))
+
+    def test_dry_run_does_not_reclaim_dead_worker_or_remove_job_file(self) -> None:
+        now = codex_bridge._now_ms()
+        old = now - 10 * 86_400_000
+        turn_id = "44444444-4444-4444-8444-444444444444"
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait(timeout=10)
+        job_path = self.home / "bridge-turns" / f"{turn_id}.job.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_bytes = ('{"turn_id": "' + turn_id + '"}\n').encode("utf-8")
+        job_path.write_bytes(job_bytes)
+        state = self.pending_state(
+            {"orphan": self.pending_meta("orphan", "C:/work/a", old)},
+            last_turn={
+                "orphan": {
+                    "turn_id": turn_id,
+                    "status": "running",
+                    "started_at": old,
+                    "finished_at": None,
+                    "via_daemon": False,
+                    "worker_pid": process.pid,
+                }
+            },
+        )
+        path = self.write_state(state)
+        before = path.read_bytes()
+        preview = self.bridge.cleanup_sessions(dry_run=True, keep_per_workspace=0, min_age_sec=60)
+        self.assertEqual(preview["candidates"], [])
+        self.assertEqual(preview["archived_ids"], [])
+        self.assertEqual(preview["deleted_ids"], [])
+        self.assertEqual(preview["skipped"], [{"session_id": "orphan", "reason": "busy"}])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(job_path.is_file())
+        self.assertEqual(job_path.read_bytes(), job_bytes)
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["last_turn"]["orphan"]["status"], "running")
+
+    def test_invalid_arguments_are_rejected_without_touching_state(self) -> None:
+        path = self.write_state(self.pending_state({}))
+        original = path.read_bytes()
+        for kwargs in (
+            {"keep_per_workspace": -1},
+            {"keep_per_workspace": 1001},
+            {"keep_per_workspace": 1.5},
+            {"keep_per_workspace": True},
+            {"keep_per_workspace": "3"},
+            {"dry_run": "yes"},
+            {"dry_run": 1},
+            {"hard_delete": "no"},
+            {"hard_delete": None},
+            {"min_age_sec": -1},
+            {"min_age_sec": True},
+            {"workspace": ""},
+            {"workspace": "   "},
+            {"workspace": 7},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(CodexBridgeError) as caught:
+                    self.bridge.cleanup_sessions(**kwargs)
+                self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+                self.assertEqual(path.read_bytes(), original)
+        for bad in ("yes", 1, None):
+            with self.subTest(include_archived=bad):
+                with self.assertRaises(CodexBridgeError) as caught:
+                    self.bridge.list_sessions(include_archived=bad)
+                self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        with self.assertRaises(CodexBridgeError) as caught:
+            self.bridge.unarchive_session("  ")
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(path.read_bytes(), original)
+        # Empty session list returns empty results without rewriting the file.
+        empty = self.bridge.cleanup_sessions(dry_run=False)
+        self.assertEqual(empty["candidates"], [])
+        self.assertEqual(empty["archived_ids"], [])
+        self.assertEqual(empty["deleted_ids"], [])
+        self.assertEqual(path.read_bytes(), original)
+
+
 if __name__ == "__main__":
     unittest.main()

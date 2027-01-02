@@ -857,7 +857,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "List Codex sessions (id, title, workspace, status, updated_at, model, model_provider, "
             "reasoning_effort, sandbox_mode, current_task_preview, token_usage), optionally filtered to "
-            "one exact workspace/project. Use codex_list_workspaces first when choosing a project."
+            "one exact workspace/project. Soft-archived sessions are hidden by default; pass "
+            "include_archived=true to include them with an archived boolean field."
         ),
         "inputSchema": {
             "type": "object",
@@ -865,6 +866,11 @@ TOOLS: list[dict[str, Any]] = [
                 "workspace": {
                     "type": "string",
                     "description": "Optional exact project directory path (normalized by the bridge).",
+                },
+                "include_archived": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, include soft-archived sessions with an archived boolean field.",
                 },
             },
             "additionalProperties": False,
@@ -1078,6 +1084,52 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "codex_cleanup_sessions",
+        "description": (
+            "Preview or run cleanup of bridge-managed Codex sessions. Per normalized workspace the newest "
+            "keep_per_workspace managed sessions are retained (default 3). dry_run defaults to true and "
+            "reports candidates without changing state. With dry_run=false and hard_delete=false (default) "
+            "eligible candidates are soft-archived: hidden from codex_list_sessions unless include_archived "
+            "is true, and recoverable. With dry_run=false and hard_delete=true the bridge record is removed. "
+            "Running sessions, active workers, the default binding, sessions updated within min_age_sec "
+            "(default 60s) and already archived sessions are never archived or deleted. Returns {ok, "
+            "dry_run, keep_per_workspace, hard_delete, candidates, archived_ids, deleted_ids, skipped}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Optional exact project directory path; restricts cleanup to that workspace.",
+                },
+                "keep_per_workspace": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "default": 3,
+                    "description": "How many newest managed sessions to retain per workspace (default 3).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "If true (default), report candidates without archiving or deleting.",
+                },
+                "hard_delete": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true with dry_run=false, remove the bridge record instead of archiving.",
+                },
+                "min_age_sec": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 60,
+                    "description": "Minimum seconds since a session was last updated before cleanup may touch it (default 60).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "codex_wait_session",
         "description": (
             "Continue waiting for a Codex session that is already running, or for the bound session when "
@@ -1164,6 +1216,16 @@ def _timeout_value(
             -32602,
             f'"{key}" must be between {MIN_TIMEOUT_SEC} and {int(maximum)} seconds',
         )
+    return number
+
+
+def _non_negative_number(arguments: Mapping[str, Any], key: str, default: float) -> float:
+    value = arguments.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RpcError(-32602, f'"{key}" must be a non-negative finite number')
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise RpcError(-32602, f'"{key}" must be a non-negative finite number')
     return number
 
 
@@ -1445,7 +1507,7 @@ CODEX_NO_BOUND_SESSION_MESSAGE = (
 CODEX_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
     "codex_health": frozenset(),
     "codex_list_models": frozenset(),
-    "codex_list_sessions": frozenset({"workspace"}),
+    "codex_list_sessions": frozenset({"workspace", "include_archived"}),
     "codex_list_workspaces": frozenset(),
     "codex_create_session": frozenset(
         {"workspace", "title", "model", "provider", "reasoning_effort", "sandbox_mode", "bind"}
@@ -1454,6 +1516,7 @@ CODEX_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
     "codex_bind_session": frozenset({"session_id", "workspace"}),
     "codex_set_session_model": frozenset({"session_id", "model", "provider", "reasoning_effort"}),
     "codex_delete_session": frozenset({"session_id"}),
+    "codex_cleanup_sessions": frozenset({"workspace", "keep_per_workspace", "dry_run", "hard_delete", "min_age_sec"}),
     "codex_send_task": frozenset({"session_id", "prompt", "wait", "timeout_sec"}),
     "codex_wait_session": frozenset({"session_id", "timeout_sec"}),
 }
@@ -1488,7 +1551,11 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         return _success_result({"ok": True, "workspaces": bridge.list_workspaces()}, token)
     if name == "codex_list_sessions":
         workspace = _optional_nonempty_string(arguments, "workspace")
-        return _success_result({"ok": True, "sessions": bridge.list_sessions(workspace)}, token)
+        include_archived = arguments.get("include_archived", False)
+        if not isinstance(include_archived, bool):
+            raise RpcError(-32602, '"include_archived" must be a boolean')
+        sessions = bridge.list_sessions(workspace, include_archived)
+        return _success_result({"ok": True, "sessions": sessions}, token)
     if name == "codex_create_session":
         workspace = _nonempty_string(arguments, "workspace")
         title = _optional_nonempty_string(arguments, "title")
@@ -1533,6 +1600,22 @@ def _call_codex_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     if name == "codex_delete_session":
         session_id = _nonempty_string(arguments, "session_id")
         return _success_result(bridge.delete_session(session_id), token)
+    if name == "codex_cleanup_sessions":
+        workspace = _optional_nonempty_string(arguments, "workspace")
+        keep_per_workspace = arguments.get("keep_per_workspace", 3)
+        dry_run = arguments.get("dry_run", True)
+        hard_delete = arguments.get("hard_delete", False)
+        min_age_sec = _non_negative_number(arguments, "min_age_sec", 60.0)
+        return _success_result(
+            bridge.cleanup_sessions(
+                workspace=workspace,
+                keep_per_workspace=keep_per_workspace,
+                dry_run=dry_run,
+                hard_delete=hard_delete,
+                min_age_sec=min_age_sec,
+            ),
+            token,
+        )
     if name == "codex_send_task":
         prompt = _nonempty_string(arguments, "prompt")
         wait = arguments.get("wait", False)

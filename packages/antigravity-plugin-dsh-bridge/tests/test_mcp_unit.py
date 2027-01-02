@@ -138,6 +138,7 @@ class HelperTests(unittest.TestCase):
                 "codex_set_session_model",
                 "codex_delete_session",
                 "codex_send_task",
+                "codex_cleanup_sessions",
                 "codex_wait_session",
             ],
         )
@@ -261,7 +262,7 @@ class HelperTests(unittest.TestCase):
             {"session_id", "model", "provider", "reasoning_effort"},
         )
         self.assertEqual(tools["codex_delete_session"]["inputSchema"]["required"], ["session_id"])
-        self.assertEqual(set(tools["codex_list_sessions"]["inputSchema"]["properties"]), {"workspace"})
+        self.assertEqual(set(tools["codex_list_sessions"]["inputSchema"]["properties"]), {"workspace", "include_archived"})
         self.assertEqual(tools["codex_bind_session"]["inputSchema"]["required"], ["session_id"])
         self.assertIn("workspace", tools["codex_bind_session"]["inputSchema"]["properties"])
 
@@ -591,6 +592,94 @@ class CleanupClientTests(unittest.TestCase):
                 },
                 timeout=120.0,
             )
+
+
+class CodexCleanupToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        bridge_patch = mock.patch.object(mcp_server.codex_bridge, "CodexBridge")
+        self.bridge_class = bridge_patch.start()
+        self.addCleanup(bridge_patch.stop)
+        self.bridge = self.bridge_class.return_value
+        self.expected = {"ok": True, "dry_run": True, "candidates": []}
+        self.bridge.cleanup_sessions.return_value = self.expected
+        redaction_patch = mock.patch.object(mcp_server, "_redaction_token", return_value="t" * 64)
+        redaction_patch.start()
+        self.addCleanup(redaction_patch.stop)
+
+    def _payload(self, result: dict) -> dict:
+        return json.loads(result["content"][0]["text"])
+
+    def test_codex_cleanup_sessions_forwards_min_age_sec(self) -> None:
+        tool = next(tool for tool in mcp_server.TOOLS if tool["name"] == "codex_cleanup_sessions")
+        properties = tool["inputSchema"]["properties"]
+        self.assertEqual(
+            set(properties),
+            {"workspace", "keep_per_workspace", "dry_run", "hard_delete", "min_age_sec"},
+        )
+        self.assertEqual(properties["min_age_sec"]["type"], "number")
+        self.assertEqual(properties["min_age_sec"]["minimum"], 0)
+        self.assertEqual(properties["min_age_sec"]["default"], 60)
+        self.assertIn("min_age_sec", mcp_server.CODEX_TOOL_ARGUMENTS["codex_cleanup_sessions"])
+
+        result = mcp_server.call_tool("codex_cleanup_sessions", {})
+        self.assertFalse(result.get("isError", False))
+        self.assertEqual(self._payload(result), self.expected)
+        self.bridge.cleanup_sessions.assert_called_once_with(
+            workspace=None,
+            keep_per_workspace=3,
+            dry_run=True,
+            hard_delete=False,
+            min_age_sec=60.0,
+        )
+
+        self.bridge.cleanup_sessions.reset_mock()
+        result = mcp_server.call_tool(
+            "codex_cleanup_sessions",
+            {
+                "workspace": "C:/work",
+                "keep_per_workspace": 0,
+                "dry_run": False,
+                "hard_delete": True,
+                "min_age_sec": 120,
+            },
+        )
+        self.assertFalse(result.get("isError", False))
+        self.assertEqual(self._payload(result), self.expected)
+        self.bridge.cleanup_sessions.assert_called_once_with(
+            workspace="C:/work",
+            keep_per_workspace=0,
+            dry_run=False,
+            hard_delete=True,
+            min_age_sec=120.0,
+        )
+
+        self.bridge.cleanup_sessions.reset_mock()
+        mcp_server.call_tool("codex_cleanup_sessions", {"min_age_sec": 0})
+        self.bridge.cleanup_sessions.assert_called_once_with(
+            workspace=None,
+            keep_per_workspace=3,
+            dry_run=True,
+            hard_delete=False,
+            min_age_sec=0.0,
+        )
+
+        self.bridge.cleanup_sessions.reset_mock()
+        mcp_server.call_tool("codex_cleanup_sessions", {"min_age_sec": 1.5})
+        self.bridge.cleanup_sessions.assert_called_once_with(
+            workspace=None,
+            keep_per_workspace=3,
+            dry_run=True,
+            hard_delete=False,
+            min_age_sec=1.5,
+        )
+
+    def test_codex_cleanup_sessions_rejects_invalid_min_age_sec(self) -> None:
+        for bad in (-1, -0.5, True, False, "60", None, [], float("nan"), float("inf"), float("-inf")):
+            with self.subTest(min_age_sec=bad):
+                with self.assertRaises(mcp_server.RpcError) as caught:
+                    mcp_server.call_tool("codex_cleanup_sessions", {"min_age_sec": bad})
+                self.assertEqual(caught.exception.code, -32602)
+        self.bridge.cleanup_sessions.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -383,6 +383,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "codex_set_session_model",
                 "codex_delete_session",
                 "codex_send_task",
+                "codex_cleanup_sessions",
                 "codex_wait_session",
             ],
         )
@@ -646,6 +647,7 @@ class McpBridgeE2ETests(unittest.TestCase):
                 "codex_set_session_model",
                 "codex_delete_session",
                 "codex_send_task",
+                "codex_cleanup_sessions",
                 "codex_wait_session",
             ],
         )
