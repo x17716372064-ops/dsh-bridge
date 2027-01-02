@@ -1993,7 +1993,7 @@ class CodexBridge:
             args += ["-m", model]
         if isinstance(reasoning_effort, str) and reasoning_effort:
             args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
-        if isinstance(provider, str) and provider:
+        if isinstance(provider, str) and provider and provider != "codex":
             args += ["-c", f'model_provider="{provider}"']
         if not is_new and sandbox_mode in SANDBOX_MODES:
             args += ["-c", f'sandbox_mode="{sandbox_mode}"']

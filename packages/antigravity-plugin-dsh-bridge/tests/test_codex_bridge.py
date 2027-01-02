@@ -2906,7 +2906,7 @@ class CodexProviderPolicyTests(unittest.TestCase):
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
-            "provider = next((p.split('=', 1)[1].strip('\"') for p in args if p.startswith('model_provider=')), '')\n"
+            "provider = next((p.split('=', 1)[1].strip('\"') for p in args if p.startswith('model_provider=')), 'codex')\n"
             "log = Path(os.environ['QUOTA_LOG'])\n"
             "with log.open('a', encoding='utf-8') as handle:\n"
             "    handle.write(json.dumps({'argv': args, 'provider': provider}) + '\\n')\n"
