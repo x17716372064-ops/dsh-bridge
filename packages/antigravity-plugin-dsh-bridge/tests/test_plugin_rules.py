@@ -757,5 +757,92 @@ class TestHotSessionTieringAndThriftRules(unittest.TestCase):
                     self.assertNotIn(phrase, text, f"{path.name} 仍保留旧返修上限表述: {phrase}")
 
 
+class TestV049EfficientReviewAndFlashTuning(unittest.TestCase):
+    """v0.4.9: concrete failure path gate, locked re-review scope, 200K–300K rules, flash tuning."""
+
+    QUALITY_MANUAL = REFERENCES_DIR / "task-and-code-quality.md"
+
+    def test_skill_22_has_200k_300k_rework_tiers(self) -> None:
+        skill = _read_text(SKILL_FILE)
+        section = skill.split("### 2.2 ", 1)[1].split("### 2.3 ", 1)[0]
+        for needle in (
+            "200K–300K 区间细则",
+            "派发新棒次/新子任务时上下文已达 200K–300K",
+            "直接紧凑交接换新",
+            "T1 极小收口（1–5 处小修）",
+            "留在原热会话",
+            "重返修",
+            "已 ≥300K",
+            "等当前轮 `status === \"idle\"` 后换新",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, section, f"SKILL 2.2 缺少 200K–300K 返修细则: {needle}")
+
+    def test_skill_71_and_73_have_efficient_review_rules(self) -> None:
+        skill = _read_text(SKILL_FILE)
+        sec_71 = skill.split("### 7.1 ", 1)[1].split("### 7.2 ", 1)[0]
+        sec_73 = skill.split("### 7.3 ", 1)[1].split("## 八、", 1)[0]
+        shared = (
+            "高效审查与返修收敛",
+            "Concrete Failure Path",
+            "净正向原则",
+            "普通使用或合理并发下真实可复现的 P0/P1",
+            "极端微秒级理论边缘",
+            "风格偏好",
+            "软行数告警",
+            "P2 记账不阻断",
+            "复审锁范围",
+            "第 2 轮复审起",
+            "上轮清单是否清零",
+            "本轮补丁自身有无新回归",
+            "禁止全量重新加码",
+        )
+        for section_name, section in (("7.1", sec_71), ("7.3", sec_73)):
+            for needle in shared:
+                with self.subTest(section=section_name, needle=needle):
+                    self.assertIn(needle, section, f"SKILL {section_name} 缺少高效审查/返修收敛要点: {needle}")
+        for needle in ("不得把 P0/P1 降级成 P2 逃避阻断", "P0/P1 清零门槛不变", "返修不设固定次数上限"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, sec_73, f"SKILL 7.3 不得弱化既有阻断门槛: {needle}")
+
+    def test_quality_manual_has_blocking_boundary_and_micro_slices(self) -> None:
+        text = _read_text(self.QUALITY_MANUAL)
+        line_count = len(text.splitlines())
+        self.assertLessEqual(line_count, 120, f"task-and-code-quality.md 须 ≤120 行，实际 {line_count} 行")
+        for needle in (
+            "≤350 行微切片防并发漏角落",
+            "≤350 行有效 diff",
+            "单切片单不变量",
+            "阻断分界（Concrete Failure Path）",
+            "真实可复现并造成实际破坏",
+            "极端微秒级理论边缘",
+            "强制归 **P2 记账不阻断**",
+            "复审锁范围",
+            "上轮清单是否清零",
+            "本轮补丁自身有无新回归",
+            "禁止全量重新加码",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"质量手册缺少阻断分界/微切片/复审锁要点: {needle}")
+
+    def test_model_profiles_flash_tuning_is_generic_and_covers_tiers(self) -> None:
+        text = _read_text(MODEL_PROFILES_FILE)
+        deepseek = text.split("### 3.5 ", 1)[1].split("### 3.6 ", 1)[0]
+        for needle in (
+            "`deepseek-v4.1-flash-1214` 实战调档建议",
+            "通用模型中立，不锁死其他模型",
+            "仅当实时目录返回该 id/档位时适用",
+            "T1 用 `low`",
+            "T2 用 `high`",
+            "T3 涉及并发/锁/共享状态时 `high` 起步，必要时升 `max`",
+            "≤350 行微切片",
+            "压低返修",
+            "200K–300K 细则",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, deepseek, f"DeepSeek 小节缺少 flash 实战调档要点: {needle}")
+        self.assertEqual(find_private_relay_prefixes(text), [], "模型手册不得硬编码私有代理前缀")
+
+
 if __name__ == "__main__":
     unittest.main()
