@@ -280,7 +280,7 @@ for required in cordis.patch.yml client/index.js locale/en.json locale/zh.json a
 done
 [ -f "$AGY_SOURCE/server/mcp_server.py" ] || die "Antigravity plugin source not found: $AGY_SOURCE"
 [ -f "$AGY_SOURCE/skills/dsh-bridge/references/model-profiles.md" ] || die "Antigravity skill reference payload is missing: skills/dsh-bridge/references/model-profiles.md"
-for required in rules/dsh-bridge-commander.md skills/dsh-bridge/references/task-and-code-quality.md skills/dsh-bridge/references/repo-hygiene.md skills/dsh-bridge/references/autopilot.md server/hygiene_check.py server/quality_check.py server/bridge_cli.py server/autopilot_state.py; do
+for required in rules/dsh-bridge-commander.md skills/dsh-bridge/references/task-and-code-quality.md skills/dsh-bridge/references/repo-hygiene.md skills/dsh-bridge/references/autopilot.md server/hygiene_check.py server/quality_check.py server/bridge_cli.py server/autopilot_state.py server/codex_daemon.py; do
     [ -f "$AGY_SOURCE/$required" ] || die "Antigravity plugin source is missing required payload: $required"
 done
 

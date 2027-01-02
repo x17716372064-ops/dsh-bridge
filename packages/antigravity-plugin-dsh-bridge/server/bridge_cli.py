@@ -14,10 +14,13 @@ from typing import Any, Mapping
 
 try:  # Support both package import and `python server/bridge_cli.py`.
     from . import mcp_server
+    from . import codex_bridge
 except ImportError:  # pragma: no cover - script execution path
     import mcp_server  # type: ignore[no-redef]
+    import codex_bridge  # type: ignore[no-redef]
 
 INVALID_ARGUMENTS = "INVALID_ARGUMENTS"
+DAEMON_STATUS_FIELDS = ("running", "pid", "daemon_version", "expected_version", "version_match", "active_turns", "queued_turns")
 
 
 class _CliUsageError(Exception):
@@ -161,15 +164,33 @@ def _hint(config: Mapping[str, Any], dsh: Mapping[str, Any], codex: Mapping[str,
     return f"Codex health check failed ({codex.get('error') or 'unknown error'}): {codex.get('message', '')}"
 
 
+def _daemon_status() -> dict[str, Any]:
+    """Best-effort daemon summary for diagnose; never raises and never carries a token."""
+    try:
+        status = codex_bridge.CodexBridge().get_daemon_status()
+        if not isinstance(status, dict):
+            return {"running": False, "error": "DAEMON_STATUS_UNAVAILABLE"}
+        # Field whitelist: even a misbehaving status provider can never smuggle a token into diagnose.
+        summary = {key: status.get(key) for key in DAEMON_STATUS_FIELDS}
+        summary["running"] = status.get("running") is True
+        if isinstance(status.get("error"), str) and status.get("error"):
+            summary["error"] = status["error"]
+        return summary
+    except Exception as error:  # noqa: BLE001 - a probe must never crash diagnose
+        return {"running": False, "error": f"DAEMON_STATUS_FAILED:{type(error).__name__}"}
+
+
 def diagnose() -> tuple[dict[str, Any], str | None]:
     config, bridge = _config_check()
     dsh, codex = _probe("dsh_health"), _probe("codex_health")
+    daemon = _daemon_status()
     dsh_healthy = bool(config["valid"]) and dsh.get("ok") is True
     codex_healthy = codex.get("ok") is True
     healthy = dsh_healthy and codex_healthy
     return {
         "ok": healthy, "dsh_config": config, "dsh_health": dsh, "codex_health": codex,
         "dsh_healthy": dsh_healthy, "codex_healthy": codex_healthy,
+        "codex_daemon": daemon,
         "hint": _hint(config, dsh, codex, healthy, bridge.port if bridge else None),
     }, bridge.token if bridge else mcp_server._read_token_for_redaction()
 

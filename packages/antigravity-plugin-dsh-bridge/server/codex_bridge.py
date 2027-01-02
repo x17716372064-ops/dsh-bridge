@@ -25,6 +25,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import http.client
 import json
 import math
 import ntpath
@@ -64,6 +65,9 @@ WORKER_LOCK_TIMEOUT_SEC = 15.0
 DEFAULT_STALE_AFTER_SEC = 600.0
 STALE_JOB_AFTER_SEC = 600.0
 PREVIEW_MAX_CHARS = 120
+DAEMON_DISCOVERY_NAME = "codex-daemon.json"
+DAEMON_HEALTH_TIMEOUT_SEC = 2.0
+DAEMON_DEFAULT_TIMEOUT_SEC = 5.0
 _MODEL_CONFIG_KEYS = ("model", "model_provider", "model_reasoning_effort", "model_catalog_json")
 _WINDOWS_PATH_RE = re.compile(r"^[A-Za-z]:")
 _TURN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
@@ -106,6 +110,10 @@ class CodexBridgeError(Exception):
         self.code = code
         self.message = message
         self.payload: dict[str, Any] = dict(payload) if payload is not None else {}
+
+
+class _DaemonDispatchUnavailable(Exception):
+    """Internal: the daemon could not accept the turn, so the local worker path may run."""
 
 
 def _thread_lock(key: str) -> Any:
@@ -614,12 +622,14 @@ class CodexBridge:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         stale_after_sec: float | None = None,
+        daemon: bool | None = None,
     ) -> None:
         home = resolve_codex_home() if codex_home is None else Path(os.fspath(codex_home)).expanduser()
         self.codex_home = home
         self._codex_bin = None if codex_bin is None else str(Path(os.fspath(codex_bin)).expanduser())
         self._clock = clock
         self._sleep = sleep
+        self._daemon_override = daemon
         self._home_key = os.path.normcase(str(home.resolve()))
         if stale_after_sec is None:
             raw_stale = os.environ.get("DSH_BRIDGE_CODEX_STALE_AFTER_SEC", "").strip()
@@ -636,6 +646,158 @@ class CodexBridge:
     @property
     def _state_lock_path(self) -> Path:
         return self.codex_home / "commander-bridge.lock"
+
+    @property
+    def daemon_discovery_path(self) -> Path:
+        return self.codex_home / DAEMON_DISCOVERY_NAME
+
+    def _daemon_enabled(self) -> bool:
+        if self._daemon_override is not None:
+            return bool(self._daemon_override)
+        return os.environ.get("DSH_BRIDGE_CODEX_DAEMON", "").strip() == "1"
+
+    # ----- codex daemon client (read-only status + lazy launch) -------------
+    def _read_daemon_discovery(self) -> dict[str, Any] | None:
+        """Parse the private discovery file; invalid, non-loopback, unsafe or missing -> None."""
+        try:
+            raw = json.loads(self.daemon_discovery_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(raw, Mapping) or raw.get("host") != "127.0.0.1":
+            return None
+        port = raw.get("port")
+        token = raw.get("token")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            return None
+        if not isinstance(token, str) or not token:
+            return None
+        return {"host": "127.0.0.1", "port": port, "token": token}
+
+    @staticmethod
+    def _daemon_request(port: int, method: str, path: str, *, token: str | None = None,
+                        body: Mapping[str, Any] | None = None, timeout: float = DAEMON_HEALTH_TIMEOUT_SEC) -> tuple[int, Any]:
+        """Minimal loopback HTTP call; exceptions never include the bearer token or prompt."""
+        headers: dict[str, str] = {"Connection": "close"}
+        payload: bytes | None = None
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=max(0.1, float(timeout)))
+        try:
+            connection.request(method, path, body=payload, headers=headers)
+            response = connection.getresponse()
+            raw = response.read(65536)
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else None
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                parsed = None
+            return response.status, parsed
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _expected_daemon_version() -> str:
+        try:
+            from . import codex_daemon as daemon_module
+        except ImportError:
+            import codex_daemon as daemon_module  # type: ignore[no-redef]
+        return str(getattr(daemon_module, "DAEMON_VERSION", ""))
+
+    def get_daemon_status(self) -> dict[str, Any]:
+        """Sanitized daemon summary. Never returns the token; offline/missing -> running False."""
+        expected = self._expected_daemon_version()
+        status: dict[str, Any] = {
+            "running": False, "pid": None, "daemon_version": None, "expected_version": expected,
+            "version_match": False, "active_turns": 0, "queued_turns": 0,
+        }
+        discovery = self._read_daemon_discovery()
+        if discovery is None:
+            return status
+        try:
+            code, body = self._daemon_request(discovery["port"], "GET", "/health", timeout=DAEMON_HEALTH_TIMEOUT_SEC)
+        except (OSError, http.client.HTTPException, ValueError):
+            return status
+        if code != 200 or not isinstance(body, Mapping) or body.get("ok") is not True:
+            return status
+        version = body.get("daemon_version") if isinstance(body.get("daemon_version"), str) else None
+        pid = body.get("pid") if isinstance(body.get("pid"), int) and not isinstance(body.get("pid"), bool) else None
+
+        def count(key: str) -> int:
+            value = body.get(key)
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+        status.update(running=True, pid=pid, daemon_version=version, version_match=version == expected,
+                      active_turns=count("active_turns"), queued_turns=count("queued_turns"))
+        return status
+
+    def _spawn_daemon_process(self) -> subprocess.Popen[Any]:
+        """Launch codex_daemon.py quietly: CREATE_NO_WINDOW (+breakaway attempt) on Windows, new session on POSIX."""
+        command = [sys.executable, str(Path(__file__).resolve().parent / "codex_daemon.py"), "--codex-home", str(self.codex_home)]
+        options: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+            "close_fds": True, "env": self._subprocess_env(),
+        }
+        if os.name == "nt":
+            base_flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                          | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+            breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+            try:
+                process = subprocess.Popen(command, creationflags=base_flags | breakaway_flag, **options)
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (None, 5, 87):
+                    raise
+                process = subprocess.Popen(command, creationflags=base_flags, **options)
+        else:  # pragma: no cover - exercised on POSIX hosts
+            options["start_new_session"] = True
+            process = subprocess.Popen(command, **options)
+        _retain_detached_worker(process)
+        return process
+
+    def ensure_daemon(self, timeout_sec: float = DAEMON_DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
+        """Return a matching running daemon; restart mismatched versions and/or launch lazily."""
+        try:
+            timeout = max(0.2, float(timeout_sec))
+        except (TypeError, ValueError):
+            timeout = DAEMON_DEFAULT_TIMEOUT_SEC
+        deadline = self._clock() + timeout
+        status = self.get_daemon_status()
+        if status["running"] and status["version_match"]:
+            return status
+        if status["running"]:
+            old_pid = status.get("pid")
+            if isinstance(old_pid, bool) or not isinstance(old_pid, int) or old_pid <= 0:
+                old_pid = None
+            discovery = self._read_daemon_discovery()
+            if discovery is not None:
+                try:
+                    self._daemon_request(discovery["port"], "POST", "/shutdown", token=discovery["token"],
+                                         body={}, timeout=min(1.0, timeout))
+                except (OSError, http.client.HTTPException, ValueError) as error:
+                    sys.stderr.write(f"codex-bridge daemon shutdown request failed: {type(error).__name__}\n")
+            while True:
+                pid_gone = old_pid is None or not _is_pid_alive(old_pid)
+                try:
+                    discovery_gone = not self.daemon_discovery_path.exists()
+                except OSError:
+                    discovery_gone = False
+                if pid_gone and discovery_gone and not self.get_daemon_status()["running"]:
+                    break
+                if self._clock() >= deadline:
+                    raise CodexBridgeError("DAEMON_SHUTDOWN_TIMEOUT", "The previous Codex daemon did not exit in time.")
+                self._sleep(0.05)
+        try:
+            self._spawn_daemon_process()
+        except OSError as error:
+            raise CodexBridgeError("DAEMON_START_FAILED", f"Unable to launch the Codex daemon ({type(error).__name__}).") from error
+        status = self.get_daemon_status()
+        while self._clock() < deadline:
+            if status["running"] and status["version_match"]:
+                return status
+            self._sleep(0.05)
+            status = self.get_daemon_status()
+        raise CodexBridgeError("DAEMON_START_FAILED", "The Codex daemon did not become ready in time.")
 
     def _require_codex_bin(self) -> str:
         if self._codex_bin is not None:
@@ -791,6 +953,10 @@ class CodexBridge:
         return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
 
     def _turn_is_dead(self, turn: Mapping[str, Any]) -> bool:
+        # Daemon-owned turns have no local worker/codex pid: liveness is decided by
+        # polling GET /turns/{turn_id} (see _sync_daemon_turn), never by stale-local heuristics.
+        if turn.get("via_daemon") is True:
+            return False
         # A live codex child keeps the turn alive even if the worker PID has
         # exited (or was reused); permission-uncertain probes count as alive.
         codex_pid = turn.get("codex_pid")
@@ -1654,6 +1820,28 @@ class CodexBridge:
         is_new = session_id.startswith(PENDING_PREFIX)
         if is_new and not isinstance(pending, Mapping):
             raise CodexBridgeError("SESSION_NOT_FOUND", f"Pending session '{session_id}' was not found.")
+        # A daemon-owned turn in last_turn must be reconciled with the daemon before
+        # deciding busy/idle, otherwise a finished daemon turn would block forever or
+        # a live one could be double-dispatched after the local stale grace period.
+        current_turn = state["last_turn"].get(session_id)
+        if (
+            isinstance(current_turn, Mapping)
+            and current_turn.get("status") in ("starting", "running")
+            and current_turn.get("via_daemon") is True
+        ):
+            self._sync_daemon_turn(session_id, current_turn)
+            state = self._read_state()
+            if session_id in state["deleted_sessions"]:
+                raise CodexBridgeError("SESSION_NOT_FOUND", f"Session '{session_id}' was not found.")
+        if self._daemon_enabled():
+            try:
+                return self._send_task_via_daemon(
+                    prompt, session_id, pending if isinstance(pending, Mapping) else None, row,
+                    state, wait, wait_limit, timeout_sec,
+                )
+            except _DaemonDispatchUnavailable as unavailable:
+                # Daemon not ready/rejected before acceptance: use the proven detached worker.
+                self._last_daemon_fallback = type(unavailable.__cause__).__name__ if unavailable.__cause__ is not None else str(unavailable)
         codex_bin = self._require_codex_bin()
         turn_id = str(uuid.uuid4())
         # Derive and validate turn file paths BEFORE taking the session lock:
@@ -1804,6 +1992,150 @@ class CodexBridge:
             result["turn_id"] = turn_id
             return result
         return {"ok": True, "session_id": session_id, "turn_id": turn_id, "status": "running"}
+
+    def _send_task_via_daemon(
+        self,
+        prompt: str,
+        session_id: str,
+        pending: Mapping[str, Any] | None,
+        row: Mapping[str, Any] | None,
+        state: Mapping[str, Any],
+        wait: bool,
+        wait_limit: float,
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        override = state["session_models"].get(session_id)
+        override = override if isinstance(override, Mapping) else {}
+        pending_data = pending if isinstance(pending, Mapping) else {}
+
+        def pick(name: str, row_key: str | None = None) -> str | None:
+            for source, key in ((pending_data, name), (override, name), (row, row_key or name)):
+                value = source.get(key) if isinstance(source, Mapping) else None
+                if isinstance(value, str) and value:
+                    return value
+            return None
+
+        workspace = pick("workspace", "cwd") or ""
+        if not workspace or not Path(workspace).is_dir():
+            raise CodexBridgeError("WORKSPACE_NOT_FOUND", f"Workspace directory not found: {workspace}")
+        model = pick("model") or ""
+        if not model:
+            raise _DaemonDispatchUnavailable("session has no model for daemon dispatch")
+        provider = pick("provider") or "openai"
+        effort = pick("reasoning_effort") or "medium"
+        sandbox_mode = pick("sandbox_mode") or DEFAULT_SANDBOX_MODE
+        if sandbox_mode not in SANDBOX_MODES:
+            sandbox_mode = DEFAULT_SANDBOX_MODE
+        turn_id = str(uuid.uuid4())
+        reservation = self._session_reservation(session_id)
+        if not reservation.acquire():
+            raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+        try:
+            # Reconcile any previous daemon-owned turn and enforce busy before dispatching.
+            fresh = self._read_state()
+            existing = fresh["last_turn"].get(session_id)
+            if isinstance(existing, Mapping) and existing.get("status") in ("starting", "running", "deleting"):
+                if existing.get("via_daemon") is True and existing.get("status") in ("starting", "running"):
+                    self._sync_daemon_turn(session_id, existing)
+                    fresh = self._read_state()
+                    existing = fresh["last_turn"].get(session_id)
+                if isinstance(existing, Mapping) and existing.get("status") in ("starting", "running", "deleting"):
+                    raise CodexBridgeError("SESSION_BUSY", f"Session '{session_id}' is busy.")
+            try:
+                status = self.ensure_daemon()
+                discovery = self._read_daemon_discovery()
+                if discovery is None or not status.get("running"):
+                    raise _DaemonDispatchUnavailable("daemon discovery unavailable after ensure")
+                request_timeout = max(2.0, min(wait_limit if wait else DAEMON_DEFAULT_TIMEOUT_SEC, 30.0))
+                turn_timeout = max(1.0, min(float(timeout_sec) if isinstance(timeout_sec, (int, float)) and not isinstance(timeout_sec, bool) else 1800.0, 1800.0))
+                code, body = self._daemon_request(
+                    discovery["port"], "POST", "/turns", token=discovery["token"], timeout=request_timeout,
+                    body={
+                        "turn_id": turn_id, "session_id": session_id, "workspace": workspace, "model": model,
+                        "provider": provider, "reasoning_effort": effort, "sandbox_mode": sandbox_mode,
+                        "prompt": prompt, "timeout_sec": turn_timeout,
+                    },
+                )
+            except (CodexBridgeError, OSError, http.client.HTTPException, ValueError) as error:
+                raise _DaemonDispatchUnavailable(type(error).__name__) from error
+            if code != 202 or not isinstance(body, Mapping) or body.get("ok") is not True:
+                raise _DaemonDispatchUnavailable(f"daemon rejected turn with HTTP {code}")
+            daemon_pid = status.get("pid") if isinstance(status.get("pid"), int) and not isinstance(status.get("pid"), bool) else None
+            # The daemon accepted the turn: publish it in last_turn under the state lock so
+            # wait_session/send_task observe the real in-flight turn instead of reporting idle.
+            with self._state_transaction() as current:
+                current["last_turn"][session_id] = {
+                    "turn_id": turn_id, "status": "running", "started_at": _now_ms(), "finished_at": None,
+                    "last_assistant_message": "", "error": None, "returncode": None,
+                    "model": model, "provider": provider, "reasoning_effort": effort, "sandbox_mode": sandbox_mode,
+                    "workspace": workspace, "via_daemon": True, "daemon_pid": daemon_pid,
+                    "worker_pid": None, "worker_started_at": None, "worker_create_time": None,
+                }
+                pending = current["pending_sessions"].get(session_id)
+                if isinstance(pending, dict):
+                    pending["updated_at"] = _now_ms()
+        finally:
+            reservation.release()
+        if not wait:
+            return {"ok": True, "session_id": session_id, "turn_id": turn_id, "status": "running"}
+        result = self.wait_session(session_id, wait_limit)
+        result["turn_id"] = turn_id
+        return result
+
+    def _daemon_turn_poll(self, turn_id: str, timeout: float = DAEMON_HEALTH_TIMEOUT_SEC) -> tuple[str, Mapping[str, Any] | None]:
+        """GET /turns/{turn_id}; ('ok', body) on a valid 200 reply, ('offline', None) otherwise."""
+        discovery = self._read_daemon_discovery()
+        if discovery is None:
+            return "offline", None
+        try:
+            code, body = self._daemon_request(
+                discovery["port"], "GET", f"/turns/{turn_id}", token=discovery["token"],
+                timeout=max(0.1, float(timeout)),
+            )
+        except (OSError, http.client.HTTPException, ValueError):
+            return "offline", None
+        if code != 200 or not isinstance(body, Mapping) or body.get("ok") is not True:
+            return "offline", None
+        return "ok", body
+
+    def _write_daemon_turn_result(self, session_id: str, turn_id: Any, status: str, message: str = "", error: str | None = None) -> bool:
+        """Atomically write a daemon terminal state back to last_turn if it still owns the slot."""
+        try:
+            with self._state_transaction() as current:
+                turn = current["last_turn"].get(session_id)
+                if not isinstance(turn, dict) or turn.get("turn_id") != turn_id or turn.get("via_daemon") is not True:
+                    return False
+                turn["status"] = status
+                turn["finished_at"] = _now_ms()
+                turn["last_assistant_message"] = message
+                turn["error"] = error
+                return True
+        except (OSError, CodexBridgeError, ValueError) as exc:
+            sys.stderr.write(f"codex-bridge daemon turn writeback failed: {type(exc).__name__}\n")
+            return False
+
+    def _sync_daemon_turn(self, session_id: str, turn: Mapping[str, Any], timeout: float = DAEMON_HEALTH_TIMEOUT_SEC) -> bool:
+        """Poll the daemon for a via_daemon turn and settle last_turn on terminal/offline.
+
+        Returns True only when last_turn was updated (caller should re-read state).
+        """
+        turn_id = turn.get("turn_id")
+        if not isinstance(turn_id, str) or not _is_valid_turn_id(turn_id):
+            return self._write_daemon_turn_result(session_id, turn_id, "failed", "", "DAEMON_OFFLINE")
+        kind, body = self._daemon_turn_poll(turn_id, timeout)
+        if kind != "ok" or body is None:
+            return self._write_daemon_turn_result(session_id, turn_id, "failed", "", "DAEMON_OFFLINE")
+        status = body.get("status")
+        if status == "completed":
+            message = body.get("last_assistant_message") if isinstance(body.get("last_assistant_message"), str) else ""
+            return self._write_daemon_turn_result(session_id, turn_id, "idle", message, None)
+        if status == "failed":
+            error = body.get("error") if isinstance(body.get("error"), str) and body.get("error") else "DAEMON_TURN_FAILED"
+            return self._write_daemon_turn_result(session_id, turn_id, "failed", "", error)
+        if status == "cancelled":
+            error = body.get("error") if isinstance(body.get("error"), str) and body.get("error") else "CANCELLED"
+            return self._write_daemon_turn_result(session_id, turn_id, "failed", "", error)
+        return False
 
     def _promote_pending(self, old_session_id: str, new_session_id: str, turn_id: str) -> str:
         with self._state_transaction() as state:
@@ -2254,6 +2586,17 @@ class CodexBridge:
             else:
                 turn_status = turn.get("status")
                 message = _safe_text(turn.get("last_assistant_message"))
+                if turn_status in ("starting", "running") and turn.get("via_daemon") is True:
+                    # Canonical daemon-owned turn: reconcile via GET /turns/{turn_id} on every poll.
+                    remaining = max(0.0, deadline - self._clock())
+                    if self._sync_daemon_turn(current_id, turn, timeout=max(0.1, min(DAEMON_HEALTH_TIMEOUT_SEC, remaining))):
+                        continue
+                    message = _safe_text(turn.get("last_assistant_message"))
+                    if self._clock() >= deadline:
+                        timed_out = True
+                    else:
+                        self._sleep(max(0.0, min(0.05, deadline - self._clock())))
+                        continue
                 if turn_status in ("starting", "running"):
                     # Reclaim dead turns within the caller's remaining budget;
                     # zero means one non-blocking attempt for both locks.
@@ -2557,6 +2900,14 @@ def health() -> dict[str, Any]:
     return CodexBridge().health()
 
 
+def get_daemon_status() -> dict[str, Any]:
+    return CodexBridge().get_daemon_status()
+
+
+def ensure_daemon(timeout_sec: float = DAEMON_DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
+    return CodexBridge().ensure_daemon(timeout_sec)
+
+
 def list_workspaces() -> list[dict[str, Any]]:
     return CodexBridge().list_workspaces()
 
@@ -2705,7 +3056,9 @@ __all__ = [
     "bind_session",
     "create_session",
     "delete_session",
+    "ensure_daemon",
     "get_binding",
+    "get_daemon_status",
     "health",
     "list_models",
     "list_sessions",

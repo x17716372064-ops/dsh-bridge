@@ -430,6 +430,64 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual(document["hint"], "DSH 与 Codex 后端均健康；Antigravity MCP 挂载状态未检查。")
         self.assertNotIn("not mounted", document["hint"])
 
+    def test_diagnose_includes_codex_daemon_summary_without_token_and_offline_exit_zero(self) -> None:
+        self._write_config()
+        daemon_secret = "daemon-token-should-never-appear-5f7c"
+        (self.tmp / "codex-home").mkdir(exist_ok=True)
+        # Real discovery file with a token, but no daemon listening: status must be offline and redacted.
+        (self.tmp / "codex-home" / "codex-daemon.json").write_text(
+            json.dumps({"host": "127.0.0.1", "port": 1, "token": daemon_secret}), encoding="utf-8",
+        )
+        with self._env(), mock.patch.object(mcp_server, "invoke_tool", return_value=mcp_server._success_result({"ok": True}, None)):
+            code, out, err = _run(["diagnose"])
+        document = json.loads(out)
+        self.assertEqual((code, document["ok"]), (0, True), "offline daemon must not change diagnose exit code")
+        self.assertIn("codex_daemon", document)
+        daemon = document["codex_daemon"]
+        self.assertIs(daemon["running"], False)
+        self.assertEqual(set(daemon), {"running", "pid", "daemon_version", "expected_version", "version_match", "active_turns", "queued_turns"})
+        self.assertNotIn(daemon_secret, out)
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn("Traceback", out + err)
+        for text in _all_strings(document):
+            self.assertNotIn(daemon_secret, text)
+
+    def test_diagnose_codex_daemon_online_summary_and_exception_fallback(self) -> None:
+        self._write_config()
+        online = {"running": True, "pid": 4242, "daemon_version": "0.4.8", "expected_version": "0.4.8",
+                  "version_match": True, "active_turns": 1, "queued_turns": 0}
+        status_mock = mock.MagicMock(return_value=online)
+        with self._env(), mock.patch.object(bridge_cli.codex_bridge.CodexBridge, "get_daemon_status", status_mock), \
+                mock.patch.object(mcp_server, "invoke_tool", return_value=mcp_server._success_result({"ok": True}, None)):
+            code, out, _ = _run(["diagnose"])
+        document = json.loads(out)
+        self.assertEqual((code, document["codex_daemon"]), (0, online))
+        status_mock.assert_called_once_with()
+        # Exception path degrades to running False + error and still exits 0 when DSH/Codex healthy.
+        with self._env(), mock.patch.object(bridge_cli.codex_bridge.CodexBridge, "get_daemon_status", side_effect=RuntimeError("boom")), \
+                mock.patch.object(mcp_server, "invoke_tool", return_value=mcp_server._success_result({"ok": True}, None)):
+            code2, out2, _ = _run(["diagnose"])
+        document2 = json.loads(out2)
+        self.assertEqual((code2, document2["ok"]), (0, True))
+        self.assertEqual(document2["codex_daemon"], {"running": False, "error": "DAEMON_STATUS_FAILED:RuntimeError"})
+        self.assertNotIn("boom", out2)
+
+    def test_diagnose_redacts_daemon_token_even_if_status_contains_it(self) -> None:
+        self._write_config()
+        daemon_secret = 'daemon-"special"\\token'
+        leaked = {"running": True, "pid": 1, "daemon_version": "0.4.8", "expected_version": "0.4.8",
+                  "version_match": True, "active_turns": 1, "queued_turns": 2, "debug": daemon_secret}
+        with self._env(), mock.patch.object(bridge_cli.codex_bridge.CodexBridge, "get_daemon_status", return_value=leaked), \
+                mock.patch.object(mcp_server, "invoke_tool", return_value=mcp_server._success_result({"ok": True}, None)):
+            code, out, _ = _run(["diagnose"])
+        self.assertEqual(code, 0)
+        daemon = json.loads(out)["codex_daemon"]
+        self.assertEqual(daemon["active_turns"], 1)
+        self.assertEqual(daemon["queued_turns"], 2)
+        self.assertNotIn("debug", daemon)
+        self.assertNotIn("special", out)
+        self.assertNotIn(daemon_secret, out)
+
 
 if __name__ == "__main__":
     unittest.main()

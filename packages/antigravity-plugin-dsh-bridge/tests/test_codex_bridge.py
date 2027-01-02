@@ -26,6 +26,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import codex_bridge  # noqa: E402
+import codex_daemon  # noqa: E402
 from codex_bridge import CodexBridge, CodexBridgeError  # noqa: E402
 
 REAL_THREAD = "11111111-1111-4111-8111-111111111111"
@@ -1937,6 +1938,452 @@ class CodexBridgeTestCase(unittest.TestCase):
             self.assertEqual(len(pids), 1)
             self.assertFalse(codex_bridge._is_pid_alive(pids[0]))
             pids.clear()
+
+
+class DaemonClientRegressionTests(unittest.TestCase):
+    """Daemon discovery/health summary, version-mismatch restart and dispatch gating."""
+
+    SECRET = "daemon-secret-token-7f3a9c2e"
+
+    def setUp(self) -> None:
+        self._tempdir = tempfile.TemporaryDirectory(prefix="codex-bridge-daemon-test-")
+        self.addCleanup(self._tempdir.cleanup)
+        self.root = Path(self._tempdir.name)
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        self.workspace = self.root / "Project Alpha"
+        self.workspace.mkdir()
+        self.log_path = self.root / "fake-codex.jsonl"
+        self.fake_script = self.root / "fake_codex.py"
+        self.fake_script.write_text("#!" + sys.executable + "\n" + FAKE_CODEX, encoding="utf-8")
+        if os.name == "nt":
+            self.fake_bin = self.root / "fake_codex.cmd"
+            self.fake_bin.write_text(
+                '@echo off\r\n"' + sys.executable + '" "' + str(self.fake_script) + '" %*\r\n', encoding="utf-8",
+            )
+        else:
+            self.fake_bin = self.fake_script
+            self.fake_script.chmod(0o755)
+        (self.home / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
+        (self.home / "cc-switch-model-catalog.json").write_text(json.dumps(DEFAULT_CATALOG, ensure_ascii=False), encoding="utf-8")
+        env = mock.patch.dict(os.environ, {
+            "DSH_BRIDGE_CODEX_HOME": str(self.home), "DSH_BRIDGE_CODEX_BIN": str(self.fake_bin),
+            "CODEX_HOME": str(self.home), "FAKE_CODEX_LOG": str(self.log_path),
+            "FAKE_CODEX_THREAD_ID": REAL_THREAD, "PYTHONIOENCODING": "utf-8", "DSH_BRIDGE_CODEX_DAEMON": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.bridge = CodexBridge(codex_home=self.home, codex_bin=self.fake_bin)
+        self._active_sessions: list[str] = []
+        self.addCleanup(self._drain_sessions)
+
+    def read_log(self) -> list[dict[str, object]]:
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def create_pending(self, *, title: str = "Pending", bind: bool = False, **kwargs) -> dict[str, object]:
+        return self.bridge.create_session(
+            str(self.workspace), title, model=kwargs.pop("model", SLASH_MODEL),
+            reasoning_effort=kwargs.pop("reasoning_effort", "high"), bind=bind, **kwargs,
+        )
+
+    def start_turn(self, prompt: str, session_id: str | None = None, **kwargs) -> dict[str, object]:
+        result = self.bridge.send_task(prompt, session_id, **kwargs)
+        if isinstance(result.get("session_id"), str):
+            self._active_sessions.append(result["session_id"])
+        return result
+
+    def _drain_sessions(self) -> None:
+        for session_id in list(self._active_sessions):
+            with contextlib.suppress(CodexBridgeError):
+                self.bridge.wait_session(session_id, 15)
+
+    def _discovery(self, **overrides: object) -> Path:
+        info = {"host": "127.0.0.1", "port": 18990, "token": self.SECRET}
+        info.update(overrides)
+        path = self.home / "codex-daemon.json"
+        path.write_text(json.dumps(info), encoding="utf-8")
+        return path
+
+    def test_status_missing_corrupt_or_non_loopback_is_safely_offline_without_token(self) -> None:
+        # Missing discovery file.
+        missing = self.bridge.get_daemon_status()
+        self.assertIs(missing["running"], False)
+        self.assertEqual(missing["expected_version"], codex_daemon.DAEMON_VERSION)
+        self.assertNotIn(self.SECRET, json.dumps(missing))
+        # Corrupt discovery file.
+        path = self.home / "codex-daemon.json"
+        path.write_text("{not json", encoding="utf-8")
+        corrupt = self.bridge.get_daemon_status()
+        self.assertIs(corrupt["running"], False)
+        self.assertNotIn(self.SECRET, json.dumps(corrupt))
+        # Host not 127.0.0.1 / bad port / non-string token must be rejected without any network call.
+        for override in ({"host": "0.0.0.0"}, {"host": "localhost"}, {"host": "192.168.1.5"},
+                         {"port": 0}, {"port": 70000}, {"port": True}, {"port": "18990"}, {"token": ""}, {"token": 12345}):
+            with self.subTest(override=override):
+                self._discovery(**override)
+                with mock.patch.object(codex_bridge.CodexBridge, "_daemon_request", side_effect=AssertionError("must not connect")), \
+                        mock.patch.object(codex_bridge.http.client, "HTTPConnection", side_effect=AssertionError("must not connect")):
+                    status = self.bridge.get_daemon_status()
+                self.assertIs(status["running"], False)
+                self.assertNotIn(self.SECRET, json.dumps(status))
+        # Offline (connection refused) still reports running False and never leaks the token.
+        self._discovery()
+        with mock.patch.object(codex_bridge.CodexBridge, "_daemon_request", side_effect=ConnectionRefusedError("down")):
+            offline = self.bridge.get_daemon_status()
+        self.assertIs(offline["running"], False)
+        self.assertNotIn(self.SECRET, json.dumps(offline))
+
+    def test_status_online_summarizes_and_redacts_token(self) -> None:
+        self._discovery()
+        calls: list[tuple[object, ...]] = []
+        expected = codex_daemon.DAEMON_VERSION
+
+        def fake_request(port, method, path, **kwargs):
+            calls.append((port, method, path, kwargs))
+            return 200, {"ok": True, "pid": 4321, "daemon_version": expected, "active_turns": 2,
+                         "queued_turns": 1, "token": self.SECRET, "uptime_sec": 9.5}
+
+        with mock.patch.object(codex_bridge.CodexBridge, "_daemon_request", side_effect=fake_request):
+            status = self.bridge.get_daemon_status()
+        self.assertEqual(calls, [(18990, "GET", "/health", {"timeout": codex_bridge.DAEMON_HEALTH_TIMEOUT_SEC})])
+        self.assertLessEqual(codex_bridge.DAEMON_HEALTH_TIMEOUT_SEC, 2.0)
+        self.assertEqual(set(status), {"running", "pid", "daemon_version", "expected_version", "version_match", "active_turns", "queued_turns"})
+        self.assertEqual((status["running"], status["pid"], status["daemon_version"], status["version_match"], status["active_turns"], status["queued_turns"]),
+                         (True, 4321, expected, True, 2, 1))
+        self.assertNotIn(self.SECRET, json.dumps(status))
+
+        def old_request(port, method, path, **kwargs):
+            return 200, {"ok": True, "pid": 11, "daemon_version": "0.0.1", "active_turns": 0, "queued_turns": 0}
+
+        with mock.patch.object(codex_bridge.CodexBridge, "_daemon_request", side_effect=old_request):
+            stale = self.bridge.get_daemon_status()
+        self.assertEqual((stale["running"], stale["version_match"], stale["daemon_version"]), (True, False, "0.0.1"))
+
+    def test_ensure_daemon_matching_online_returns_without_shutdown_or_spawn(self) -> None:
+        expected = codex_daemon.DAEMON_VERSION
+        status = {"running": True, "pid": 1, "daemon_version": expected, "expected_version": expected,
+                  "version_match": True, "active_turns": 0, "queued_turns": 0}
+        with mock.patch.object(CodexBridge, "get_daemon_status", return_value=status), \
+                mock.patch.object(CodexBridge, "_spawn_daemon_process", side_effect=AssertionError("must not spawn")), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=AssertionError("must not POST")):
+            self.assertEqual(self.bridge.ensure_daemon(), status)
+
+    def test_ensure_daemon_version_mismatch_shuts_down_with_bearer_then_spawns_new_quietly(self) -> None:
+        expected = codex_daemon.DAEMON_VERSION
+        self._discovery()
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        events: list[str] = []
+        popen_calls: list[tuple[list[str], dict[str, object]]] = []
+        old_alive = {"value": True}
+        spawn_count = {"value": 0}
+
+        class FakeProcess:
+            pid = 777
+            def poll(self):
+                return None
+
+        def fake_popen(command, **kwargs):
+            events.append("spawn")
+            popen_calls.append((list(command), dict(kwargs)))
+            spawn_count["value"] += 1
+            return FakeProcess()
+
+        def fake_request(port, method, path, **kwargs):
+            events.append(f"{method} {path}")
+            if method == "GET" and path == "/health":
+                if spawn_count["value"] == 0:
+                    return 200, {"ok": True, "pid": 123, "daemon_version": "0.4.7", "active_turns": 0, "queued_turns": 0}
+                return 200, {"ok": True, "pid": 777, "daemon_version": expected, "active_turns": 0, "queued_turns": 0}
+            if method == "POST" and path == "/shutdown":
+                self.assertEqual(kwargs.get("token"), self.SECRET)
+                old_alive["value"] = False
+                (self.home / "codex-daemon.json").unlink(missing_ok=True)
+                return 200, {"ok": True, "status": "shutting_down", "reason": "SHUTDOWN"}
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        def fake_status():
+            if spawn_count["value"] == 0 and old_alive["value"]:
+                return {"running": True, "pid": 123, "daemon_version": "0.4.7", "expected_version": expected,
+                        "version_match": False, "active_turns": 0, "queued_turns": 0}
+            if spawn_count["value"] == 0:
+                return {"running": False, "pid": None, "daemon_version": None, "expected_version": expected,
+                        "version_match": False, "active_turns": 0, "queued_turns": 0}
+            return {"running": True, "pid": 777, "daemon_version": expected, "expected_version": expected,
+                    "version_match": True, "active_turns": 0, "queued_turns": 0}
+
+        now = {"value": 0.0}
+
+        def clock() -> float:
+            now["value"] += 0.01
+            return now["value"]
+
+        fake_bridge = CodexBridge(codex_home=self.home, codex_bin=self.fake_bin, clock=clock, sleep=mock.Mock())
+        with mock.patch.object(codex_bridge.CodexBridge, "_daemon_request", side_effect=fake_request), \
+                mock.patch.object(codex_bridge.CodexBridge, "get_daemon_status", side_effect=fake_status), \
+                mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=lambda pid: pid == 123 and old_alive["value"]), \
+                mock.patch.object(codex_bridge.os, "name", "nt"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(codex_bridge, "_retain_detached_worker"):
+            result = fake_bridge.ensure_daemon(timeout_sec=5.0)
+        self.assertEqual(events, ["POST /shutdown", "spawn"], "old daemon must be shut down before the new one spawns")
+        self.assertEqual((result["running"], result["version_match"], result["pid"]), (True, True, 777))
+        self.assertEqual(len(popen_calls), 1)
+        command, kwargs = popen_calls[0]
+        self.assertEqual(command[0], sys.executable)
+        self.assertTrue(command[1].replace("\\", "/").endswith("server/codex_daemon.py"), command)
+        self.assertEqual(command[2:], ["--codex-home", str(self.home)])
+        flags = kwargs["creationflags"]
+        self.assertTrue(flags & no_window)
+        self.assertTrue(flags & new_group)
+        self.assertFalse(flags & detached)
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertIs(kwargs[stream], subprocess.DEVNULL)
+        self.assertIs(kwargs["close_fds"], True)
+
+    def test_ensure_daemon_breakaway_denied_retries_without_detached_flag(self) -> None:
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        calls: list[dict[str, object]] = []
+
+        def fake_popen(command, **kwargs):
+            calls.append(dict(kwargs))
+            if len(calls) == 1:
+                error = OSError(5, "access denied")
+                error.winerror = 5  # type: ignore[attr-defined]
+                raise error
+            return mock.MagicMock(pid=888)
+
+        with mock.patch.object(codex_bridge.os, "name", "nt"), \
+                mock.patch.object(codex_bridge.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(codex_bridge, "_retain_detached_worker"):
+            self.bridge._spawn_daemon_process()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["creationflags"], no_window | new_group | breakaway)
+        self.assertEqual(calls[1]["creationflags"], no_window | new_group)
+        for call in calls:
+            self.assertTrue(call["creationflags"] & no_window)
+            self.assertFalse(call["creationflags"] & detached)
+        source = (SERVER_DIR / "codex_bridge.py").read_text(encoding="utf-8")
+        self.assertNotIn("DETACHED_PROCESS", source)
+
+    def test_ensure_daemon_shutdown_timeout_raises_structured_error(self) -> None:
+        self._discovery()
+        stale = {"running": True, "pid": 1, "daemon_version": "0.0.0", "expected_version": "9.9.9",
+                 "version_match": False, "active_turns": 0, "queued_turns": 0}
+        now = {"value": 0.0}
+
+        def clock() -> float:
+            now["value"] += 0.01
+            return now["value"]
+
+        fake_bridge = CodexBridge(codex_home=self.home, codex_bin=self.fake_bin, clock=clock, sleep=mock.Mock())
+        with mock.patch.object(CodexBridge, "get_daemon_status", return_value=stale), \
+                mock.patch.object(CodexBridge, "_daemon_request", return_value=(200, {"ok": True})), \
+                mock.patch.object(codex_bridge, "_is_pid_alive", return_value=True), \
+                mock.patch.object(CodexBridge, "_spawn_daemon_process", side_effect=AssertionError("must not spawn while old daemon alive")):
+            with self.assertRaises(CodexBridgeError) as ctx:
+                fake_bridge.ensure_daemon(timeout_sec=1.0)
+        self.assertEqual(ctx.exception.code, "DAEMON_SHUTDOWN_TIMEOUT")
+
+    def test_ensure_daemon_waits_for_old_pid_exit_before_spawning_even_when_health_offline(self) -> None:
+        """P1-2 reverse case: /health offline but old_pid still alive must block spawn until pid exits."""
+        expected = codex_daemon.DAEMON_VERSION
+        self._discovery()
+        events: list[str] = []
+        alive_results = [True, True, False]
+        spawns: list[list[str]] = []
+
+        def fake_spawn():
+            events.append("spawn")
+            spawns.append(["spawned"])
+            return mock.MagicMock(pid=999)
+
+        def fake_pid_alive(pid):
+            result = alive_results.pop(0) if alive_results else False
+            events.append(f"pid:{result}")
+            return result
+
+        def fake_request(port, method, path, **kwargs):
+            if method == "POST" and path == "/shutdown":
+                self.assertEqual(kwargs.get("token"), self.SECRET)
+                (self.home / "codex-daemon.json").unlink(missing_ok=True)
+                return 200, {"ok": True, "status": "shutting_down", "reason": "SHUTDOWN"}
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        status_calls = {"n": 0}
+
+        def fake_status():
+            status_calls["n"] += 1
+            if status_calls["n"] == 1:
+                return {"running": True, "pid": 4321, "daemon_version": "0.4.7", "expected_version": expected,
+                        "version_match": False, "active_turns": 0, "queued_turns": 0}
+            # /health is offline immediately after shutdown, while old_pid may still be alive.
+            if not spawns:
+                return {"running": False, "pid": None, "daemon_version": None, "expected_version": expected,
+                        "version_match": False, "active_turns": 0, "queued_turns": 0}
+            return {"running": True, "pid": 999, "daemon_version": expected, "expected_version": expected,
+                    "version_match": True, "active_turns": 0, "queued_turns": 0}
+
+        now = {"value": 0.0}
+
+        def clock() -> float:
+            now["value"] += 0.01
+            return now["value"]
+
+        fake_bridge = CodexBridge(codex_home=self.home, codex_bin=self.fake_bin, clock=clock, sleep=mock.Mock())
+        with mock.patch.object(codex_bridge, "_is_pid_alive", side_effect=fake_pid_alive), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=fake_request), \
+                mock.patch.object(CodexBridge, "get_daemon_status", side_effect=fake_status), \
+                mock.patch.object(CodexBridge, "_spawn_daemon_process", side_effect=fake_spawn):
+            result = fake_bridge.ensure_daemon(timeout_sec=5.0)
+        self.assertEqual(events, ["pid:True", "pid:True", "pid:False", "spawn"])
+        self.assertEqual(len(spawns), 1)
+        self.assertEqual((result["running"], result["version_match"], result["pid"]), (True, True, 999))
+
+    def test_send_task_daemon_running_busy_check_and_wait_session_tracks_daemon(self) -> None:
+        """P1-1: accepted turn is recorded as running, blocks concurrent send, and wait_session tracks it."""
+        self.create_pending(title="Daemon tracked", bind=True)
+        self._discovery(port=18992)
+        expected = codex_daemon.DAEMON_VERSION
+        ready = {"running": True, "pid": 5, "daemon_version": expected, "expected_version": expected,
+                 "version_match": True, "active_turns": 0, "queued_turns": 0}
+        daemon_state = {"status": "running"}
+        requests: list[tuple[str, str]] = []
+
+        def fake_request(port, method, path, **kwargs):
+            requests.append((method, path))
+            if method == "POST" and path == "/turns":
+                return 202, {"ok": True, "turn_id": kwargs["body"]["turn_id"], "status": "queued"}
+            if method == "GET" and path.startswith("/turns/"):
+                return 200, {"ok": True, "turn_id": path.rsplit("/", 1)[1], "status": daemon_state["status"],
+                             "last_assistant_message": "daemon final answer" if daemon_state["status"] == "completed" else ""}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_DAEMON": "1"}), \
+                mock.patch.object(CodexBridge, "ensure_daemon", return_value=ready), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=fake_request):
+            sent = self.bridge.send_task("daemon prompt", wait=False)
+            self.assertEqual(sent["status"], "running")
+            turn = self.bridge._read_state()["last_turn"][sent["session_id"]]
+            self.assertEqual(turn["status"], "running")
+            self.assertIs(turn["via_daemon"], True)
+            self.assertEqual(turn["turn_id"], sent["turn_id"])
+            self.assertEqual(turn["daemon_pid"], 5)
+            self.assertEqual(turn["model"], SLASH_MODEL)
+            self.assertEqual(turn["sandbox_mode"], "read-only")
+            self.assertIsInstance(turn["started_at"], int)
+            # Immediately concurrent dispatch must be rejected as busy while daemon reports running.
+            with self.assertRaises(CodexBridgeError) as busy:
+                self.bridge.send_task("concurrent prompt", wait=False)
+            self.assertEqual(busy.exception.code, "SESSION_BUSY")
+            # wait_session(0) sees the daemon turn running, not idle/completed.
+            snapshot = self.bridge.wait_session(sent["session_id"], 0)
+            self.assertEqual((snapshot["status"], snapshot["timed_out"], snapshot["completed"]), ("running", True, False))
+            # Flip daemon to completed; wait_session must poll until terminal and then return idle.
+            daemon_state["status"] = "completed"
+            final = self.bridge.wait_session(sent["session_id"], 5)
+        self.assertEqual((final["status"], final["completed"], final["timed_out"]), ("idle", True, False))
+        self.assertEqual(final["last_assistant_message"], "daemon final answer")
+        final_turn = self.bridge._read_state()["last_turn"][sent["session_id"]]
+        self.assertEqual(final_turn["status"], "idle")
+        self.assertIsNotNone(final_turn["finished_at"])
+        self.assertIsNone(final_turn["error"])
+        self.assertEqual([m for m, _ in requests].count("POST"), 1, "busy rejection and wait must never re-POST /turns")
+        self.assertEqual(self.read_log(), [], "daemon path must never spawn the local worker")
+
+    def test_daemon_turn_offline_settles_failed_with_daemon_offline(self) -> None:
+        """wait_session on a via_daemon running turn whose daemon is gone must fail, not misreport idle."""
+        self.create_pending(title="Daemon offline", bind=True)
+        self._discovery(port=18993)
+        expected = codex_daemon.DAEMON_VERSION
+        ready = {"running": True, "pid": 5, "daemon_version": expected, "expected_version": expected,
+                 "version_match": True, "active_turns": 0, "queued_turns": 0}
+
+        def fake_request(port, method, path, **kwargs):
+            if method == "POST" and path == "/turns":
+                return 202, {"ok": True, "turn_id": kwargs["body"]["turn_id"], "status": "queued"}
+            raise ConnectionRefusedError("daemon gone")
+
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_DAEMON": "1"}), \
+                mock.patch.object(CodexBridge, "ensure_daemon", return_value=ready), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=fake_request):
+            sent = self.bridge.send_task("daemon prompt", wait=False)
+        result = self.bridge.wait_session(sent["session_id"], 2)
+        self.assertEqual((result["status"], result["failed"], result["error"]), ("idle", True, "DAEMON_OFFLINE"))
+        settled = self.bridge._read_state()["last_turn"][sent["session_id"]]
+        self.assertEqual((settled["status"], settled["error"]), ("failed", "DAEMON_OFFLINE"))
+        # Once settled failed, a new dispatch is allowed again (slot released).
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_DAEMON": "1"}), \
+                mock.patch.object(CodexBridge, "ensure_daemon", return_value=ready), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=fake_request):
+            second = self.bridge.send_task("retry prompt", wait=False)
+        self.assertNotEqual(second["turn_id"], sent["turn_id"])
+
+    def test_send_task_without_daemon_env_keeps_local_worker_path(self) -> None:
+        self.create_pending(title="Local", bind=True)
+        with mock.patch.object(CodexBridge, "ensure_daemon", side_effect=AssertionError("daemon must not be used by default")):
+            sent = self.start_turn("local prompt")
+            done = self.bridge.wait_session(sent["session_id"], 10)
+        self.assertEqual(done["status"], "idle")
+        self.assertIs(done["completed"], True)
+        self.assertEqual([entry["kind"] for entry in self.read_log() if entry["kind"] != "version"], ["exec"])
+
+    def test_send_task_with_daemon_env_posts_turn_and_polls_to_completion(self) -> None:
+        self.create_pending(title="Daemon", bind=True)
+        self._discovery(port=18991)
+        expected = codex_daemon.DAEMON_VERSION
+        ready = {"running": True, "pid": 5, "daemon_version": expected, "expected_version": expected,
+                 "version_match": True, "active_turns": 0, "queued_turns": 0}
+        requests: list[tuple[str, str, dict[str, object]]] = []
+        state = {"status": "queued"}
+
+        def fake_request(port, method, path, **kwargs):
+            requests.append((method, path, dict(kwargs)))
+            if method == "POST" and path == "/turns":
+                state["status"] = "completed"
+                return 202, {"ok": True, "turn_id": kwargs["body"]["turn_id"], "status": "queued"}
+            if method == "GET" and path.startswith("/turns/"):
+                return 200, {"ok": True, "turn_id": path.rsplit("/", 1)[1], "status": state["status"]}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_DAEMON": "1"}), \
+                mock.patch.object(CodexBridge, "ensure_daemon", return_value=ready), \
+                mock.patch.object(CodexBridge, "_daemon_request", side_effect=fake_request):
+            sent = self.bridge.send_task("daemon prompt", wait=True, timeout_sec=10)
+        self.assertEqual(len(requests), 2)
+        method, path, kwargs = requests[0]
+        self.assertEqual((method, path), ("POST", "/turns"))
+        self.assertEqual(kwargs["token"], self.SECRET)
+        body = kwargs["body"]
+        self.assertEqual(body["prompt"], "daemon prompt")
+        self.assertEqual(body["session_id"], sent["session_id"])
+        self.assertEqual(body["model"], SLASH_MODEL)
+        self.assertEqual(body["sandbox_mode"], "read-only")
+        self.assertEqual((sent["status"], sent["completed"], sent["timed_out"]), ("idle", True, False))
+        self.assertEqual(self.read_log(), [], "daemon path must not spawn the local worker or codex CLI")
+
+    def test_send_task_daemon_failure_before_acceptance_falls_back_to_local_worker(self) -> None:
+        self.create_pending(title="Fallback", bind=True)
+        with mock.patch.dict(os.environ, {"DSH_BRIDGE_CODEX_DAEMON": "1"}), \
+                mock.patch.object(CodexBridge, "ensure_daemon", side_effect=CodexBridgeError("DAEMON_START_FAILED", "nope")):
+            sent = self.start_turn("fallback prompt")
+            done = self.bridge.wait_session(sent["session_id"], 10)
+        self.assertEqual((done["status"], done["completed"]), ("idle", True))
+        self.assertEqual([entry["kind"] for entry in self.read_log() if entry["kind"] != "version"], ["exec"])
+
+    def test_module_level_daemon_helpers_delegate(self) -> None:
+        with mock.patch.object(CodexBridge, "get_daemon_status", autospec=True, return_value={"running": False}) as status:
+            self.assertEqual(codex_bridge.get_daemon_status(), {"running": False})
+            status.assert_called_once()
+        with mock.patch.object(CodexBridge, "ensure_daemon", autospec=True, return_value={"running": True}) as ensure:
+            self.assertEqual(codex_bridge.ensure_daemon(3.0), {"running": True})
+            ensure.assert_called_once()
 
 
 if __name__ == "__main__":
