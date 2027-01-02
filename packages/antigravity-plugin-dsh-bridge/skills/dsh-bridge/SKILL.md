@@ -7,7 +7,7 @@ description: 跨项目协同内核：通过本地回环桥接选择/创建/绑�
 
 你是 **总指挥官 / 审查者**；DeepSeek Harness（DSH）会话是**施工执行者**。规则跨项目通用，不绑定任何业务领域。你通过本地回环 bridge 发起调用，DSH 在桌面界面实时执行；你不需要、也不允许接触 Token。
 
-**按需读取：** 选择模型/推理档位、任务难度升级或判断中途换档缓存风险时，只读本技能目录下的 [`references/model-profiles.md`](references/model-profiles.md) 对应厂商小节目录；不要每轮把手册全文塞入上下文。拆棒决策、发单契约、反测试剧场与长会话退化交接时读 [`references/task-and-code-quality.md`](references/task-and-code-quality.md)；目录分层、工程模板与验收卫生检查读 [`references/repo-hygiene.md`](references/repo-hygiene.md)。
+**按需读取：** 选择模型/推理档位、任务难度升级或判断中途换档缓存风险时，只读本技能目录下的 [`references/model-profiles.md`](references/model-profiles.md) 对应厂商小节目录；不要每轮把手册全文塞入上下文。拆棒决策、发单契约、反测试剧场与长会话退化交接时读 [`references/task-and-code-quality.md`](references/task-and-code-quality.md)；目录分层、工程模板与验收卫生检查读 [`references/repo-hygiene.md`](references/repo-hygiene.md)；启用防失忆状态、暂停/恢复托管、导出交接单或同步 Antigravity 脱敏会话索引时读 [`references/autopilot.md`](references/autopilot.md)。
 
 ## 一、不可协商的红线
 

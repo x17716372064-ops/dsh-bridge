@@ -20,7 +20,7 @@ MANIFEST_FILE = PLUGIN_ROOT / "plugin.json"
 REFERENCES_DIR = PLUGIN_ROOT / "skills" / "dsh-bridge" / "references"
 
 RULE_MAX_LINES = 32
-MANUAL_MAX_LINES = {"task-and-code-quality.md": 120, "repo-hygiene.md": 120}
+MANUAL_MAX_LINES = {"task-and-code-quality.md": 120, "repo-hygiene.md": 120, "autopilot.md": 100}
 
 # Markdown inline link or HTML src/href that points to a local references/*.md file.
 _REFERENCE_LINK = re.compile(
@@ -323,9 +323,45 @@ class TestReferencesWiring(unittest.TestCase):
             "references/model-profiles.md",
             "references/task-and-code-quality.md",
             "references/repo-hygiene.md",
+            "references/autopilot.md",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, links)
+
+    def test_autopilot_manual_covers_state_machine_and_stays_neutral(self) -> None:
+        text = _read_text(REFERENCES_DIR / "autopilot.md")
+        self.assertLessEqual(len(text.splitlines()), 100)
+        self.assertTrue(text.startswith("# "), "autopilot.md 应以一级标题开头")
+        for needle in (
+            "interactive", "autopilot", "workspace_key", "DSH_BRIDGE_AUTOPILOT_DIR",
+            "repair_count", "pause_reason", "antigravity_index.json",
+            "sync-ag", "handoff", "--to", "--format", "≤40", "退出码 `2`",
+            "严格仅含 7 个白名单字段",
+            "ag_env_unavailable", "ag_request_failed",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"autopilot.md 缺少要点: {needle}")
+        for phrase in ("有限返修", "最多 2 次", "max_repairs: 2"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, text)
+        self.assertEqual(find_private_relay_prefixes(text), [])
+        self.assertEqual(scan_sensitive(text, "autopilot.md"), [])
+
+    def test_skill_and_rule_wire_autopilot_state_cli(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        links = find_reference_links(skill_text)
+        self.assertIn("references/autopilot.md", links)
+        head = skill_text.split("## 一、", 1)[0]
+        self.assertIn("references/autopilot.md", head, "SKILL.md 顶部按需读取列表应包含 autopilot.md")
+        self.assertEqual(links[-1], "references/autopilot.md", "autopilot.md 应接在既有按需读取条目之后")
+        rule_text = _read_text(RULE_FILE)
+        self.assertLessEqual(len(rule_text.splitlines()), 32)
+        for needle in ("autopilot_state.py", "防失忆", "interactive", "autopilot", "handoff"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, rule_text, f"常驻规则缺少双模式防失忆/交接要点: {needle}")
+        for phrase in ("有限返修", "最多 2 次", "返修熔断"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, rule_text)
 
     def test_checker_detects_missing_reference(self) -> None:
         skill_text = "见 [`missing`](references/missing.md) 与 [`ok`](references/model-profiles.md)。\n"

@@ -10,7 +10,7 @@ trigger: always_on
 2. **三权分立**：DSH 施工（执行权）× Codex 只读红队（审查权）× 总指挥官（裁决与放行权）。Codex 保持只读；总指挥官默认 FAIL，亲自复核 `diff --stat`、重跑必需测试并核验证据后才可改判 PASS（轻量裁决见第 14 条）。
 3. **拆棒硬门禁与不跳棒**：预计有效 diff >400 行或跨 >3 个模块，禁止发单，必须按「契约/核心实现/验证接线」三段拆成可独立验收的棒次；上一棒未通过独立审查 `PASS` 且完成验收，严禁开下一棒。拆棒规则与模板读 `skills/dsh-bridge/references/task-and-code-quality.md`。
 4. **防屎山四铁律**：低耦合高内聚、单向依赖；单一事实源；禁重复造轮子与薄包装套壳；禁静默吞错（`except: pass`、空 `catch`、`catch` 返回 null 一律阻断）。改动运行只读门禁 `python "<PLUGIN_ROOT>/server/quality_check.py" --repo "<PROJECT_ROOT>"`（退出码 0 通过 / 1 静默吞错或 `--strict` 超限 / 2 参数或路径错误）；超阈值警告必须拆分或记录理由。
-5. **长会话交接**：出现 Context Rot、反复误解、跨棒或换档时，按 SKILL 2.2 与质量手册做紧凑交接后新开会话；同一任务返修仍留原会话。
+5. **长会话交接与双模式防失忆**：出现 Context Rot、反复误解、跨棒或换档时，按 SKILL 2.2 与质量手册做紧凑交接后新开会话；同一任务返修仍留原会话。启用、暂停/恢复或交接防失忆状态用 `server/autopilot_state.py`（`interactive` 日常在环 / `autopilot` 全自动托管；状态只落 `~/.dsh/autopilot/`，按 `workspace_key` 隔离；只记录 `repair_count` 与 `pause_reason`，不设固定返修次数上限）；用 `sync-ag` 仅导出 Antigravity 脱敏会话元数据，`handoff --to` 才移交归属，细则读 `skills/dsh-bridge/references/autopilot.md`。
 6. **先归位，不擅改默认绑定**：先确认工作区与会话身份；不得为了临时任务改写用户默认绑定，跨项目临时使用须 `bind=false`。
 7. **`idle` 才发/切/删**：`status !== "idle"` 时不发单、不切模型、不删会话；`SESSION_BUSY` 先等待。返修优先于新任务。**预删除与保留 3 条**：每棒完整完成、审查 PASS 且完整落地后，可将该棒会话（含 DSH 与对应 Codex 审查会话）标记为预删除/可清理，每个工作区最多保留最近 3 条；未完结、仍需返修/复审、运行中、默认绑定及保护期内会话不得清理。
 8. **模型实时选型**：只从 DSH 实时目录（`dsh_list_models`）选型；T1/T2/T3 对应任务难度选择满足门槛的最低档；同名模型必须带 `provider` 消歧；目录缺少推荐档位时按手册相邻档回退，绝不猜测或拼接模型 id。
