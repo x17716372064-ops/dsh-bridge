@@ -338,6 +338,7 @@ export function parseCleanupPolicyPatch(value: unknown): Partial<BridgeAutoClean
     keep_per_workspace?: number;
     max_age_days?: number;
     interval_minutes?: number;
+    allow_unverified_cascade?: boolean;
   } = {};
   if ('enabled' in value && value.enabled !== undefined) {
     if (typeof value.enabled !== 'boolean') {
@@ -351,5 +352,11 @@ export function parseCleanupPolicyPatch(value: unknown): Partial<BridgeAutoClean
   if (maxAge !== undefined) patch.max_age_days = maxAge;
   const interval = parseOptionalBoundedInt(value, 'interval_minutes', 5, 10080);
   if (interval !== undefined) patch.interval_minutes = interval;
+  if ('allow_unverified_cascade' in value && value.allow_unverified_cascade !== undefined) {
+    if (typeof value.allow_unverified_cascade !== 'boolean') {
+      throw new InvalidRequestError('"allow_unverified_cascade" must be a boolean');
+    }
+    patch.allow_unverified_cascade = value.allow_unverified_cascade;
+  }
   return patch;
 }

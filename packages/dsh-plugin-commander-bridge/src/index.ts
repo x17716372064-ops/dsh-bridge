@@ -95,6 +95,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
     bindingStore,
     defaultModelStore,
     cleanupService,
+    cleanupStore,
     logger: ctx.logger,
   });
   const runtimeStatus: BridgeRuntimeStatus = { listening: false, error: null };
@@ -103,6 +104,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
     bindingStore,
     defaultModelStore,
     cleanupService,
+    cleanupStore,
     port: settings.port,
     version: BRIDGE_VERSION,
     status: runtimeStatus,

@@ -123,6 +123,7 @@ function setupCleanup(t: TestContext): {
     adapter,
     bindingStore,
     cleanupService,
+    cleanupStore,
     port: 17890,
     version: '0.4.1',
     status: { listening: true, error: null },
@@ -146,7 +147,7 @@ test('ui control: getState exposes cleanup status and updateCleanupPolicy valida
   });
   const initial = await control.getState();
   assert.deepEqual(initial.cleanup, {
-    policy: { enabled: false, keep_per_workspace: 5, max_age_days: 3, interval_minutes: 15 },
+    policy: { enabled: false, keep_per_workspace: 5, max_age_days: 3, interval_minutes: 15, allow_unverified_cascade: false },
     managed_count: 0,
     last_result: null,
   });
@@ -156,12 +157,14 @@ test('ui control: getState exposes cleanup status and updateCleanupPolicy valida
     keep_per_workspace: 2,
     max_age_days: 9,
     interval_minutes: 30,
+    allow_unverified_cascade: false,
   });
   assert.deepEqual(updated, {
     enabled: true,
     keep_per_workspace: 2,
     max_age_days: 9,
     interval_minutes: 30,
+    allow_unverified_cascade: false,
   });
   assert.deepEqual(cleanupStore.getPolicy(), updated);
   assert.deepEqual((await control.getState()).cleanup.policy, updated);
@@ -172,6 +175,7 @@ test('ui control: getState exposes cleanup status and updateCleanupPolicy valida
     keep_per_workspace: 0,
     max_age_days: 9,
     interval_minutes: 30,
+    allow_unverified_cascade: false,
   });
   for (const value of [
     null,
@@ -288,7 +292,7 @@ test('ui control: cleanup falls back to defaults and rejects mutations when no s
   const { control } = setup(t, null);
   const state = await control.getState();
   assert.deepEqual(state.cleanup, {
-    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 7, interval_minutes: 60 },
+    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 0, interval_minutes: 60, allow_unverified_cascade: false },
     managed_count: 0,
     last_result: null,
   });
@@ -363,4 +367,35 @@ test('ui control: getState exposes default_model and setDefaultModel shares cata
   assert.equal(cleared, null);
   assert.equal((await wired.getState()).default_model, null);
   assert.equal(store.get(), null);
+});
+
+test('ui control: getState exposes archived_session_ids and unarchiveSession is idempotent', async (t) => {
+  const { control, cleanupStore, fake } = setupCleanup(t);
+  assert.deepEqual((await control.getState()).archived_session_ids, []);
+  cleanupStore.archiveSessions(['idle', ' idle ', 'missing']);
+  assert.deepEqual((await control.getState()).archived_session_ids, ['idle', 'missing']);
+  assert.equal(fake.sessions.has('idle'), true);
+
+  assert.deepEqual(await control.unarchiveSession(' idle '), ['missing']);
+  assert.deepEqual((await control.getState()).archived_session_ids, ['missing']);
+  // Repeating the restore is idempotent and preserves the file.
+  const before = cleanupStore.getArchivedSessionIds();
+  assert.deepEqual(await control.unarchiveSession('idle'), before);
+  assert.deepEqual(await control.unarchiveSession('missing'), []);
+  assert.deepEqual((await control.getState()).archived_session_ids, []);
+
+  for (const value of [null, 42, '', '   ', {}]) {
+    await assert.rejects(
+      () => control.unarchiveSession(value),
+      (error: unknown) => error instanceof InvalidRequestError && error.code === 'INVALID_REQUEST',
+    );
+  }
+});
+
+test('ui control: unarchiveSession rejects a missing cleanup store explicitly', async (t) => {
+  const { control } = setup(t, null);
+  await assert.rejects(
+    () => control.unarchiveSession('idle'),
+    (error: unknown) => error instanceof InvalidRequestError && error.code === 'INVALID_REQUEST',
+  );
 });

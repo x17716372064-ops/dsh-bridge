@@ -1,6 +1,7 @@
 import { updateBridgeBinding } from './binding-service.js';
 import {
   DEFAULT_AUTO_CLEANUP_POLICY,
+  type AutoCleanupStore,
   type BindingStore,
   type BridgeAutoCleanupPolicy,
   type BridgeBinding,
@@ -50,6 +51,8 @@ export interface BridgeControlRuntime {
   readonly defaultModelStore?: DefaultModelStore;
   /** Optional only for isolated control tests; the plugin always wires it. */
   readonly cleanupService?: BridgeSessionCleanupService;
+  /** Optional only for isolated control tests; the plugin always wires it. */
+  readonly cleanupStore?: Pick<AutoCleanupStore, 'getArchivedSessionIds' | 'unarchiveSession'>;
   readonly port: number;
   readonly version: string;
   readonly status: BridgeRuntimeStatus;
@@ -72,6 +75,7 @@ export interface BridgeUiState {
   readonly sessions: readonly SessionListItem[];
   readonly models: readonly BridgeModelInfo[];
   readonly cleanup: BridgeCleanupStatus;
+  readonly archived_session_ids: readonly string[];
 }
 
 /**
@@ -105,6 +109,7 @@ export class BridgeControl {
       sessions,
       models,
       cleanup,
+      archived_session_ids: [...(this.archiveStore()?.getArchivedSessionIds() ?? [])],
     };
   }
 
@@ -180,6 +185,26 @@ export class BridgeControl {
         ? {}
         : { confirmedSessionIds: input.confirmedSessionIds }),
     });
+  }
+
+  /**
+   * Remove a session id from the soft archive (idempotent). Returns the
+   * remaining archived ids so callers can refresh without another round-trip.
+   */
+  async unarchiveSession(value: unknown): Promise<readonly string[]> {
+    const sessionId = typeof value === 'string' ? value.trim() : '';
+    if (sessionId === '') throw new InvalidRequestError('"session_id" must be a non-empty string');
+    const store = this.archiveStore();
+    if (store === undefined) {
+      throw new InvalidRequestError('Auto cleanup is not configured for this bridge');
+    }
+    return [...store.unarchiveSession(sessionId)];
+  }
+
+  private archiveStore():
+    | Pick<AutoCleanupStore, 'getArchivedSessionIds' | 'unarchiveSession'>
+    | undefined {
+    return this.runtime.cleanupStore ?? this.runtime.cleanupService;
   }
 
   private cleanupStatus(): BridgeCleanupStatus {

@@ -108,4 +108,9 @@ export class BridgeRemoteService extends TypertRemoteService {
   async runCleanup(value: unknown): Promise<BridgeCleanupResult> {
     return await translate(() => this.control.runCleanup(value));
   }
+
+  @Remote
+  async unarchiveSession(value: unknown): Promise<readonly string[]> {
+    return await translate(() => this.control.unarchiveSession(value));
+  }
 }

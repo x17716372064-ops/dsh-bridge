@@ -53,13 +53,16 @@ export interface BridgeAutoCleanupPolicy {
   readonly keep_per_workspace: number;
   readonly max_age_days: number;
   readonly interval_minutes: number;
+  /** Opt-in to native deletion when DSH cannot report the cascade scope. */
+  readonly allow_unverified_cascade: boolean;
 }
 
 export const DEFAULT_AUTO_CLEANUP_POLICY: BridgeAutoCleanupPolicy = {
   enabled: true,
   keep_per_workspace: 3,
-  max_age_days: 7,
+  max_age_days: 0,
   interval_minutes: 60,
+  allow_unverified_cascade: false,
 };
 
 /** Reasoning mode of the persisted global default model. */
@@ -99,6 +102,9 @@ export interface AutoCleanupStore {
   getManagedSessionIds(): readonly string[];
   trackManagedSession(sessionId: string): void;
   untrackManagedSessions(sessionIds: readonly string[]): void;
+  getArchivedSessionIds(): readonly string[];
+  archiveSessions(sessionIds: readonly string[]): readonly string[];
+  unarchiveSession(sessionId: string): readonly string[];
 }
 
 export interface FileBindingStoreOptions {
@@ -292,6 +298,12 @@ export function loadOrCreateConfig(
   const configPath = rawConfigPath !== undefined ? resolve(rawConfigPath) : defaultConfigPath(env);
   const existing = readExisting(configPath);
   const existingBinding = existing === undefined ? undefined : readBindingFields(existing);
+  if (existing !== undefined) {
+    // Refuse to canonicalize a file whose cleanup/archive fields are corrupt.
+    readAutoCleanupPolicy(existing);
+    readManagedSessionIds(existing);
+    readArchivedSessionIds(existing);
+  }
 
   const port =
     optionalPort(rawConfig.port, 'Cordis config "port"') ??
@@ -365,6 +377,9 @@ export class FileBindingStore implements BindingStore {
     if (existing === undefined) {
       throw new Error(`Bridge config at ${this.configPath} is missing; refusing to update binding`);
     }
+    readAutoCleanupPolicy(existing);
+    readManagedSessionIds(existing);
+    readArchivedSessionIds(existing);
     const current = this.effective(existing);
     const next: BridgeBinding = {
       default_workspace: patch.default_workspace !== undefined ? patch.default_workspace : current.default_workspace,
@@ -404,6 +419,9 @@ export class FileDefaultModelStore implements DefaultModelStore {
     // Validate any stored value before overwriting so a corrupted file is
     // reported instead of being silently replaced by a later write.
     readDefaultModel(existing);
+    readAutoCleanupPolicy(existing);
+    readManagedSessionIds(existing);
+    readArchivedSessionIds(existing);
     const next = patch === null ? null : readDefaultModel({ default_model: patch });
     const stored: Record<string, unknown> = {
       ...existing,
@@ -422,6 +440,9 @@ function parseBoundedInt(raw: unknown, label: string, min: number, max: number):
 }
 
 function readAutoCleanupPolicy(stored: Record<string, unknown> | undefined): BridgeAutoCleanupPolicy {
+  // Validate every known persisted field before any writer can normalize the
+  // file, even when auto_cleanup itself is absent.
+  readArchivedSessionIds(stored);
   if (stored === undefined || !('auto_cleanup' in stored) || stored.auto_cleanup === undefined || stored.auto_cleanup === null) {
     return { ...DEFAULT_AUTO_CLEANUP_POLICY };
   }
@@ -433,6 +454,13 @@ function readAutoCleanupPolicy(stored: Record<string, unknown> | undefined): Bri
     raw.enabled === undefined ? DEFAULT_AUTO_CLEANUP_POLICY.enabled : raw.enabled;
   if (typeof enabled !== 'boolean') {
     throw new Error('Stored config "auto_cleanup.enabled" must be a boolean');
+  }
+  const allow_unverified_cascade =
+    raw.allow_unverified_cascade === undefined
+      ? DEFAULT_AUTO_CLEANUP_POLICY.allow_unverified_cascade
+      : raw.allow_unverified_cascade;
+  if (typeof allow_unverified_cascade !== 'boolean') {
+    throw new Error('Stored config "auto_cleanup.allow_unverified_cascade" must be a boolean');
   }
   const keep_per_workspace =
     raw.keep_per_workspace === undefined
@@ -446,7 +474,7 @@ function readAutoCleanupPolicy(stored: Record<string, unknown> | undefined): Bri
     raw.interval_minutes === undefined
       ? DEFAULT_AUTO_CLEANUP_POLICY.interval_minutes
       : parseBoundedInt(raw.interval_minutes, 'Stored config "auto_cleanup.interval_minutes"', 5, 10080);
-  return { enabled, keep_per_workspace, max_age_days, interval_minutes };
+  return { enabled, keep_per_workspace, max_age_days, interval_minutes, allow_unverified_cascade };
 }
 
 function readManagedSessionIds(stored: Record<string, unknown> | undefined): string[] {
@@ -469,6 +497,28 @@ function readManagedSessionIds(stored: Record<string, unknown> | undefined): str
   return result;
 }
 
+function readArchivedSessionIds(stored: Record<string, unknown> | undefined): string[] {
+  if (stored === undefined || !('archived_session_ids' in stored) || stored.archived_session_ids === undefined || stored.archived_session_ids === null) {
+    return [];
+  }
+  const raw = stored.archived_session_ids;
+  if (!Array.isArray(raw)) {
+    throw new Error('Stored config "archived_session_ids" must be an array of strings');
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new Error('Stored config "archived_session_ids" must be an array of strings');
+    }
+    const trimmed = item.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 /**
  * File-backed storage for automatic session cleanup settings and the allowlist
  * of DSH session ids created or explicitly bound through dsh-bridge.
@@ -482,7 +532,8 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
   }
 
   getPolicy(): BridgeAutoCleanupPolicy {
-    return readAutoCleanupPolicy(readExisting(this.configPath));
+    const existing = readExisting(this.configPath);
+    return readAutoCleanupPolicy(existing);
   }
 
   updatePolicy(patch: Partial<BridgeAutoCleanupPolicy>): BridgeAutoCleanupPolicy {
@@ -498,11 +549,15 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
     if (patch.interval_minutes !== undefined) {
       parseBoundedInt(patch.interval_minutes, 'Stored config "auto_cleanup.interval_minutes"', 5, 10080);
     }
+    if (patch.allow_unverified_cascade !== undefined && typeof patch.allow_unverified_cascade !== 'boolean') {
+      throw new Error('Stored config "auto_cleanup.allow_unverified_cascade" must be a boolean');
+    }
     const existing = readExisting(this.configPath);
     if (existing === undefined) {
       throw new Error(`Bridge config at ${this.configPath} is missing; refusing to update auto_cleanup`);
     }
     const current = readAutoCleanupPolicy(existing);
+    readArchivedSessionIds(existing);
     const next: BridgeAutoCleanupPolicy = {
       enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
       keep_per_workspace:
@@ -510,6 +565,10 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
       max_age_days: patch.max_age_days !== undefined ? patch.max_age_days : current.max_age_days,
       interval_minutes:
         patch.interval_minutes !== undefined ? patch.interval_minutes : current.interval_minutes,
+      allow_unverified_cascade:
+        patch.allow_unverified_cascade !== undefined
+          ? patch.allow_unverified_cascade
+          : current.allow_unverified_cascade,
     };
     const stored: Record<string, unknown> = {
       ...existing,
@@ -533,6 +592,7 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
     if (trimmed === '') return;
     const existing = readExisting(this.configPath);
     if (existing === undefined) return;
+    readArchivedSessionIds(existing);
     const current = readManagedSessionIds(existing);
     if (current.includes(trimmed)) return;
     const stored: Record<string, unknown> = {
@@ -548,6 +608,7 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
     if (remove.size === 0) return;
     const existing = readExisting(this.configPath);
     if (existing === undefined) return;
+    readArchivedSessionIds(existing);
     const current = readManagedSessionIds(existing);
     const next = current.filter((id) => !remove.has(id));
     if (next.length === current.length) return;
@@ -556,5 +617,40 @@ export class FileAutoCleanupStore implements AutoCleanupStore {
       managed_session_ids: next,
     };
     writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+  }
+
+  getArchivedSessionIds(): readonly string[] {
+    return readArchivedSessionIds(readExisting(this.configPath));
+  }
+
+  /** Soft-archive ids (trimmed, deduplicated, idempotent); returns the full archived list. */
+  archiveSessions(sessionIds: readonly string[]): readonly string[] {
+    const add = sessionIds.map((id) => id.trim()).filter((id) => id !== '');
+    const existing = readExisting(this.configPath);
+    readAutoCleanupPolicy(existing);
+    const current = readArchivedSessionIds(existing);
+    if (existing === undefined || add.length === 0) return current;
+    const next = [...current];
+    for (const id of add) {
+      if (!next.includes(id)) next.push(id);
+    }
+    if (next.length === current.length) return current;
+    const stored: Record<string, unknown> = { ...existing, archived_session_ids: next };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+    return next;
+  }
+
+  /** Remove an id from the archive (idempotent); returns the remaining archived list. */
+  unarchiveSession(sessionId: string): readonly string[] {
+    const target = sessionId.trim();
+    const existing = readExisting(this.configPath);
+    readAutoCleanupPolicy(existing);
+    const current = readArchivedSessionIds(existing);
+    if (existing === undefined || target === '') return current;
+    const next = current.filter((id) => id !== target);
+    if (next.length === current.length) return current;
+    const stored: Record<string, unknown> = { ...existing, archived_session_ids: next };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+    return next;
   }
 }

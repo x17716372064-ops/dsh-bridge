@@ -189,6 +189,131 @@ test('config: malformed stored binding values are rejected without overwriting t
   assert.equal(readFileSync(configPath, 'utf8'), original);
 });
 
+test('config: legacy stored max_age_days=7 is honored while missing fields use the new defaults', (t) => {
+  const configPath = tempConfigPath(t);
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      host: '127.0.0.1',
+      port: DEFAULT_PORT,
+      token: '9'.repeat(64),
+      auto_cleanup: { enabled: true, keep_per_workspace: 2, max_age_days: 7, interval_minutes: 30 },
+      user_note: 'keep me',
+    }),
+    'utf8',
+  );
+  const store = new FileAutoCleanupStore({ configPath });
+  assert.deepEqual(store.getPolicy(), {
+    enabled: true,
+    keep_per_workspace: 2,
+    max_age_days: 7,
+    interval_minutes: 30,
+    allow_unverified_cascade: false,
+  });
+  assert.deepEqual(store.getArchivedSessionIds(), []);
+});
+
+test('config: malformed archived_session_ids or allow_unverified_cascade is rejected without rewriting the file', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileAutoCleanupStore({ configPath });
+  const bindingStore = new FileBindingStore({ configPath });
+  const modelStore = new FileDefaultModelStore({ configPath });
+
+  for (const [field, value, pattern] of [
+    ['archived_session_ids', 'session-one', /archived_session_ids/],
+    ['archived_session_ids', [42], /archived_session_ids/],
+    ['archived_session_ids', { id: 'x' }, /archived_session_ids/],
+    ['archived_session_ids', [null], /archived_session_ids/],
+  ] as const) {
+    const stored = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    stored[field] = value;
+    const original = JSON.stringify(stored);
+    writeFileSync(configPath, original, 'utf8');
+    assert.throws(() => store.getArchivedSessionIds(), pattern);
+    assert.throws(() => store.archiveSessions(['new-session']), pattern);
+    assert.throws(() => store.unarchiveSession('session-one'), pattern);
+    assert.throws(() => store.getPolicy(), pattern);
+    assert.throws(() => store.updatePolicy({ enabled: false }), pattern);
+    assert.throws(() => bindingStore.update({ default_session_id: null }), pattern);
+    assert.throws(() => modelStore.update(null), pattern);
+    assert.throws(() => loadOrCreateConfig({ config: { configPath }, env: {} }), pattern);
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  }
+
+  for (const value of ['yes', 1, null]) {
+    const stored: Record<string, unknown> = {
+      host: '127.0.0.1',
+      port: DEFAULT_PORT,
+      token: '8'.repeat(64),
+      auto_cleanup: { ...DEFAULT_AUTO_CLEANUP_POLICY, allow_unverified_cascade: value },
+    };
+    const original = JSON.stringify(stored);
+    writeFileSync(configPath, original, 'utf8');
+    assert.throws(() => store.getPolicy(), /allow_unverified_cascade/);
+    assert.throws(() => store.updatePolicy({ enabled: false }), /allow_unverified_cascade/);
+    assert.throws(() => bindingStore.update({ default_session_id: null }), /allow_unverified_cascade/);
+    assert.throws(() => modelStore.update(null), /allow_unverified_cascade/);
+    assert.throws(() => store.archiveSessions(['new-session']), /allow_unverified_cascade/);
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  }
+
+  // Invalid policy patches are rejected before touching the file.
+  const valid = readFileSync(configPath, 'utf8');
+  assert.throws(() => store.updatePolicy({ allow_unverified_cascade: 'true' as never }), /boolean/);
+  assert.equal(readFileSync(configPath, 'utf8'), valid);
+});
+
+test('config: archived_session_ids is trimmed, deduplicated, idempotent, and writes preserve every field', (t) => {
+  const configPath = tempConfigPath(t);
+  const original = {
+    host: '127.0.0.1',
+    port: DEFAULT_PORT,
+    token: '7'.repeat(64),
+    default_workspace: 'C:\\work\\one',
+    default_session_id: 'bound',
+    default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive', reasoning_effort: null },
+    auto_cleanup: { enabled: false, keep_per_workspace: 4, max_age_days: 7, interval_minutes: 20, future_field: 'keep' },
+    managed_session_ids: ['bound', 'stale'],
+    archived_session_ids: [' existing ', 'existing', '   '],
+    user_note: 'keep me',
+    nested: { untouched: true },
+  };
+  writeFileSync(configPath, JSON.stringify(original), 'utf8');
+  const store = new FileAutoCleanupStore({ configPath });
+  assert.deepEqual(store.getArchivedSessionIds(), ['existing']);
+
+  assert.deepEqual(store.archiveSessions([' stale ', 'stale', 'second']), ['existing', 'stale', 'second']);
+  const afterArchive = readFileSync(configPath, 'utf8');
+  const storedAfterArchive = JSON.parse(afterArchive) as Record<string, unknown>;
+  assert.deepEqual(storedAfterArchive.archived_session_ids, ['existing', 'stale', 'second']);
+  for (const key of ['token', 'host', 'port', 'default_workspace', 'default_session_id', 'default_model', 'auto_cleanup', 'managed_session_ids', 'user_note', 'nested']) {
+    assert.deepEqual(storedAfterArchive[key], original[key as keyof typeof original], key);
+  }
+  assert.equal((storedAfterArchive.auto_cleanup as Record<string, unknown>).future_field, 'keep');
+
+  // Idempotent add/remove never rewrites the file.
+  store.archiveSessions(['stale', 'existing']);
+  assert.equal(readFileSync(configPath, 'utf8'), afterArchive);
+  assert.deepEqual(store.unarchiveSession(' not-archived '), ['existing', 'stale', 'second']);
+  assert.equal(readFileSync(configPath, 'utf8'), afterArchive);
+  assert.deepEqual(store.unarchiveSession('stale'), ['existing', 'second']);
+  const afterRemove = readFileSync(configPath, 'utf8');
+  store.unarchiveSession('stale');
+  assert.equal(readFileSync(configPath, 'utf8'), afterRemove);
+
+  // Policy updates and managed-id writes preserve the archive and token.
+  store.updatePolicy({ keep_per_workspace: 1, allow_unverified_cascade: true });
+  store.trackManagedSession('new-managed');
+  const final = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(final.token, original.token);
+  assert.deepEqual(final.archived_session_ids, ['existing', 'second']);
+  assert.equal((final.auto_cleanup as Record<string, unknown>).allow_unverified_cascade, true);
+  assert.deepEqual(final.managed_session_ids, ['bound', 'stale', 'new-managed']);
+  assert.deepEqual(final.nested, { untouched: true });
+  assert.deepEqual(readdirSync(resolve(configPath, '..')), ['commander-bridge.json']);
+});
+
 test('config: exports a native Schemastery schema including optional defaultSessionId', () => {
   assert.equal(Reflect.get(Config, Symbol.for('schemastery')), true);
   const valid = Config['~standard'].validate({ defaultSessionId: 'session-one', port: 17890 });
@@ -197,15 +322,16 @@ test('config: exports a native Schemastery schema including optional defaultSess
   assert.ok('issues' in invalid && Array.isArray(invalid.issues) && invalid.issues.length > 0);
 });
 
-test('config: auto cleanup policy defaults are enabled with keep=3, age=7 days, interval=60 minutes', (t) => {
+test('config: auto cleanup policy defaults are enabled with keep=3, age=0 days, interval=60 minutes, verified cascade only', (t) => {
   const configPath = tempConfigPath(t);
   loadOrCreateConfig({ config: { configPath }, env: {} });
   const store = new FileAutoCleanupStore({ configPath });
   assert.deepEqual(DEFAULT_AUTO_CLEANUP_POLICY, {
     enabled: true,
     keep_per_workspace: 3,
-    max_age_days: 7,
+    max_age_days: 0,
     interval_minutes: 60,
+    allow_unverified_cascade: false,
   });
   assert.deepEqual(store.getPolicy(), DEFAULT_AUTO_CLEANUP_POLICY);
   assert.deepEqual(store.getManagedSessionIds(), []);
@@ -231,6 +357,7 @@ test('config: auto cleanup reads partial stored policies and rejects every inval
     keep_per_workspace: 5,
     max_age_days: 0,
     interval_minutes: 5,
+    allow_unverified_cascade: false,
   });
 
   const before = readFileSync(configPath, 'utf8');
@@ -335,8 +462,9 @@ test('config: cleanup storage preserves unknown fields across policy and managed
   assert.deepEqual(store.getPolicy(), {
     enabled: false,
     keep_per_workspace: 2,
-    max_age_days: 7,
+    max_age_days: 0,
     interval_minutes: 60,
+    allow_unverified_cascade: false,
   });
   assert.deepEqual(store.getManagedSessionIds(), ['existing']);
 
@@ -398,7 +526,10 @@ test('config: legacy file without default_model reads null and writes preserve e
     default_workspace: 'C:\\work\\legacy',
     default_session_id: 'legacy-session',
   });
-  assert.deepEqual(new FileAutoCleanupStore({ configPath }).getPolicy(), legacy.auto_cleanup);
+  assert.deepEqual(new FileAutoCleanupStore({ configPath }).getPolicy(), {
+    ...legacy.auto_cleanup,
+    allow_unverified_cascade: false,
+  });
   assert.deepEqual(new FileAutoCleanupStore({ configPath }).getManagedSessionIds(), legacy.managed_session_ids);
 
   assert.equal(store.update(null), null);

@@ -53,10 +53,18 @@ function session(
 class MemoryAutoCleanupStore implements AutoCleanupStore {
   policy: BridgeAutoCleanupPolicy;
   readonly managed = new Set<string>();
+  readonly archived = new Set<string>();
 
-  constructor(options: { policy?: Partial<BridgeAutoCleanupPolicy>; managed?: readonly string[] } = {}) {
+  constructor(
+    options: {
+      policy?: Partial<BridgeAutoCleanupPolicy>;
+      managed?: readonly string[];
+      archived?: readonly string[];
+    } = {},
+  ) {
     this.policy = { ...DEFAULT_AUTO_CLEANUP_POLICY, ...options.policy };
     for (const id of options.managed ?? []) this.managed.add(id);
+    for (const id of options.archived ?? []) this.archived.add(id.trim());
   }
 
   getPolicy(): BridgeAutoCleanupPolicy {
@@ -78,6 +86,23 @@ class MemoryAutoCleanupStore implements AutoCleanupStore {
 
   untrackManagedSessions(sessionIds: readonly string[]): void {
     for (const id of sessionIds) this.managed.delete(id);
+  }
+
+  getArchivedSessionIds(): readonly string[] {
+    return [...this.archived];
+  }
+
+  archiveSessions(sessionIds: readonly string[]): readonly string[] {
+    for (const id of sessionIds) {
+      const trimmed = id.trim();
+      if (trimmed !== '') this.archived.add(trimmed);
+    }
+    return [...this.archived];
+  }
+
+  unarchiveSession(sessionId: string): readonly string[] {
+    this.archived.delete(sessionId.trim());
+    return [...this.archived];
   }
 }
 
@@ -111,6 +136,7 @@ interface Harness {
 interface HarnessOptions {
   readonly sessions?: readonly SessionListItem[];
   readonly managed?: readonly string[];
+  readonly archived?: readonly string[];
   readonly policy?: Partial<BridgeAutoCleanupPolicy>;
   readonly boundSessionId?: string | null;
   readonly deleteError?: (sessionId: string) => Error | undefined;
@@ -127,6 +153,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const store = new MemoryAutoCleanupStore({
     ...(options.policy === undefined ? {} : { policy: options.policy }),
     managed: options.managed ?? [],
+    ...(options.archived === undefined ? {} : { archived: options.archived }),
   });
   const binding = new MemoryBindingStore();
   binding.defaultSessionId = options.boundSessionId ?? null;
@@ -326,7 +353,7 @@ test('cleanup: disabled policy skips automatic sweeps but manual ignoreEnabled r
   assert.equal(manual.deleted_session_ids.length, 1);
 });
 
-test('cleanup: SESSION_DELETE_UNSUPPORTED aborts the sweep immediately with one warning', async () => {
+test('cleanup: SESSION_DELETE_UNSUPPORTED soft-archives compliant candidates and continues with one warning', async () => {
   const h = harness({
     sessions: [
       session('newest', NOW - 8 * DAY),
@@ -341,13 +368,24 @@ test('cleanup: SESSION_DELETE_UNSUPPORTED aborts the sweep immediately with one 
 
   const result = await h.service.runCleanup({ reason: 'test' });
   assert.equal(result.unsupported, true);
-  assert.deepEqual(h.deleteCalls, ['a']);
-  assert.deepEqual(result.deleted_session_ids, []);
+  assert.deepEqual(h.deleteCalls, ['a', 'b']);
+  assert.deepEqual(result.deleted_session_ids, ['b']);
+  assert.deepEqual(result.archived_session_ids, ['a']);
+  assert.equal(result.archived_count, 1);
+  assert.deepEqual([...h.store.archived], ['a']);
   assert.equal(
-    h.warnings.filter((warning) => warning.includes('does not support session deletion')).length,
+    h.warnings.filter((warning) => warning.includes('falling back to soft archive')).length,
     1,
   );
-  assert.deepEqual([...h.store.managed].sort(), ['a', 'b', 'newest']);
+  assert.deepEqual([...h.store.managed].sort(), ['a', 'newest']);
+
+  // Already archived sessions are not re-cleaned or re-counted as active retention.
+  h.deleteCalls.length = 0;
+  const again = await h.service.runCleanup({ reason: 'test' });
+  assert.deepEqual(again.candidates, []);
+  assert.deepEqual(again.archived_session_ids, []);
+  assert.equal(again.archived_count, 0);
+  assert.deepEqual(h.deleteCalls, []);
 });
 
 test('cleanup: SESSION_NOT_FOUND removes the managed id, SESSION_BUSY and SESSION_BOUND are kept', async () => {
@@ -878,6 +916,7 @@ function realHarness(
     readonly policy?: Partial<BridgeAutoCleanupPolicy>;
     readonly deleteScopes?: ReadonlyArray<readonly [string, readonly string[]]>;
     readonly boundSessionId?: string | null;
+    readonly archived?: readonly string[];
   },
 ): {
   fake: FakeDshController;
@@ -905,6 +944,7 @@ function realHarness(
   const store = new MemoryAutoCleanupStore({
     ...(options.policy === undefined ? {} : { policy: options.policy }),
     managed: options.managed,
+    ...(options.archived === undefined ? {} : { archived: options.archived }),
   });
   const binding = new MemoryBindingStore();
   binding.defaultSessionId = options.boundSessionId ?? null;
@@ -917,7 +957,7 @@ function realHarness(
   return { fake, workspaces, adapter, store, binding, service };
 }
 
-test('cleanup: refuses a real cascade deletion when the host cannot report the delete scope', async (t) => {
+test('cleanup: soft-archives instead of a real cascade deletion when the host cannot report the delete scope', async (t) => {
   const h = realHarness(t, {
     sessions: [{ id: 'parent', updatedAt: NOW - 10 * DAY }],
     managed: ['parent'],
@@ -933,10 +973,14 @@ test('cleanup: refuses a real cascade deletion when the host cannot report the d
   });
   assert.deepEqual(result.deleted_session_ids, []);
   assert.deepEqual(result.errors, []);
-  assert.ok(
+  assert.deepEqual(result.archived_session_ids, ['parent']);
+  assert.equal(result.archived_count, 1);
+  assert.deepEqual([...h.store.archived], ['parent']);
+  assert.equal(
     result.skipped.some(
       (item) => item.session_id === 'parent' && item.reason === 'cascade_scope_unverified',
     ),
+    false,
   );
   assert.equal(h.fake.sessions.has('parent'), true);
   assert.deepEqual([...h.store.managed], ['parent']);
@@ -1236,4 +1280,162 @@ test("cleanup: re-checks every cascade member's updated_at, workspace and runnin
       assert.deepEqual([...h.store.managed].sort(), ['a', 'b']);
     });
   }
+});
+
+test('cleanup: dry_run never archives even when native deletion is unsupported or cascade scope is unverified', async (t) => {
+  const unsupported = harness({
+    sessions: [session('newest', NOW - 8 * DAY), session('a', NOW - 9 * DAY)],
+    managed: ['newest', 'a'],
+    policy: { keep_per_workspace: 1, max_age_days: 7 },
+    deleteError: (sessionId) => new SessionDeleteUnsupportedError(sessionId),
+  });
+  const preview = await unsupported.service.runCleanup({ dryRun: true, reason: 'preview' });
+  assert.equal(preview.dry_run, true);
+  assert.deepEqual(preview.candidates.map((candidate) => candidate.session_id), ['a']);
+  assert.deepEqual(preview.archived_session_ids, []);
+  assert.equal(preview.archived_count, 0);
+  assert.deepEqual(unsupported.deleteCalls, []);
+  assert.deepEqual([...unsupported.store.archived], []);
+
+  const unverified = realHarness(t, {
+    sessions: [{ id: 'parent', updatedAt: NOW - 10 * DAY }],
+    managed: ['parent'],
+    policy: { keep_per_workspace: 0, max_age_days: 7 },
+  });
+  Object.defineProperty(unverified.workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+  const unverifiedPreview = await unverified.service.runCleanup({
+    dryRun: true,
+    reason: 'preview',
+    ignoreEnabled: true,
+  });
+  assert.deepEqual(unverifiedPreview.candidates.map((candidate) => candidate.session_id), ['parent']);
+  assert.deepEqual(unverifiedPreview.archived_session_ids, []);
+  assert.equal(unverifiedPreview.archived_count, 0);
+  assert.deepEqual([...unverified.store.archived], []);
+  assert.equal(unverified.fake.sessions.has('parent'), true);
+});
+
+test('cleanup: soft archive never touches running, bound, protected or unmanaged sessions under unsupported deletion', async () => {
+  const h = harness({
+    sessions: [
+      session('newest', NOW - 8 * DAY),
+      session('running', NOW - 9 * DAY, { status: 'running' }),
+      session('bound', NOW - 10 * DAY),
+      session('protected', NOW - 11 * DAY),
+      session('unmanaged', NOW - 12 * DAY),
+      session('stale', NOW - 13 * DAY),
+    ],
+    managed: ['newest', 'running', 'bound', 'protected', 'stale'],
+    boundSessionId: 'bound',
+    policy: { keep_per_workspace: 1, max_age_days: 7 },
+    deleteError: (sessionId) => new SessionDeleteUnsupportedError(sessionId),
+  });
+  const result = await h.service.runCleanup({
+    reason: 'test',
+    excludeSessionIds: ['protected'],
+  });
+  assert.equal(result.unsupported, true);
+  assert.deepEqual(result.archived_session_ids, ['stale']);
+  assert.equal(result.archived_count, 1);
+  assert.deepEqual([...h.store.archived], ['stale']);
+  assert.deepEqual(
+    result.skipped.map((item) => [item.session_id, item.reason]),
+    [
+      ['running', 'busy'],
+      ['bound', 'bound'],
+      ['protected', 'protected_new_session'],
+    ],
+  );
+  assert.equal(h.deleteCalls.includes('unmanaged'), false);
+  assert.equal(h.deleteCalls.includes('running'), false);
+  assert.equal(h.deleteCalls.includes('bound'), false);
+  assert.equal(h.deleteCalls.includes('protected'), false);
+  for (const id of ['running', 'bound', 'protected', 'unmanaged', 'newest']) {
+    assert.equal(h.store.archived.has(id), false, id);
+  }
+});
+
+test('cleanup: a candidate that becomes busy or bound before fallback is skipped instead of archived', async (t) => {
+  const busy = realHarness(t, {
+    sessions: [{ id: 'parent', updatedAt: NOW - 10 * DAY }],
+    managed: ['parent'],
+    policy: { keep_per_workspace: 0, max_age_days: 7 },
+  });
+  const originalList = busy.adapter.listCleanupMetadata.bind(busy.adapter);
+  let listCalls = 0;
+  busy.adapter.listCleanupMetadata = async () => {
+    listCalls += 1;
+    if (listCalls === 2) busy.fake.session('parent').running = true;
+    return originalList();
+  };
+  Object.defineProperty(busy.workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+  const busyResult = await busy.service.runCleanup({ reason: 'test' });
+  assert.deepEqual(busyResult.archived_session_ids, []);
+  assert.equal(busyResult.archived_count, 0);
+  assert.ok(busyResult.skipped.some((item) => item.session_id === 'parent' && item.reason === 'busy'));
+  assert.deepEqual([...busy.store.archived], []);
+
+  const bound = realHarness(t, {
+    sessions: [{ id: 'parent', updatedAt: NOW - 10 * DAY }],
+    managed: ['parent'],
+    policy: { keep_per_workspace: 0, max_age_days: 7 },
+  });
+  const boundOriginalList = bound.adapter.listCleanupMetadata.bind(bound.adapter);
+  let boundListCalls = 0;
+  bound.adapter.listCleanupMetadata = async () => {
+    boundListCalls += 1;
+    if (boundListCalls === 2) bound.binding.defaultSessionId = 'parent';
+    return boundOriginalList();
+  };
+  Object.defineProperty(bound.workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+  const boundResult = await bound.service.runCleanup({ reason: 'test' });
+  assert.deepEqual(boundResult.archived_session_ids, []);
+  assert.equal(boundResult.archived_count, 0);
+  assert.ok(boundResult.skipped.some((item) => item.session_id === 'parent' && item.reason === 'bound'));
+  assert.deepEqual([...bound.store.archived], []);
+});
+
+test('cleanup: allow_unverified_cascade=true attempts deletion, while archived ids do not consume active retention', async (t) => {
+  const h = realHarness(t, {
+    sessions: [{ id: 'parent', updatedAt: NOW - 10 * DAY }],
+    managed: ['parent'],
+    policy: { keep_per_workspace: 0, max_age_days: 7, allow_unverified_cascade: true },
+  });
+  Object.defineProperty(h.workspaces, 'getDeleteScope', { value: undefined, configurable: true });
+  const result = await h.service.runCleanup({ reason: 'test' });
+  assert.deepEqual(result.deleted_session_ids, ['parent']);
+  assert.deepEqual(result.archived_session_ids, []);
+  assert.equal(h.fake.sessions.has('parent'), false);
+
+  const archived = harness({
+    sessions: [
+      session('archived-newest', NOW - 8 * DAY),
+      session('keep-1', NOW - 9 * DAY),
+      session('keep-2', NOW - 10 * DAY),
+      session('keep-3', NOW - 11 * DAY),
+      session('stale', NOW - 12 * DAY),
+    ],
+    managed: ['archived-newest', 'keep-1', 'keep-2', 'keep-3', 'stale'],
+    archived: ['archived-newest'],
+    policy: { keep_per_workspace: 3, max_age_days: 0 },
+  });
+  const plan = await archived.service.runCleanup({ dryRun: true, reason: 'preview' });
+  assert.deepEqual(plan.candidates.map((candidate) => candidate.session_id), ['stale']);
+  assert.deepEqual(plan.archived_session_ids, []);
+});
+
+test('cleanup: default policy cleans over-retention managed sessions without waiting for age', async () => {
+  const h = harness({
+    sessions: [
+      session('one', NOW - HOUR),
+      session('two', NOW - 2 * HOUR),
+      session('three', NOW - 3 * HOUR),
+      session('four', NOW - 4 * HOUR),
+    ],
+    managed: ['one', 'two', 'three', 'four'],
+  });
+  const result = await h.service.runCleanup({ reason: 'test' });
+  assert.deepEqual(result.policy, DEFAULT_AUTO_CLEANUP_POLICY);
+  assert.deepEqual(result.candidates.map((candidate) => candidate.session_id), ['four']);
+  assert.deepEqual(result.deleted_session_ids, ['four']);
 });

@@ -116,6 +116,7 @@ async function startServer(
     bindingStore,
     defaultModelStore,
     maxBodyBytes: options.maxBodyBytes,
+    ...(cleanupStore === undefined ? {} : { cleanupStore }),
     ...(cleanupService === undefined ? {} : { cleanupService }),
   });
   const { port } = await server.start();
@@ -935,7 +936,7 @@ test('server: GET/PUT /sessions/cleanup/policy read, validate, and persist the p
   assert.equal(initial.status, 200);
   assert.deepEqual(initial.body, {
     ok: true,
-    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 7, interval_minutes: 60 },
+    policy: { enabled: true, keep_per_workspace: 3, max_age_days: 0, interval_minutes: 60, allow_unverified_cascade: false },
   });
   assert.equal(initial.raw.includes(TOKEN), false);
 
@@ -945,7 +946,7 @@ test('server: GET/PUT /sessions/cleanup/policy read, validate, and persist the p
   assert.equal(updated.status, 200);
   assert.deepEqual(updated.body, {
     ok: true,
-    policy: { enabled: false, keep_per_workspace: 5, max_age_days: 14, interval_minutes: 30 },
+    policy: { enabled: false, keep_per_workspace: 5, max_age_days: 14, interval_minutes: 30, allow_unverified_cascade: false },
   });
   assert.deepEqual(cleanupStore.getPolicy(), updated.body.policy);
   assert.deepEqual((await api(port, 'GET', '/sessions/cleanup/policy')).body, updated.body);
@@ -954,7 +955,7 @@ test('server: GET/PUT /sessions/cleanup/policy read, validate, and persist the p
   assert.equal(partial.status, 200);
   assert.deepEqual(partial.body, {
     ok: true,
-    policy: { enabled: false, keep_per_workspace: 0, max_age_days: 14, interval_minutes: 30 },
+    policy: { enabled: false, keep_per_workspace: 0, max_age_days: 14, interval_minutes: 30, allow_unverified_cascade: false },
   });
 
   for (const body of [
@@ -975,6 +976,7 @@ test('server: GET/PUT /sessions/cleanup/policy read, validate, and persist the p
     keep_per_workspace: 0,
     max_age_days: 14,
     interval_minutes: 30,
+    allow_unverified_cascade: false,
   });
 
   for (const body of ['[]', 'null', '"text"']) {
@@ -1332,4 +1334,121 @@ test('server: POST /sessions applies default_model unless the caller passes an e
   assert.equal(plain.body.reasoning_effort, null);
   // Only the five successful default/explicit selections above reached DSH; rejected or cleared requests never did.
   assert.equal(fake.selectModelRequests.length, 5);
+});
+
+test('server: GET /sessions hides archived sessions by default and include_archived=true marks them', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('active', { title: 'Active', cwd: 'C:/work/one', updatedAt: 200 });
+  fake.addSession('archived', { title: 'Archived', cwd: 'C:/work/one', updatedAt: 100 });
+  fake.addSession('other', { title: 'Other', cwd: 'C:/work/two', updatedAt: 300 });
+  const { port, cleanupStore } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore);
+  cleanupStore.archiveSessions([' archived ']);
+
+  const hidden = await api(port, 'GET', '/sessions');
+  assert.equal(hidden.status, 200);
+  assert.deepEqual((hidden.body.sessions as { id: string }[]).map((item) => item.id), ['active', 'other']);
+  assert.equal((hidden.body.sessions as { archived?: boolean }[]).some((item) => 'archived' in item), false);
+  assert.equal(hidden.raw.includes(TOKEN), false);
+
+  const filtered = await api(port, 'GET', '/sessions?workspace=C:/work/one');
+  assert.deepEqual((filtered.body.sessions as { id: string }[]).map((item) => item.id), ['active']);
+
+  const all = await api(port, 'GET', '/sessions?include_archived=true');
+  assert.equal(all.status, 200);
+  const allSessions = all.body.sessions as { id: string; archived: boolean }[];
+  assert.deepEqual(allSessions.map((item) => [item.id, item.archived]), [
+    ['active', false],
+    ['archived', true],
+    ['other', false],
+  ]);
+  const allFiltered = await api(port, 'GET', '/sessions?include_archived=true&workspace=C:/work/one');
+  assert.deepEqual(
+    (allFiltered.body.sessions as { id: string; archived: boolean }[]).map((item) => [item.id, item.archived]),
+    [
+      ['active', false],
+      ['archived', true],
+    ],
+  );
+  const explicitFalse = await api(port, 'GET', '/sessions?include_archived=false');
+  assert.deepEqual((explicitFalse.body.sessions as { id: string }[]).map((item) => item.id), ['active', 'other']);
+  for (const value of ['yes', '1', '']) {
+    const bad = await api(port, 'GET', `/sessions?include_archived=${value}`);
+    assert.equal(bad.status, 400, value);
+    assert.equal(bad.body.error, 'INVALID_REQUEST', value);
+  }
+
+  // Workspaces aggregate only the visible (non-archived) sessions.
+  const workspaces = await api(port, 'GET', '/workspaces');
+  const one = (workspaces.body.workspaces as { path: string; session_count: number }[]).find(
+    (item) => item.path === 'C:\\work\\one',
+  );
+  assert.equal(one?.session_count, 1);
+});
+
+test('server: POST /sessions/:id/unarchive restores idempotently and enforces loopback, Origin and Bearer auth', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('active', { cwd: 'C:/work/one', updatedAt: 200 });
+  fake.addSession('archived', { cwd: 'C:/work/one', updatedAt: 100 });
+  const { port, cleanupStore } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore);
+  cleanupStore.archiveSessions(['archived']);
+
+  const missing = await api(port, 'POST', '/sessions/archived/unarchive', { token: null });
+  assert.equal(missing.status, 401);
+  assert.equal(missing.body.error, 'UNAUTHORIZED');
+  const wrong = await api(port, 'POST', '/sessions/archived/unarchive', { token: 'd'.repeat(64) });
+  assert.equal(wrong.status, 401);
+  const evilOrigin = await api(port, 'POST', '/sessions/archived/unarchive', {
+    headers: { Origin: 'http://evil.example' },
+  });
+  assert.equal(evilOrigin.status, 403);
+  const evilHost = await api(port, 'POST', '/sessions/archived/unarchive', {
+    headers: { Host: `evil.example:${port}` },
+  });
+  assert.equal(evilHost.status, 403);
+  assert.deepEqual(cleanupStore.getArchivedSessionIds(), ['archived']);
+  assert.equal((await api(port, 'GET', '/sessions/archived/unarchive')).status, 405);
+  assert.equal((await api(port, 'GET', '/sessions/archived/unarchive')).headers.allow, 'POST');
+
+  const restored = await api(port, 'POST', '/sessions/archived/unarchive');
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.body, {
+    ok: true,
+    session_id: 'archived',
+    archived: false,
+    archived_session_ids: [],
+  });
+  assert.equal(restored.raw.includes(TOKEN), false);
+  assert.deepEqual(cleanupStore.getArchivedSessionIds(), []);
+  const listed = await api(port, 'GET', '/sessions');
+  assert.deepEqual((listed.body.sessions as { id: string }[]).map((item) => item.id), ['active', 'archived']);
+
+  // Repeating the restore (or restoring an unknown id) is idempotent.
+  const again = await api(port, 'POST', '/sessions/archived/unarchive');
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.body.archived_session_ids, []);
+  const unknown = await api(port, 'POST', '/sessions/never-archived/unarchive');
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(unknown.body.archived_session_ids, []);
+});
+
+test('server: PUT /sessions/cleanup/policy validates allow_unverified_cascade and preserves it', async (t) => {
+  const fake = new FakeDshController();
+  const { port, cleanupStore } = await startServer(t, fake, { withCleanup: true });
+  assert.ok(cleanupStore);
+  const bad = await api(port, 'PUT', '/sessions/cleanup/policy', { body: { allow_unverified_cascade: 'true' } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error, 'INVALID_REQUEST');
+  assert.equal(cleanupStore.getPolicy().allow_unverified_cascade, false);
+
+  const enabled = await api(port, 'PUT', '/sessions/cleanup/policy', {
+    body: { allow_unverified_cascade: true },
+  });
+  assert.equal(enabled.status, 200);
+  assert.equal((enabled.body.policy as { allow_unverified_cascade: boolean }).allow_unverified_cascade, true);
+  const partial = await api(port, 'PUT', '/sessions/cleanup/policy', { body: { keep_per_workspace: 2 } });
+  assert.equal((partial.body.policy as { allow_unverified_cascade: boolean }).allow_unverified_cascade, true);
+  assert.equal((partial.body.policy as { max_age_days: number }).max_age_days, 0);
+  assert.equal((partial.body.policy as { keep_per_workspace: number }).keep_per_workspace, 2);
 });

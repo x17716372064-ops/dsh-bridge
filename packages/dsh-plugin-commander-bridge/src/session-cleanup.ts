@@ -47,6 +47,9 @@ export interface BridgeCleanupResult {
   readonly policy: BridgeAutoCleanupPolicy;
   readonly candidates: readonly BridgeCleanupCandidate[];
   readonly deleted_session_ids: readonly string[];
+  /** Ids soft-archived during this run because native deletion was unavailable. */
+  readonly archived_session_ids: readonly string[];
+  readonly archived_count: number;
   readonly skipped: readonly BridgeCleanupSkippedItem[];
   readonly errors: readonly BridgeCleanupErrorItem[];
   readonly unsupported: boolean;
@@ -163,6 +166,16 @@ export class BridgeSessionCleanupService {
 
   getLastResult(): BridgeCleanupResult | null {
     return this.lastResult;
+  }
+
+  /** Soft-archived session ids, read from the shared persistent store. */
+  getArchivedSessionIds(): readonly string[] {
+    return this.cleanupStore.getArchivedSessionIds();
+  }
+
+  /** Remove an id from the soft archive (idempotent). */
+  unarchiveSession(sessionId: string): readonly string[] {
+    return this.cleanupStore.unarchiveSession(sessionId);
   }
 
   /**
@@ -306,6 +319,7 @@ export class BridgeSessionCleanupService {
   private planCandidates(input: {
     readonly sessions: readonly CleanupSessionMetadata[];
     readonly managedIds: readonly string[];
+    readonly archivedSessionIds: readonly string[];
     readonly policy: BridgeAutoCleanupPolicy;
     readonly boundSessionId: string | null;
     readonly now: number;
@@ -313,11 +327,14 @@ export class BridgeSessionCleanupService {
     readonly excludeSessionIds: ReadonlySet<string>;
   }): { candidates: BridgeCleanupCandidate[]; skipped: BridgeCleanupSkippedItem[] } {
     const managedSet = new Set(input.managedIds);
+    const archivedSet = new Set(input.archivedSessionIds);
     const groups = new Map<string, CleanupSessionMetadata[]>();
     const skipped: BridgeCleanupSkippedItem[] = [];
 
     for (const session of input.sessions) {
       if (!managedSet.has(session.id)) continue;
+      // Archived sessions are hidden from active retention and never re-cleaned.
+      if (archivedSet.has(session.id)) continue;
       if (input.workspace !== undefined && !sameWorkspace(session.workspace, input.workspace)) {
         continue;
       }
@@ -397,6 +414,7 @@ export class BridgeSessionCleanupService {
     context: CleanupGuardContext,
     latestPolicy: BridgeAutoCleanupPolicy,
     latestManagedIds: readonly string[],
+    latestArchivedIds: readonly string[],
     boundSessionId: string | null,
     now: number,
   ): string | undefined {
@@ -408,6 +426,7 @@ export class BridgeSessionCleanupService {
       return 'changed_since_scan';
     }
     if (!latestManagedIds.includes(scopeSessionId)) return 'not_managed';
+    if (latestArchivedIds.includes(scopeSessionId)) return 'archived';
     if (fresh.workspace.trim() === '') return 'missing_workspace';
     if (!Number.isFinite(fresh.updated_at)) return 'invalid_timestamp';
     if (context.workspace !== undefined && !sameWorkspace(fresh.workspace, context.workspace)) {
@@ -440,11 +459,13 @@ export class BridgeSessionCleanupService {
     this.assertRunActive(context.generation, context.ignoreEnabled);
     const latestPolicy = this.cleanupStore.getPolicy();
     const latestManagedIds = this.cleanupStore.getManagedSessionIds();
+    const latestArchivedIds = this.cleanupStore.getArchivedSessionIds();
     const boundSessionId = this.bindingStore.get().default_session_id;
     const now = this.now();
     const latestPlan = this.planCandidates({
       sessions: freshSessions,
       managedIds: latestManagedIds,
+      archivedSessionIds: latestArchivedIds,
       policy: latestPolicy,
       boundSessionId,
       now,
@@ -459,6 +480,7 @@ export class BridgeSessionCleanupService {
         context,
         latestPolicy,
         latestManagedIds,
+        latestArchivedIds,
         boundSessionId,
         now,
       );
@@ -481,6 +503,8 @@ export class BridgeSessionCleanupService {
         policy,
         candidates: [],
         deleted_session_ids: [],
+        archived_session_ids: [],
+        archived_count: 0,
         skipped: [],
         errors: [],
         unsupported: false,
@@ -498,6 +522,8 @@ export class BridgeSessionCleanupService {
         policy,
         candidates: [],
         deleted_session_ids: [],
+        archived_session_ids: [],
+        archived_count: 0,
         skipped: [],
         errors: [],
         unsupported: false,
@@ -516,6 +542,8 @@ export class BridgeSessionCleanupService {
         policy,
         candidates: [],
         deleted_session_ids: [],
+        archived_session_ids: [],
+        archived_count: 0,
         skipped: [],
         errors: [],
         unsupported: false,
@@ -527,6 +555,7 @@ export class BridgeSessionCleanupService {
 
     const sessions = await this.adapter.listCleanupMetadata();
     const boundSessionId = this.bindingStore.get().default_session_id;
+    const archivedIdsAtScan = this.cleanupStore.getArchivedSessionIds();
 
     // On full sweeps, drop stale managed ids that no longer exist in DSH.
     if (options.workspace === undefined && !dryRun) {
@@ -543,6 +572,7 @@ export class BridgeSessionCleanupService {
     const plan = this.planCandidates({
       sessions,
       managedIds: this.cleanupStore.getManagedSessionIds(),
+      archivedSessionIds: archivedIdsAtScan,
       policy,
       boundSessionId,
       now: scanNow,
@@ -560,6 +590,7 @@ export class BridgeSessionCleanupService {
         : candidates.filter((candidate) => confirmedSet.has(candidate.session_id));
 
     const deletedIds: string[] = [];
+    const archivedIds: string[] = [];
     const errors: BridgeCleanupErrorItem[] = [];
     const untrackedIds: string[] = [];
     let unsupported = false;
@@ -574,6 +605,51 @@ export class BridgeSessionCleanupService {
     };
 
     if (!dryRun) {
+      let unsupportedLogged = false;
+      /**
+       * Soft-archive fallback for a candidate whose native deletion could not
+       * run safely. Re-validates against fresh metadata so a session that
+       * became running, bound, protected, unmanaged or retained is never
+       * archived. Synchronous persistence follows the final await with no
+       * interleaving await, closing the bind/run race window.
+       */
+      const archiveFallback = async (sessionId: string, reason: string): Promise<boolean> => {
+        try {
+          await this.assertScopeStillDeletable([sessionId], guardContext);
+        } catch (error: unknown) {
+          if (error instanceof CleanupAbortedError) {
+            skipped.push({ session_id: sessionId, reason: error.reason });
+            return false;
+          }
+          if (error instanceof CleanupScopeMemberIneligibleError) {
+            if (error.reason === 'not_found') untrackedIds.push(error.scopeSessionId);
+            skipped.push({ session_id: sessionId, reason: error.reason });
+            return true;
+          }
+          const message = describeError(error);
+          errors.push({ session_id: sessionId, error: message });
+          this.logger?.warn?.(`dsh-bridge: cleanup failed to re-validate ${sessionId} for soft archive: ${message}`);
+          return true;
+        }
+        try {
+          const archived = this.cleanupStore.archiveSessions([sessionId]);
+          if (!archived.includes(sessionId)) {
+            const message = 'archived_session_ids did not retain the candidate';
+            errors.push({ session_id: sessionId, error: message });
+            this.logger?.warn?.(`dsh-bridge: cleanup could not soft-archive ${sessionId}: ${message}`);
+            return true;
+          }
+          if (!archivedIds.includes(sessionId)) archivedIds.push(sessionId);
+          this.logger?.warn?.(
+            `dsh-bridge: auto-cleanup soft-archived ${sessionId} (${reason}) instead of deleting it`,
+          );
+        } catch (error: unknown) {
+          const message = describeError(error);
+          errors.push({ session_id: sessionId, error: message });
+          this.logger?.warn?.(`dsh-bridge: cleanup failed to soft-archive ${sessionId}: ${message}`);
+        }
+        return true;
+      };
       for (const candidate of targets) {
         if (this.disposed) break;
         const sessionId = candidate.session_id;
@@ -587,7 +663,7 @@ export class BridgeSessionCleanupService {
                   : [scopeSessionId];
               await this.assertScopeStillDeletable(checkedIds, guardContext);
             },
-            { requireVerifiedScope: true },
+            { requireVerifiedScope: this.cleanupStore.getPolicy().allow_unverified_cascade !== true },
           );
           for (const removedId of outcome.deleted_session_ids) {
             if (!deletedIds.includes(removedId)) deletedIds.push(removedId);
@@ -610,11 +686,15 @@ export class BridgeSessionCleanupService {
             continue;
           }
           if (error instanceof SessionDeleteScopeUnverifiedError) {
+            if (this.cleanupStore.getPolicy().allow_unverified_cascade !== true) {
+              if (!(await archiveFallback(sessionId, 'cascade_scope_unverified'))) break;
+              continue;
+            }
             skipped.push({ session_id: sessionId, reason: 'cascade_scope_unverified' });
             this.logger?.warn?.(
               `dsh-bridge: auto-cleanup skipped ${sessionId} because the host cannot verify its cascade scope`,
             );
-            break;
+            continue;
           }
           if (error instanceof SessionDeleteScopeMismatchError) {
             for (const removedId of error.deletedSessionIds) {
@@ -635,10 +715,14 @@ export class BridgeSessionCleanupService {
           }
           if (error instanceof SessionDeleteUnsupportedError) {
             unsupported = true;
-            this.logger?.warn?.(
-              `dsh-bridge: auto-cleanup aborted because this DSH runtime does not support session deletion`,
-            );
-            break;
+            if (!unsupportedLogged) {
+              unsupportedLogged = true;
+              this.logger?.warn?.(
+                `dsh-bridge: auto-cleanup falling back to soft archive because this DSH runtime does not support session deletion`,
+              );
+            }
+            if (!(await archiveFallback(sessionId, 'SESSION_DELETE_UNSUPPORTED'))) break;
+            continue;
           }
           if (error instanceof SessionNotFoundError) {
             if (error.sessionId === sessionId) {
@@ -676,6 +760,8 @@ export class BridgeSessionCleanupService {
       policy,
       candidates,
       deleted_session_ids: deletedIds,
+      archived_session_ids: archivedIds,
+      archived_count: archivedIds.length,
       skipped,
       errors,
       unsupported,

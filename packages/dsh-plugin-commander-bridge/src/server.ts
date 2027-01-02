@@ -31,7 +31,13 @@ import {
   type BridgeSessionAdapter,
 } from './session-adapter.js';
 import { NEW_SESSION_PROTECTION_MS, type BridgeSessionCleanupService } from './session-cleanup.js';
-import type { BindingStore, BridgeDefaultModel, BridgeDefaultModelPatch, DefaultModelStore } from './config.js';
+import type {
+  AutoCleanupStore,
+  BindingStore,
+  BridgeDefaultModel,
+  BridgeDefaultModelPatch,
+  DefaultModelStore,
+} from './config.js';
 import { BRIDGE_VERSION } from './version.js';
 import { aggregateWorkspaces, filterSessionsByWorkspace } from './workspace.js';
 
@@ -49,6 +55,8 @@ export interface BridgeServerOptions {
   readonly defaultModelStore?: DefaultModelStore;
   /** Optional only for isolated transport tests; the plugin always wires it. */
   readonly cleanupService?: BridgeSessionCleanupService;
+  /** Optional only for isolated transport tests; the plugin always wires it. */
+  readonly cleanupStore?: Pick<AutoCleanupStore, 'getArchivedSessionIds' | 'unarchiveSession'>;
   readonly logger?: BridgeLogger;
   readonly version?: string;
   readonly maxBodyBytes?: number;
@@ -153,6 +161,9 @@ export class BridgeServer {
   private readonly bindingStore: BindingStore;
   private readonly defaultModelStore: DefaultModelStore | undefined;
   private readonly cleanupService: BridgeSessionCleanupService | undefined;
+  private readonly cleanupStore:
+    | Pick<AutoCleanupStore, 'getArchivedSessionIds' | 'unarchiveSession'>
+    | undefined;
   private readonly requestedPort: number;
   private readonly waitControllers = new Set<AbortController>();
   private server: Server | undefined;
@@ -172,6 +183,7 @@ export class BridgeServer {
     this.bindingStore = options.bindingStore;
     this.defaultModelStore = options.defaultModelStore;
     this.cleanupService = options.cleanupService;
+    this.cleanupStore = options.cleanupStore;
     this.logger = options.logger;
     this.version = options.version ?? BRIDGE_VERSION;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
@@ -269,6 +281,13 @@ export class BridgeServer {
   /** Current persisted default model; a missing store behaves like an unset default. */
   private currentDefaultModel(): BridgeDefaultModel | null {
     return this.defaultModelStore?.get() ?? null;
+  }
+
+  /** Archive storage, falling back to the cleanup service for isolated transports. */
+  private archiveStore():
+    | Pick<AutoCleanupStore, 'getArchivedSessionIds' | 'unarchiveSession'>
+    | undefined {
+    return this.cleanupStore ?? this.cleanupService;
   }
 
   /**
@@ -369,15 +388,21 @@ export class BridgeServer {
       if (pathname === '/sessions') {
         if (method === 'GET') {
           const workspace = url.searchParams.get('workspace');
-          const sessions = await this.adapter.listSessions();
-          if (workspace === null) {
-            this.sendJson(response, 200, { ok: true, sessions });
-            return;
+          const rawIncludeArchived = url.searchParams.get('include_archived');
+          if (rawIncludeArchived !== null && rawIncludeArchived !== 'true' && rawIncludeArchived !== 'false') {
+            throw new HttpError(400, 'INVALID_REQUEST', '"include_archived" must be "true" or "false"');
           }
-          if (workspace.trim() === '') {
+          const includeArchived = rawIncludeArchived === 'true';
+          if (workspace !== null && workspace.trim() === '') {
             throw new HttpError(400, 'INVALID_REQUEST', '"workspace" must be a non-empty string');
           }
-          this.sendJson(response, 200, { ok: true, sessions: filterSessionsByWorkspace(sessions, workspace) });
+          const archived = new Set(this.archiveStore()?.getArchivedSessionIds() ?? []);
+          const allSessions = await this.adapter.listSessions();
+          const visible = includeArchived
+            ? allSessions.map((session) => ({ ...session, archived: archived.has(session.id) }))
+            : allSessions.filter((session) => !archived.has(session.id));
+          const sessions = workspace === null ? visible : filterSessionsByWorkspace(visible, workspace);
+          this.sendJson(response, 200, { ok: true, sessions });
           return;
         }
         if (method === 'POST') {
@@ -398,9 +423,12 @@ export class BridgeServer {
           this.methodNotAllowed(response, 'GET');
           return;
         }
+        const archived = new Set(this.archiveStore()?.getArchivedSessionIds() ?? []);
         this.sendJson(response, 200, {
           ok: true,
-          workspaces: aggregateWorkspaces(await this.adapter.listSessions()),
+          workspaces: aggregateWorkspaces(
+            (await this.adapter.listSessions()).filter((session) => !archived.has(session.id)),
+          ),
         });
         return;
       }
@@ -504,6 +532,28 @@ export class BridgeServer {
         });
         this.cleanupService?.untrackSessions(result.deleted_session_ids);
         this.sendJson(response, 200, result);
+        return;
+      }
+
+      const unarchiveMatch = /^\/sessions\/([^/]+)\/unarchive$/.exec(pathname);
+      if (unarchiveMatch !== null) {
+        if (method !== 'POST') {
+          this.methodNotAllowed(response, 'POST');
+          return;
+        }
+        const sessionId = decodeSessionId(unarchiveMatch[1]);
+        const store = this.archiveStore();
+        if (store === undefined) {
+          this.sendJson(response, 503, { ok: false, error: 'CLEANUP_UNAVAILABLE' });
+          return;
+        }
+        const archived_session_ids = [...store.unarchiveSession(sessionId)];
+        this.sendJson(response, 200, {
+          ok: true,
+          session_id: sessionId,
+          archived: false,
+          archived_session_ids,
+        });
         return;
       }
 
