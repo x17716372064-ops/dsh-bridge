@@ -4,14 +4,19 @@ import {
   type BindingStore,
   type BridgeAutoCleanupPolicy,
   type BridgeBinding,
+  type BridgeDefaultModel,
+  type DefaultModelStore,
 } from './config.js';
 import { InvalidRequestError } from './errors.js';
 import {
   parseCleanupPolicyPatch,
   parseCleanupRequestBody,
   parseCreateSessionBody,
+  parseDefaultModelPatch,
   parseDeleteSessionBody,
   parseSetSessionModelBody,
+  resolveDefaultModelAgainstCatalog,
+  resolveSessionSelection,
 } from './input-validation.js';
 import type { BridgeModelInfo } from './model-adapter.js';
 import type {
@@ -41,6 +46,8 @@ export interface BridgeControlRuntime {
     'listModels' | 'listSessions' | 'findSession' | 'createSession' | 'setSessionModel' | 'deleteSession'
   >;
   readonly bindingStore: BindingStore;
+  /** Optional only for isolated control tests; when absent default_model is always null. */
+  readonly defaultModelStore?: DefaultModelStore;
   /** Optional only for isolated control tests; the plugin always wires it. */
   readonly cleanupService?: BridgeSessionCleanupService;
   readonly port: number;
@@ -60,6 +67,7 @@ export interface BridgeUiState {
   readonly ok: true;
   readonly status: BridgeUiStatus;
   readonly binding: BridgeBinding;
+  readonly default_model: BridgeDefaultModel | null;
   readonly workspaces: readonly WorkspaceSummary[];
   readonly sessions: readonly SessionListItem[];
   readonly models: readonly BridgeModelInfo[];
@@ -92,6 +100,7 @@ export class BridgeControl {
         error: this.runtime.status.error,
       },
       binding,
+      default_model: this.runtime.defaultModelStore?.get() ?? null,
       workspaces: aggregateWorkspaces(sessions),
       sessions,
       models,
@@ -112,10 +121,27 @@ export class BridgeControl {
     return binding;
   }
 
+  /**
+   * Validate and persist the global default model through the same parser and
+   * live catalog check as `PUT /default-model`. Returns the stored value, or
+   * null after clearing. Invalid input never changes the persisted setting.
+   */
+  async setDefaultModel(value: unknown): Promise<BridgeDefaultModel | null> {
+    const store = this.runtime.defaultModelStore;
+    if (store === undefined) {
+      throw new InvalidRequestError('Default model storage is not configured for this bridge');
+    }
+    const patch = parseDefaultModelPatch(value);
+    if (patch === null) return store.update(null);
+    const models = await this.runtime.adapter.listModels();
+    return store.update(resolveDefaultModelAgainstCatalog(patch, models));
+  }
+
   async createSession(value: unknown): Promise<BridgeCreateSessionResult> {
     const input = parseCreateSessionBody(value);
     if (input.title === undefined) throw new InvalidRequestError('"title" is required when creating a named session');
-    const created = await this.runtime.adapter.createSession(input.workspace, input.title, input.selection);
+    const selection = resolveSessionSelection(input, this.runtime.defaultModelStore?.get() ?? null);
+    const created = await this.runtime.adapter.createSession(input.workspace, input.title, selection);
     this.runtime.cleanupService?.trackSession(created.session_id, NEW_SESSION_PROTECTION_MS);
     this.runtime.cleanupService?.scheduleCleanup('ui-create', created.workspace, [created.session_id]);
     return created;

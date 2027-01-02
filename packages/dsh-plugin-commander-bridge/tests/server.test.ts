@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { BridgeServer } from '../src/server.js';
 import { BridgeSessionAdapter } from '../src/session-adapter.js';
 import { BridgeModelAdapter } from '../src/model-adapter.js';
-import { FileAutoCleanupStore, FileBindingStore } from '../src/config.js';
+import { FileAutoCleanupStore, FileBindingStore, FileDefaultModelStore } from '../src/config.js';
 import { BridgeSessionCleanupService } from '../src/session-cleanup.js';
 import { FakeDshController } from './fake-controller.js';
 import { FakeWorkspaceRegistry } from './fake-workspace-registry.js';
@@ -82,6 +82,7 @@ interface StartedServer {
   readonly fake: FakeDshController;
   readonly workspaces: FakeWorkspaceRegistry;
   readonly bindingStore: FileBindingStore;
+  readonly defaultModelStore: FileDefaultModelStore;
   readonly configPath: string;
   readonly cleanupStore: FileAutoCleanupStore | undefined;
   readonly cleanupService: BridgeSessionCleanupService | undefined;
@@ -102,6 +103,7 @@ async function startServer(
     'utf8',
   );
   const bindingStore = new FileBindingStore({ configPath });
+  const defaultModelStore = new FileDefaultModelStore({ configPath });
   const cleanupStore = options.withCleanup === true ? new FileAutoCleanupStore({ configPath }) : undefined;
   const cleanupService =
     cleanupStore === undefined
@@ -112,6 +114,7 @@ async function startServer(
     token: options.token ?? TOKEN,
     adapter,
     bindingStore,
+    defaultModelStore,
     maxBodyBytes: options.maxBodyBytes,
     ...(cleanupService === undefined ? {} : { cleanupService }),
   });
@@ -123,7 +126,7 @@ async function startServer(
     fake.dispose();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { adapter, server, port, fake, workspaces, bindingStore, configPath, cleanupStore, cleanupService };
+  return { adapter, server, port, fake, workspaces, bindingStore, defaultModelStore, configPath, cleanupStore, cleanupService };
 }
 
 test('server: every endpoint requires a Bearer token and never echoes it', async (t) => {
@@ -347,6 +350,7 @@ test('server: GET/PUT /binding persists the manual default and validates the tar
     ok: true,
     default_workspace: null,
     default_session_id: null,
+    default_model: null,
   });
 
   const bound = await api(port, 'PUT', '/binding', { body: { session_id: 's1' } });
@@ -365,7 +369,7 @@ test('server: GET/PUT /binding persists the manual default and validates the tar
   });
 
   const reread = await api(port, 'GET', '/binding');
-  assert.deepEqual(reread.body, bound.body);
+  assert.deepEqual(reread.body, { ...bound.body, default_model: null });
   const restartedStore = new FileBindingStore({ configPath });
   assert.deepEqual(restartedStore.get(), {
     default_workspace: 'C:\\work\\one',
@@ -1141,4 +1145,191 @@ test('server: DELETE /sessions/:id untracks a managed session only after success
   assert.equal(refused.status, 409);
   assert.equal(refused.body.error, 'SESSION_BOUND');
   assert.deepEqual(cleanupStore.getManagedSessionIds(), ['bound']);
+});
+
+test('server: PUT /default-model validates against the live catalog, persists, and clears with null', async (t) => {
+  const fake = new FakeDshController();
+  fake.addSession('bound', { cwd: 'C:/work/one' });
+  const { port, configPath } = await startServer(t, fake);
+  // A second provider exposes the same model id, making it ambiguous without a provider.
+  const baseGroups = fake.modelCatalog.groups;
+  fake.modelCatalog = {
+    ...fake.modelCatalog,
+    groups: [...baseGroups, { id: 'mirror', name: 'Mirror', models: [{ id: 'model-a', name: 'Alpha mirror' }] }],
+  };
+
+  const adaptive = await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main' } },
+  });
+  assert.equal(adaptive.status, 200);
+  assert.deepEqual(adaptive.body, {
+    ok: true,
+    default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive', reasoning_effort: null },
+  });
+  assert.deepEqual((await api(port, 'GET', '/binding')).body.default_model, adaptive.body.default_model);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')).default_model, adaptive.body.default_model);
+
+  // Fixed mode accepts a catalog effort and rejects one the chosen model does not offer.
+  const fixed = await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'fixed', reasoning_effort: 'low' } },
+  });
+  assert.equal(fixed.status, 200);
+  assert.deepEqual(fixed.body.default_model, {
+    model: 'model-a',
+    provider: 'main',
+    reasoning_mode: 'fixed',
+    reasoning_effort: 'low',
+  });
+  const persisted = readFileSync(configPath, 'utf8');
+  const badEffort = await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'fixed', reasoning_effort: 'max' } },
+  });
+  assert.equal(badEffort.status, 400);
+  assert.equal(badEffort.body.error, 'REASONING_EFFORT_NOT_SUPPORTED');
+  // Adaptive mode must not carry an effort.
+  const adaptiveEffort = await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive', reasoning_effort: 'low' } },
+  });
+  assert.equal(adaptiveEffort.status, 400);
+  assert.equal(adaptiveEffort.body.error, 'INVALID_REQUEST');
+  // Unknown model and ambiguous duplicate id are rejected without touching the file.
+  for (const [body, status, error] of [
+    [{ default_model: { model: 'invented' } }, 404, 'MODEL_NOT_FOUND'],
+    [{ default_model: { model: 'model-a' } }, 400, 'MODEL_AMBIGUOUS'],
+    [{ default_model: { model: 'model-a', provider: 'ghost' } }, 404, 'MODEL_NOT_FOUND'],
+    [{ default_model: { model: '' } }, 400, 'INVALID_REQUEST'],
+    [{ default_model: { model: 42 } }, 400, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'model-a', reasoning_mode: 'turbo' } }, 400, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'model-a', reasoning_mode: 7 } }, 400, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'model-a', provider: 7 } }, 400, 'INVALID_REQUEST'],
+    [{ default_model: 'model-a' }, 400, 'INVALID_REQUEST'],
+    [{}, 400, 'INVALID_REQUEST'],
+  ] as const) {
+    const response = await api(port, 'PUT', '/default-model', { body });
+    assert.equal(response.status, status, JSON.stringify(body));
+    assert.equal(response.body.error, error, JSON.stringify(body));
+    assert.equal(readFileSync(configPath, 'utf8'), persisted, JSON.stringify(body));
+  }
+  // A unique id still requires no provider; removing the duplicate makes it unambiguous.
+  fake.modelCatalog = { ...fake.modelCatalog, groups: [...baseGroups] };
+  const unique = await api(port, 'PUT', '/default-model', { body: { default_model: { model: 'model-a' } } });
+  assert.equal(unique.status, 200);
+  assert.equal((unique.body.default_model as { provider: string }).provider, 'main');
+
+  // Auth, Origin and loopback rules still apply to the new route.
+  const unauth = await api(port, 'PUT', '/default-model', { token: null, body: { default_model: null } });
+  assert.equal(unauth.status, 401);
+  const origin = await api(port, 'PUT', '/default-model', {
+    headers: { Origin: 'http://evil.example' },
+    body: { default_model: null },
+  });
+  assert.equal(origin.status, 403);
+  const kept = (await api(port, 'GET', '/binding')).body.default_model as { model: string };
+  assert.equal(kept.model, 'model-a');
+  const badMethod = await api(port, 'GET', '/default-model');
+  assert.equal(badMethod.status, 405);
+  assert.equal(badMethod.headers.allow, 'PUT');
+
+  const cleared = await api(port, 'PUT', '/default-model', { body: { default_model: null } });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body, { ok: true, default_model: null });
+  assert.equal((await api(port, 'GET', '/binding')).body.default_model, null);
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).default_model, null);
+});
+
+test('server: POST /sessions applies default_model unless the caller passes an explicit model', async (t) => {
+  const fake = new FakeDshController();
+  const { port } = await startServer(t, fake);
+
+  // No default configured: an effort without a model is still rejected and nothing is created.
+  const noDefault = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'No default', reasoning_effort: 'low' },
+  });
+  assert.equal(noDefault.status, 400);
+  assert.equal(noDefault.body.error, 'INVALID_REQUEST');
+  assert.equal(fake.createRequests.length, 0);
+
+  const adaptive = await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive' } },
+  });
+  assert.equal(adaptive.status, 200);
+
+  // Omitted model + caller effort: default model/provider applied with the caller's adaptive effort.
+  const withEffort = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Adaptive effort', reasoning_effort: 'low' },
+  });
+  assert.equal(withEffort.status, 200);
+  assert.equal(withEffort.body.model, 'model-a');
+  assert.equal(withEffort.body.model_provider, 'main');
+  assert.equal(withEffort.body.reasoning_effort, 'low');
+  assert.deepEqual(fake.selectModelRequests.at(-1), {
+    sessionId: 'created-1',
+    provider: 'main',
+    model: 'model-a',
+    reasoningEffort: 'low',
+  });
+
+  // Omitted model and omitted effort: the default model applies with no effort forced.
+  const withoutEffort = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Adaptive bare' },
+  });
+  assert.equal(withoutEffort.status, 200);
+  assert.equal(withoutEffort.body.model, 'model-a');
+  assert.equal(withoutEffort.body.model_provider, 'main');
+  assert.equal(withoutEffort.body.reasoning_effort, null);
+  assert.deepEqual(fake.selectModelRequests.at(-1), {
+    sessionId: 'created-2',
+    provider: 'main',
+    model: 'model-a',
+  });
+
+  // An explicit model always wins, including its own provider, and is not overridden by the default.
+  const explicit = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Explicit', model: 'model-c', provider: 'alt' },
+  });
+  assert.equal(explicit.status, 200);
+  assert.equal(explicit.body.model, 'model-c');
+  assert.equal(explicit.body.model_provider, 'alt');
+  assert.equal(explicit.body.reasoning_effort, null);
+  assert.deepEqual(fake.selectModelRequests.at(-1), {
+    sessionId: 'created-3',
+    provider: 'alt',
+    model: 'model-c',
+  });
+
+  // Fixed mode: caller effort overrides, omitted effort falls back to the configured one.
+  await api(port, 'PUT', '/default-model', {
+    body: { default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'fixed', reasoning_effort: 'high' } },
+  });
+  const fixedFallback = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Fixed fallback' },
+  });
+  assert.equal(fixedFallback.status, 200);
+  assert.equal(fixedFallback.body.model, 'model-a');
+  assert.equal(fixedFallback.body.reasoning_effort, 'high');
+  const fixedCaller = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Fixed caller', reasoning_effort: 'low' },
+  });
+  assert.equal(fixedCaller.status, 200);
+  assert.equal(fixedCaller.body.reasoning_effort, 'low');
+  // A caller effort the fixed model does not offer is still rejected by catalog resolution.
+  const fixedBad = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Fixed bad', reasoning_effort: 'max' },
+  });
+  assert.equal(fixedBad.status, 400);
+  assert.equal(fixedBad.body.error, 'REASONING_EFFORT_NOT_SUPPORTED');
+  // A provider without a model is never silently accepted with a default model present.
+  const providerOnly = await api(port, 'POST', '/sessions', {
+    body: { workspace: 'C:/work/m', title: 'Provider only', provider: 'alt' },
+  });
+  assert.equal(providerOnly.status, 400);
+  assert.equal(providerOnly.body.error, 'INVALID_REQUEST');
+
+  // Clearing restores the old no-default behavior.
+  await api(port, 'PUT', '/default-model', { body: { default_model: null } });
+  const plain = await api(port, 'POST', '/sessions', { body: { workspace: 'C:/work/m', title: 'Plain' } });
+  assert.equal(plain.status, 200);
+  assert.equal(plain.body.reasoning_effort, null);
+  // Only the five successful default/explicit selections above reached DSH; rejected or cleared requests never did.
+  assert.equal(fake.selectModelRequests.length, 5);
 });

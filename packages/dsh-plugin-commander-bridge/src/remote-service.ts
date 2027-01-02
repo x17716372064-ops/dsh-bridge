@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import type { RemoteErrorCode } from '@deepseek-ai/dsh-typert-protocol/types';
-import type { BridgeAutoCleanupPolicy, BridgeBinding } from './config.js';
+import type { BridgeAutoCleanupPolicy, BridgeBinding, BridgeDefaultModel } from './config.js';
 import { BridgeError } from './errors.js';
 import type {
   BridgeCreateSessionResult,
@@ -77,6 +77,11 @@ export class BridgeRemoteService extends TypertRemoteService {
   @Remote
   async updateBinding(value: unknown): Promise<BridgeBinding> {
     return await translate(() => this.control.updateBinding(value));
+  }
+
+  @Remote
+  async setDefaultModel(value: unknown): Promise<BridgeDefaultModel | null> {
+    return await translate(() => this.control.setDefaultModel(value));
   }
 
   @Remote

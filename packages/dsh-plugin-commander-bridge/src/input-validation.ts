@@ -1,6 +1,11 @@
-import type { BridgeAutoCleanupPolicy } from './config.js';
-import { InvalidRequestError } from './errors.js';
-import type { ModelSelectionInput } from './model-adapter.js';
+import type { BridgeAutoCleanupPolicy, BridgeDefaultModel, BridgeDefaultModelPatch } from './config.js';
+import {
+  InvalidRequestError,
+  ModelAmbiguousError,
+  ModelNotFoundError,
+  ReasoningEffortNotSupportedError,
+} from './errors.js';
+import type { BridgeModelInfo, ModelSelectionInput } from './model-adapter.js';
 
 /**
  * Request-independent validation shared by the loopback HTTP API and the native
@@ -11,6 +16,8 @@ export interface CreateSessionInput {
   readonly workspace: string;
   readonly title?: string;
   readonly selection?: ModelSelectionInput;
+  /** Caller-supplied effort without a model; only usable with a configured default model. */
+  readonly requestedReasoningEffort?: string;
 }
 
 export interface SetSessionModelInput {
@@ -78,16 +85,149 @@ export function parseRequiredModelSelection(value: unknown): ModelSelectionInput
   return selection;
 }
 
+/**
+ * Parse a `PUT /default-model` body or the equivalent UI/Remote argument.
+ * `{ default_model: null }` clears the setting; otherwise `default_model` must
+ * be an object carrying a non-empty `model`. In `adaptive` mode any supplied
+ * `reasoning_effort` must be null; `fixed` mode accepts an optional non-empty
+ * effort string.
+ */
+export function parseDefaultModelPatch(value: unknown): BridgeDefaultModelPatch {
+  if (!isRecord(value)) throw new InvalidRequestError('Request body must be a JSON object');
+  if (!('default_model' in value)) {
+    throw new InvalidRequestError('"default_model" is required (an object or null)');
+  }
+  const raw = value.default_model;
+  if (raw === null) return null;
+  if (!isRecord(raw)) {
+    throw new InvalidRequestError('"default_model" must be a JSON object or null');
+  }
+  const source = raw;
+  const model = source.model;
+  if (typeof model !== 'string' || model.trim() === '') {
+    throw new InvalidRequestError('"default_model.model" must be a non-empty string');
+  }
+  let provider: string | null = null;
+  if (source.provider !== undefined && source.provider !== null) {
+    if (typeof source.provider !== 'string' || source.provider.trim() === '') {
+      throw new InvalidRequestError('"default_model.provider" must be a non-empty string or null');
+    }
+    provider = source.provider;
+  }
+  const rawMode = source.reasoning_mode === undefined ? 'adaptive' : source.reasoning_mode;
+  if (rawMode !== 'adaptive' && rawMode !== 'fixed') {
+    throw new InvalidRequestError('"default_model.reasoning_mode" must be "adaptive" or "fixed"');
+  }
+  let reasoningEffort: string | null = null;
+  if (source.reasoning_effort !== undefined && source.reasoning_effort !== null) {
+    if (typeof source.reasoning_effort !== 'string' || source.reasoning_effort.trim() === '') {
+      throw new InvalidRequestError('"default_model.reasoning_effort" must be a non-empty string or null');
+    }
+    if (rawMode === 'adaptive') {
+      throw new InvalidRequestError('"default_model.reasoning_effort" must be null when reasoning_mode is "adaptive"');
+    }
+    reasoningEffort = source.reasoning_effort;
+  }
+  return { model, provider, reasoning_mode: rawMode, reasoning_effort: reasoningEffort };
+}
+
 export function parseCreateSessionBody(value: unknown): CreateSessionInput {
   if (!isRecord(value)) throw new InvalidRequestError('Request body must be a JSON object');
   const workspace = requireNonEmptyString(value, 'workspace');
-  const selection = parseOptionalModelSelection(value);
+  const hasModel = value.model !== undefined && value.model !== null;
+  const selection = hasModel ? parseOptionalModelSelection(value) : undefined;
   const title = value.title;
-  if (title === undefined) return { workspace, ...(selection === undefined ? {} : { selection }) };
-  if (typeof title !== 'string' || title.trim() === '') {
-    throw new InvalidRequestError('"title" must be a non-empty string when provided');
+  let requestedReasoningEffort: string | undefined;
+  if (selection === undefined) {
+    // Without an explicit model only a reasoning effort may ride along; it is
+    // resolved against the configured default model by the caller.
+    if (value.provider !== undefined && value.provider !== null) {
+      throw new InvalidRequestError('"model" is required when provider is provided');
+    }
+    const rawEffort = value.reasoning_effort;
+    if (rawEffort !== undefined && rawEffort !== null) {
+      if (typeof rawEffort !== 'string' || rawEffort.trim() === '') {
+        throw new InvalidRequestError('"reasoning_effort" must be a non-empty string when provided');
+      }
+      requestedReasoningEffort = rawEffort;
+    }
   }
-  return { workspace, title, ...(selection === undefined ? {} : { selection }) };
+  let resolvedTitle: string | undefined;
+  if (title !== undefined) {
+    if (typeof title !== 'string' || title.trim() === '') {
+      throw new InvalidRequestError('"title" must be a non-empty string when provided');
+    }
+    resolvedTitle = title;
+  }
+  return {
+    workspace,
+    ...(resolvedTitle === undefined ? {} : { title: resolvedTitle }),
+    ...(selection === undefined ? {} : { selection }),
+    ...(requestedReasoningEffort === undefined ? {} : { requestedReasoningEffort }),
+  };
+}
+
+/**
+ * Combine a caller's explicit session selection with the persisted default
+ * model. An explicit model always wins untouched. When the caller omitted the
+ * model, the default model's model/provider are applied; adaptive mode keeps
+ * only the caller's reasoning effort (none when omitted), fixed mode falls
+ * back to the configured effort when the caller did not pass one.
+ */
+export function resolveSessionSelection(
+  input: Pick<CreateSessionInput, 'selection' | 'requestedReasoningEffort'>,
+  defaultModel: BridgeDefaultModel | null,
+): ModelSelectionInput | undefined {
+  if (input.selection !== undefined) return input.selection;
+  const effort = input.requestedReasoningEffort;
+  if (defaultModel === null) {
+    // Without a default model there is nothing to attach a lone effort to.
+    if (effort !== undefined) {
+      throw new InvalidRequestError('"model" is required when provider or reasoning_effort is provided');
+    }
+    return undefined;
+  }
+  const effectiveEffort =
+    defaultModel.reasoning_mode === 'adaptive'
+      ? effort
+      : (effort ?? defaultModel.reasoning_effort ?? undefined);
+  return {
+    model: defaultModel.model,
+    ...(defaultModel.provider === null ? {} : { provider: defaultModel.provider }),
+    ...(effectiveEffort === undefined ? {} : { reasoning_effort: effectiveEffort }),
+  };
+}
+
+/**
+ * Validate a parsed default-model patch against the live DSH catalog. The
+ * provider disambiguates duplicate model ids: unlike a per-session choice,
+ * the persisted global default never falls back to the catalog default, so a
+ * model offered by several providers without an explicit provider is rejected
+ * as ambiguous. A fixed reasoning effort must be offered by the chosen model.
+ * Returns the canonical value to persist or throws a structured BridgeError
+ * without touching any storage.
+ */
+export function resolveDefaultModelAgainstCatalog(
+  patch: Exclude<BridgeDefaultModelPatch, null>,
+  models: readonly BridgeModelInfo[],
+): BridgeDefaultModel {
+  const candidates = models.filter(
+    (model) => model.id === patch.model && (patch.provider === null || model.provider === patch.provider),
+  );
+  if (candidates.length === 0) throw new ModelNotFoundError(patch.model);
+  if (candidates.length > 1) throw new ModelAmbiguousError(patch.model);
+  const selected = candidates[0];
+  if (selected === undefined) throw new ModelNotFoundError(patch.model);
+  const effort = patch.reasoning_mode === 'fixed' ? patch.reasoning_effort : null;
+  if (effort !== null && !selected.reasoning_efforts.some((choice) => choice.id === effort)) {
+    throw new ReasoningEffortNotSupportedError(selected.id, effort);
+  }
+  return {
+    model: selected.id,
+    provider: selected.provider,
+    reasoning_mode: patch.reasoning_mode,
+    reasoning_effort: effort,
+  };
 }
 
 export function parseSetSessionModelBody(value: unknown): SetSessionModelInput {

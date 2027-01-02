@@ -11,7 +11,10 @@ import {
   parseCleanupPolicyPatch,
   parseCleanupRequestBody,
   parseCreateSessionBody,
+  parseDefaultModelPatch,
   parseRequiredModelSelection,
+  resolveDefaultModelAgainstCatalog,
+  resolveSessionSelection,
   type CreateSessionInput,
 } from './input-validation.js';
 import type { ModelSelectionInput } from './model-adapter.js';
@@ -28,7 +31,7 @@ import {
   type BridgeSessionAdapter,
 } from './session-adapter.js';
 import { NEW_SESSION_PROTECTION_MS, type BridgeSessionCleanupService } from './session-cleanup.js';
-import type { BindingStore } from './config.js';
+import type { BindingStore, BridgeDefaultModel, BridgeDefaultModelPatch, DefaultModelStore } from './config.js';
 import { BRIDGE_VERSION } from './version.js';
 import { aggregateWorkspaces, filterSessionsByWorkspace } from './workspace.js';
 
@@ -42,6 +45,8 @@ export interface BridgeServerOptions {
   readonly token: string;
   readonly adapter: BridgeSessionAdapter;
   readonly bindingStore: BindingStore;
+  /** Optional only for isolated transport tests; when absent default_model is always null. */
+  readonly defaultModelStore?: DefaultModelStore;
   /** Optional only for isolated transport tests; the plugin always wires it. */
   readonly cleanupService?: BridgeSessionCleanupService;
   readonly logger?: BridgeLogger;
@@ -146,6 +151,7 @@ export class BridgeServer {
   private readonly version: string;
   private readonly maxBodyBytes: number;
   private readonly bindingStore: BindingStore;
+  private readonly defaultModelStore: DefaultModelStore | undefined;
   private readonly cleanupService: BridgeSessionCleanupService | undefined;
   private readonly requestedPort: number;
   private readonly waitControllers = new Set<AbortController>();
@@ -164,6 +170,7 @@ export class BridgeServer {
     this.token = options.token;
     this.adapter = options.adapter;
     this.bindingStore = options.bindingStore;
+    this.defaultModelStore = options.defaultModelStore;
     this.cleanupService = options.cleanupService;
     this.logger = options.logger;
     this.version = options.version ?? BRIDGE_VERSION;
@@ -257,6 +264,27 @@ export class BridgeServer {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.end(payload);
+  }
+
+  /** Current persisted default model; a missing store behaves like an unset default. */
+  private currentDefaultModel(): BridgeDefaultModel | null {
+    return this.defaultModelStore?.get() ?? null;
+  }
+
+  /**
+   * Validate a default-model patch against the live DSH catalog and persist it.
+   * `null` clears immediately. A non-null model must resolve unambiguously (a
+   * provider disambiguates duplicates) and a fixed effort must exist on it;
+   * only a validated value is written, so failures leave the file untouched.
+   */
+  private async saveDefaultModel(patch: BridgeDefaultModelPatch): Promise<BridgeDefaultModel | null> {
+    const store = this.defaultModelStore;
+    if (store === undefined) {
+      throw new HttpError(503, 'DEFAULT_MODEL_UNAVAILABLE', 'Default model storage is not configured for this bridge');
+    }
+    if (patch === null) return store.update(null);
+    const resolved = resolveDefaultModelAgainstCatalog(patch, await this.adapter.listModels());
+    return store.update(resolved);
   }
 
   private methodNotAllowed(response: ServerResponse, allowed: string): void {
@@ -354,7 +382,8 @@ export class BridgeServer {
         }
         if (method === 'POST') {
           const body = parseCreateSessionBody(await this.readJsonBody(request));
-          const result = await this.adapter.createSession(body.workspace, body.title, body.selection);
+          const selection = resolveSessionSelection(body, this.currentDefaultModel());
+          const result = await this.adapter.createSession(body.workspace, body.title, selection);
           this.cleanupService?.trackSession(result.session_id, NEW_SESSION_PROTECTION_MS);
           this.cleanupService?.scheduleCleanup('create', result.workspace, [result.session_id]);
           this.sendJson(response, 200, result);
@@ -378,7 +407,11 @@ export class BridgeServer {
 
       if (pathname === '/binding') {
         if (method === 'GET') {
-          this.sendJson(response, 200, { ok: true, ...this.bindingStore.get() });
+          this.sendJson(response, 200, {
+            ok: true,
+            ...this.bindingStore.get(),
+            default_model: this.currentDefaultModel(),
+          });
           return;
         }
         if (method === 'PUT') {
@@ -398,6 +431,17 @@ export class BridgeServer {
           return;
         }
         this.methodNotAllowed(response, 'GET, PUT');
+        return;
+      }
+
+      if (pathname === '/default-model') {
+        if (method !== 'PUT') {
+          this.methodNotAllowed(response, 'PUT');
+          return;
+        }
+        const patch = parseDefaultModelPatch(await this.readJsonBody(request));
+        const default_model = await this.saveDefaultModel(patch);
+        this.sendJson(response, 200, { ok: true, default_model });
         return;
       }
 

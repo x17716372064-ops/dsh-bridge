@@ -62,10 +62,34 @@ export const DEFAULT_AUTO_CLEANUP_POLICY: BridgeAutoCleanupPolicy = {
   interval_minutes: 60,
 };
 
+/** Reasoning mode of the persisted global default model. */
+export type DefaultModelReasoningMode = 'adaptive' | 'fixed';
+
+/**
+ * Optional global default model stored in commander-bridge.json.
+ * `adaptive` leaves the reasoning effort to the caller per task difficulty;
+ * `fixed` lets the bridge fall back to `reasoning_effort` when a caller omits it.
+ */
+export interface BridgeDefaultModel {
+  readonly model: string;
+  readonly provider: string | null;
+  readonly reasoning_mode: DefaultModelReasoningMode;
+  readonly reasoning_effort: string | null;
+}
+
+/** Patch accepted by the default-model store. `null` clears the setting. */
+export type BridgeDefaultModelPatch = BridgeDefaultModel | null;
+
 /** Storage abstraction used by the HTTP binding endpoints. */
 export interface BindingStore {
   get(): BridgeBinding;
   update(patch: Partial<BridgeBinding>): BridgeBinding;
+}
+
+/** Storage abstraction for the optional global default model. */
+export interface DefaultModelStore {
+  get(): BridgeDefaultModel | null;
+  update(patch: BridgeDefaultModelPatch): BridgeDefaultModel | null;
 }
 
 /** Storage abstraction for auto-cleanup policy and bridge-managed session ids. */
@@ -195,6 +219,55 @@ function readBindingFields(stored: Record<string, unknown>): StoredBindingFields
   };
 }
 
+function storedOptionalString(
+  stored: Record<string, unknown>,
+  key: string,
+  label: string,
+): string | null {
+  if (!(key in stored) || stored[key] === null || stored[key] === undefined) return null;
+  const raw = stored[key];
+  if (typeof raw !== 'string') {
+    throw new Error(`Stored config "${label}" must be a string or null`);
+  }
+  const trimmed = raw.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * Read the optional `default_model` object. A missing or null field is a
+ * legacy config with no default model and reads as null without rewriting.
+ * A stored adaptive entry carrying a non-empty reasoning effort is corrupt
+ * (adaptive leaves the effort to each caller) and is rejected, never silently
+ * normalized, so a later write cannot overwrite the file.
+ */
+function readDefaultModel(stored: Record<string, unknown> | undefined): BridgeDefaultModel | null {
+  if (stored === undefined || !('default_model' in stored)) return null;
+  const raw = stored.default_model;
+  if (raw === null || raw === undefined) return null;
+  if (!isRecord(raw)) {
+    throw new Error('Stored config "default_model" must be a JSON object or null');
+  }
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  if (model === '') {
+    throw new Error('Stored config "default_model.model" must be a non-empty string');
+  }
+  const mode = raw.reasoning_mode === undefined ? 'adaptive' : raw.reasoning_mode;
+  if (mode !== 'adaptive' && mode !== 'fixed') {
+    throw new Error('Stored config "default_model.reasoning_mode" must be "adaptive" or "fixed"');
+  }
+  const provider = storedOptionalString(raw, 'provider', 'default_model.provider');
+  const reasoningEffort = storedOptionalString(raw, 'reasoning_effort', 'default_model.reasoning_effort');
+  if (mode === 'adaptive' && reasoningEffort !== null) {
+    throw new Error('Stored config "default_model.reasoning_effort" must be null when reasoning_mode is "adaptive"');
+  }
+  return {
+    model,
+    provider,
+    reasoning_mode: mode,
+    reasoning_effort: reasoningEffort,
+  };
+}
+
 /**
  * Load ~/.dsh/commander-bridge.json, creating it (and a 256-bit random token)
  * when absent. Precedence for the port: Cordis config, DSH_BRIDGE_PORT, the
@@ -301,6 +374,40 @@ export class FileBindingStore implements BindingStore {
       ...existing,
       default_workspace: next.default_workspace,
       default_session_id: next.default_session_id,
+    };
+    writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
+    return next;
+  }
+}
+
+/**
+ * File-backed global default model. Reads the file on every call so external
+ * edits are visible, and writes by merging into the current JSON object so
+ * the token, bindings, cleanup policy, managed ids and unknown fields survive.
+ */
+export class FileDefaultModelStore implements DefaultModelStore {
+  private readonly configPath: string;
+
+  constructor(options: { readonly configPath: string }) {
+    this.configPath = resolve(options.configPath);
+  }
+
+  get(): BridgeDefaultModel | null {
+    return readDefaultModel(readExisting(this.configPath));
+  }
+
+  update(patch: BridgeDefaultModelPatch): BridgeDefaultModel | null {
+    const existing = readExisting(this.configPath);
+    if (existing === undefined) {
+      throw new Error(`Bridge config at ${this.configPath} is missing; refusing to update default_model`);
+    }
+    // Validate any stored value before overwriting so a corrupted file is
+    // reported instead of being silently replaced by a later write.
+    readDefaultModel(existing);
+    const next = patch === null ? null : readDefaultModel({ default_model: patch });
+    const stored: Record<string, unknown> = {
+      ...existing,
+      default_model: next,
     };
     writeConfigAtomically(this.configPath, `${JSON.stringify(stored, null, 2)}\n`);
     return next;

@@ -9,6 +9,7 @@ import {
   DEFAULT_PORT,
   FileAutoCleanupStore,
   FileBindingStore,
+  FileDefaultModelStore,
   defaultConfigPath,
   loadOrCreateConfig,
 } from '../src/config.js';
@@ -354,4 +355,88 @@ test('config: cleanup storage preserves unknown fields across policy and managed
   // Every persisted state is valid JSON and no atomic-write temporary remains.
   const files = readdirSync(resolve(configPath, '..'));
   assert.deepEqual(files, ['commander-bridge.json']);
+});
+
+test('config: legacy file without default_model reads null and writes preserve every other field', (t) => {
+  const configPath = tempConfigPath(t);
+  const legacy = {
+    host: '127.0.0.1',
+    port: DEFAULT_PORT,
+    token: 'f'.repeat(64),
+    default_workspace: 'C:\\work\\legacy',
+    default_session_id: 'legacy-session',
+    auto_cleanup: { enabled: false, keep_per_workspace: 5, max_age_days: 3, interval_minutes: 15 },
+    managed_session_ids: ['legacy-session', 'other'],
+    user_note: 'keep me',
+  };
+  writeFileSync(configPath, JSON.stringify(legacy), 'utf8');
+  const store = new FileDefaultModelStore({ configPath });
+  assert.equal(store.get(), null);
+
+  // Loading a legacy config must not inject default_model or rewrite unrelated fields.
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), legacy);
+
+  const saved = store.update({
+    model: 'model-a',
+    provider: 'main',
+    reasoning_mode: 'fixed',
+    reasoning_effort: 'high',
+  });
+  assert.deepEqual(saved, {
+    model: 'model-a',
+    provider: 'main',
+    reasoning_mode: 'fixed',
+    reasoning_effort: 'high',
+  });
+  assert.deepEqual(store.get(), saved);
+  const after = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.deepEqual({ ...after, default_model: undefined }, { ...legacy, default_model: undefined });
+  assert.deepEqual(after.default_model, saved);
+  assert.equal(after.token, legacy.token);
+  assert.deepEqual(new FileBindingStore({ configPath }).get(), {
+    default_workspace: 'C:\\work\\legacy',
+    default_session_id: 'legacy-session',
+  });
+  assert.deepEqual(new FileAutoCleanupStore({ configPath }).getPolicy(), legacy.auto_cleanup);
+  assert.deepEqual(new FileAutoCleanupStore({ configPath }).getManagedSessionIds(), legacy.managed_session_ids);
+
+  assert.equal(store.update(null), null);
+  assert.equal(store.get(), null);
+  const cleared = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(cleared.default_model, null);
+  assert.equal(cleared.default_workspace, legacy.default_workspace);
+  assert.equal(cleared.token, legacy.token);
+  assert.deepEqual(readdirSync(resolve(configPath, '..')), ['commander-bridge.json']);
+});
+
+test('config: FileDefaultModelStore rejects malformed stored default_model without rewriting the file', (t) => {
+  const configPath = tempConfigPath(t);
+  loadOrCreateConfig({ config: { configPath }, env: {} });
+  const store = new FileDefaultModelStore({ configPath });
+  for (const [value, pattern] of [
+    ['model-a', /default_model/],
+    [{}, /default_model\.model/],
+    [{ model: '   ' }, /default_model\.model/],
+    [{ model: 'model-a', reasoning_mode: 'turbo' }, /reasoning_mode/],
+    [{ model: 'model-a', provider: 7 }, /default_model\.provider/],
+    [{ model: 'model-a', reasoning_mode: 'fixed', reasoning_effort: 3 }, /reasoning_effort/],
+    // Adaptive mode leaves the effort to callers, so a stored non-empty effort is corrupt, not normalized.
+    [{ model: 'model-a', reasoning_mode: 'adaptive', reasoning_effort: 'high' }, /reasoning_effort.*adaptive/],
+    [{ model: 'model-a', reasoning_effort: 'high' }, /reasoning_effort.*adaptive/],
+  ] as const) {
+    const stored = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    stored.default_model = value;
+    const original = JSON.stringify(stored);
+    writeFileSync(configPath, original, 'utf8');
+    assert.throws(() => store.get(), pattern);
+    assert.throws(
+      () => store.update({ model: 'model-a', provider: null, reasoning_mode: 'adaptive', reasoning_effort: null }),
+      pattern,
+    );
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  }
+  const missing = new FileDefaultModelStore({ configPath: join(resolve(configPath, '..'), 'missing.json') });
+  assert.equal(missing.get(), null);
+  assert.throws(() => missing.update(null), /refusing to update/);
 });

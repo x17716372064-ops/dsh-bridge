@@ -3,6 +3,7 @@ import {
   Config,
   FileAutoCleanupStore,
   FileBindingStore,
+  FileDefaultModelStore,
   loadOrCreateConfig,
   type BridgePluginConfig,
 } from './config.js';
@@ -80,6 +81,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
     fallbackSessionId: settings.defaultSessionId,
   });
   const cleanupStore = new FileAutoCleanupStore({ configPath: settings.configPath });
+  const defaultModelStore = new FileDefaultModelStore({ configPath: settings.configPath });
   const cleanupService = new BridgeSessionCleanupService({
     adapter,
     bindingStore,
@@ -91,6 +93,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
     token: settings.token,
     adapter,
     bindingStore,
+    defaultModelStore,
     cleanupService,
     logger: ctx.logger,
   });
@@ -98,6 +101,7 @@ export function apply(ctx: BridgePluginContext, config: BridgePluginConfig = {})
   const control = new BridgeControl({
     adapter,
     bindingStore,
+    defaultModelStore,
     cleanupService,
     port: settings.port,
     version: BRIDGE_VERSION,

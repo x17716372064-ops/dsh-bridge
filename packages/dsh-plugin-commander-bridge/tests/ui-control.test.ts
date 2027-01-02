@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   FileAutoCleanupStore,
+  FileDefaultModelStore,
   type BindingStore,
   type BridgeBinding,
 } from '../src/config.js';
@@ -93,6 +94,7 @@ function setupCleanup(t: TestContext): {
   control: BridgeControl;
   cleanupService: BridgeSessionCleanupService;
   cleanupStore: FileAutoCleanupStore;
+  configPath: string;
   adapter: BridgeSessionAdapter;
 } {
   const fake = new FakeDshController();
@@ -131,7 +133,7 @@ function setupCleanup(t: TestContext): {
     fake.dispose();
     rmSync(directory, { recursive: true, force: true });
   });
-  return { fake, control, cleanupService, cleanupStore, adapter };
+  return { fake, control, cleanupService, cleanupStore, configPath, adapter };
 }
 
 test('ui control: getState exposes cleanup status and updateCleanupPolicy validates and persists', async (t) => {
@@ -298,4 +300,67 @@ test('ui control: cleanup falls back to defaults and rejects mutations when no s
     () => control.runCleanup({ dry_run: true }),
     (error: unknown) => error instanceof InvalidRequestError && error.code === 'INVALID_REQUEST',
   );
+});
+
+test('ui control: getState exposes default_model and setDefaultModel shares catalog validation', async (t) => {
+  const { fake, control, configPath } = setupCleanup(t);
+  const store = new FileDefaultModelStore({ configPath });
+  assert.equal(store.get(), null);
+  assert.equal((await control.getState()).default_model, null);
+
+  // The setup control has no store wired: setDefaultModel fails explicitly instead of silently ignoring.
+  await assert.rejects(
+    () => control.setDefaultModel({ default_model: { model: 'model-a' } }),
+    (error: unknown) => error instanceof InvalidRequestError && error.code === 'INVALID_REQUEST',
+  );
+
+  // Wire a real file-backed store and use the same fake catalog.
+  const wiredAdapter = new BridgeSessionAdapter(fake, new FakeWorkspaceRegistry(fake), new BridgeModelAdapter(fake));
+  const wired = new BridgeControl({
+    adapter: wiredAdapter,
+    bindingStore: { get: () => ({ default_workspace: null, default_session_id: null }), update: (patch) => patch as BridgeBinding },
+    defaultModelStore: store,
+    port: 17890,
+    version: '0.4.1',
+    status: { listening: true, error: null },
+  });
+  t.after(() => wiredAdapter.dispose());
+
+  // Invalid inputs never change the persisted value.
+  for (const [value, code] of [
+    [null, 'INVALID_REQUEST'],
+    [[], 'INVALID_REQUEST'],
+    [{}, 'INVALID_REQUEST'],
+    [{ default_model: { model: '' } }, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'model-a', reasoning_mode: 'turbo' } }, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'model-a', reasoning_mode: 'adaptive', reasoning_effort: 'low' } }, 'INVALID_REQUEST'],
+    [{ default_model: { model: 'invented' } }, 'MODEL_NOT_FOUND'],
+    [{ default_model: { model: 'model-a', reasoning_mode: 'fixed', reasoning_effort: 'max' } }, 'REASONING_EFFORT_NOT_SUPPORTED'],
+  ] as const) {
+    await assert.rejects(
+      () => wired.setDefaultModel(value),
+      (error: unknown) => error instanceof Error && (error as { code?: string }).code === code,
+      JSON.stringify(value),
+    );
+    assert.equal(store.get(), null, JSON.stringify(value));
+  }
+
+  const saved = await wired.setDefaultModel({
+    default_model: { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive' },
+  });
+  assert.deepEqual(saved, { model: 'model-a', provider: 'main', reasoning_mode: 'adaptive', reasoning_effort: null });
+  assert.deepEqual((await wired.getState()).default_model, saved);
+  assert.deepEqual(store.get(), saved);
+  assert.equal((await wired.getState()).binding.default_session_id, null);
+
+  // UI createSession without an explicit model also honors the default model.
+  const created = await wired.createSession({ workspace: 'C:/work/sample', title: 'UI default', reasoning_effort: 'low' });
+  assert.equal(created.model, 'model-a');
+  assert.equal(created.model_provider, 'main');
+  assert.equal(created.reasoning_effort, 'low');
+
+  const cleared = await wired.setDefaultModel({ default_model: null });
+  assert.equal(cleared, null);
+  assert.equal((await wired.getState()).default_model, null);
+  assert.equal(store.get(), null);
 });
