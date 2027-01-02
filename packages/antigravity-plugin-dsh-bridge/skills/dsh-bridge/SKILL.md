@@ -1,6 +1,6 @@
 ---
 name: dsh-bridge
-description: 跨项目协同内核：通过本地回环桥接选择/创建/绑定/安全清理 DeepSeek Harness 会话，按任务难度与所选模型自适应选择推理档位，发送任务单并使用后台等待；用于总指挥官与施工执行者之间的无人值守协同、DSH 施工 × Codex 独立红队审查的三权分立闭环、默认 FAIL 验收、四把手术刀审查、有限返修与下一棒推进。
+description: 跨项目协同内核：通过本地回环桥接选择/创建/绑定/安全清理 DeepSeek Harness 会话，按任务难度与所选模型自适应选择推理档位，发送任务单并使用后台等待；用于总指挥官与施工执行者之间的无人值守协同、DSH 施工 × Codex 独立红队审查的三权分立闭环、默认 FAIL 验收、四把手术刀审查、无固定上限返修与下一棒推进。
 ---
 
 # 跨项目协同内核（dsh-bridge）
@@ -163,8 +163,8 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 4. **发任务单**：确认 `status === "idle"`、且已在 `dsh_create_session` / `dsh_set_session_model` 中显式设好 `model`、`provider`、`reasoning_effort` 后 `dsh_send_task(wait=False)`，显式传 `session_id` 防串会话，记录 `turn_id`；任务单顶部须写明难度等级（T1/T2/T3）+ model + provider + reasoning_effort。
 5. **后台等待**：启动 `wait_cli.py`；期间不轮询、不重发。
 6. **判定**：退出码 0 且 `completed=true`、`status="idle"` 才进入审查；超时/人工输入/错误按上文处理。
-7. **红队审查**：见下一节；优先按 7.1 交独立 Codex 红队审查（DSH 施工 × Codex 独立审查），Codex 离线时回落总指挥官亲自审查。默认 FAIL；只有亲自重跑全量必需回归并核验证据后才可 PASS。**验收前目录卫生**：运行 `git status -sb` 确认无临时/备份残留，并调用插件自带的只读体检 `python "<PLUGIN_ROOT>/server/hygiene_check.py" --repo "<PROJECT_ROOT>"`（退出码 0 通过 / 1 有临时文件或疑似密钥 / 2 参数或路径错误；规范见 [`references/repo-hygiene.md`](references/repo-hygiene.md)）。
-8. **返修或推进**：不通过则用同一 DSH `session_id`、同一模型/档位发聚焦返修单（引用上一 `turn_id` 与失败证据），再启动后台等待；若问题来自 Codex 红队审查，DSH 返修完成后回原 Codex 审查会话复审。通过则记录 `turn_id`、摘要、审查结论、测试证据，推进下一棒并释放排队任务。
+7. **红队审查**：见下一节；优先按 7.1 交独立 Codex 红队审查（DSH 施工 × Codex 独立审查），Codex 离线时回落总指挥官亲自审查。默认 FAIL；只有亲自重跑全量必需回归并核验证据后才可 PASS。**验收前目录卫生**：运行 `git status -sb` 确认无临时/备份残留，并调用插件自带的只读体检 `python "<PLUGIN_ROOT>/server/hygiene_check.py" --repo "<PROJECT_ROOT>"`（退出码 0 通过 / 1 有临时文件或疑似密钥 / 2 参数或路径错误；规范见 [`references/repo-hygiene.md`](references/repo-hygiene.md)）。**验收前质量门禁**：调用插件自带的只读门禁 `python "<PLUGIN_ROOT>/server/quality_check.py" --repo "<PROJECT_ROOT>"`（只查当前 git 改动；退出码 0 通过 / 1 有静默吞错或 `--strict` 超阈值 / 2 参数或路径错误；非 strict 超阈值记 `warnings`，须按 ≤400 行/≤3 模块/≤500 行拆棒或记录理由）。
+8. **返修或推进**：不通过则用同一 DSH `session_id`、同一模型/档位发聚焦返修单（引用上一 `turn_id` 与失败证据），再启动后台等待；若问题来自 Codex 红队审查，DSH 返修完成后回原 Codex 审查会话复审。通过则记录 `turn_id`、摘要、审查结论、测试证据；上一棒未通过独立审查 `PASS` 且完成验收前严禁开下一棒（不跳棒），通过并验收后再推进下一棒并释放排队任务。
 
 ## 七、顶级审查：四把手术刀
 
@@ -176,11 +176,11 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 
 1. **新棒审查开新 Codex 命名会话**：先用 `codex_list_workspaces` 按真实项目归位（不臆造路径），再用 `codex_create_session(workspace, title, sandbox_mode="read-only", bind=true, ...)` 开独立审查会话；标题为可见可识别的 `<棒次/主题> 审查`，例如 `审查 M9-2 梦境与演进提案`。`sandbox_mode` 保持默认 `"read-only"`；不要为“方便验证”升级为可写权限。
 2. **实时按分层路由选型（R0–R3）**：调用 `codex_list_models` 读取 Codex 当前真实目录，按 `references/model-profiles.md` 第 0 节的 R0–R3 路由矩阵选择满足门槛的最低审查层：R0→轻审/快审层（`low`）；R1→轻审层（专用审查优先）或常规均衡层（`medium`）；R2→常规均衡层（`high`）；仅命中 4 条旗舰层硬门槛才许用 R3 旗舰重审层（`high` 起步，首次失败才升 `xhigh`）。禁止因列表首位或 `is_default: true` 默认选旗舰层；只使用目录返回的 `model`、`provider`、`reasoning_efforts`，缺层按相邻可用层回退，跨提供商同名时按用户偏好传 `provider`（未指定优先标准/低成本渠道），记录选型与回退理由。创建/切换 Codex 审查会话时必须在 `codex_create_session` / `codex_set_session_model` 中显式传 `model`、`provider`、`reasoning_effort`，严禁省略参数掉回目录 `is_default` 兜底；向用户汇报审查安排时明确附上：风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort。
-3. **独立送审与等待**：确认审查会话 `status === "idle"` 后，用 `codex_send_task(session_id=<review_id>, prompt=<任务边界 + DSH 自验证据 + 真实 diff/测试输出 + 审查要求>, wait=false)` 投递并记录 `turn_id`；用 `codex_wait_session` 或 `wait_cli.py --backend codex --session <review_id> --timeout 3600` 等待。审查要求 Codex 以默认 FAIL 立场给出 `文件:行`、可复现反例、P0/P1/P2 分级与最干净修法。
+3. **独立送审与等待**：确认审查会话 `status === "idle"` 后，用 `codex_send_task(session_id=<review_id>, prompt=<任务边界 + DSH 自验证据 + 真实 diff/测试输出 + 审查要求>, wait=false)` 投递并记录 `turn_id`；用 `codex_wait_session` 或 `wait_cli.py --backend codex --session <review_id> --timeout 3600` 等待。审查要求 Codex 以默认 FAIL 立场给出 `文件:行`、可复现反例、P0/P1/P2 分级与最干净修法，并逐条回答 [`references/task-and-code-quality.md`](references/task-and-code-quality.md) 的「Codex 审查 5 问必答」。
 4. **同棒复审留在原 Codex 会话**：Codex 发现问题时，总指挥官向原 DSH 施工会话发聚焦返修单；DSH 返修完成后，回**原 Codex 审查会话**用 `codex_send_task` 投递增量证据复审，不新建 Codex 会话。桥接会自动 `resume` 原会话以复用前缀缓存；复审保持同一 `model` / `provider` / `reasoning_effort`，只在轮次边界换档。
 5. **PASS、合入与安全清理**：只有 Codex 红队审查 PASS、总指挥官按 7.2 亲自复核真实证据、且人类确认合入 `main` 后，才推进下一棒并清理旧会话。该棒完整完成、审查 PASS 且完整落地后，即可将该棒 DSH 与对应 Codex 审查会话标记为预删除/可清理，每个工作区最多保留最近 3 条（见 2.3）；未完结、仍需返修/复审、运行中、默认绑定及保护期内会话不得清理。清理遵守 2.3：确认旧 DSH 与旧 Codex 会话均已完结并获人类确认“无用，删除后不可恢复”；DSH 单个会话用 `dsh_delete_session`，批量托管的陈旧会话先用 `dsh_cleanup_sessions(dry_run=True)` 预览、获人类确认后再以 `dry_run=false` 清理，Codex 用 `codex_delete_session`；当前默认绑定受 `SESSION_BOUND` 保护，先确认新的默认目标并取得人类明确指示，不为删除而擅自解绑。尚未合入、可能仍要复审或归属不确定的会话不删；新默认会话尚未建立时，旧会话可保留到下一棒创建并绑定新会话后再清理。
 6. **Codex 离线优雅回落**：若 Codex 侧返回 `CODEX_NOT_FOUND`（或 CLI 不可用 / 版本探测超时），记录不可用原因，不循环重试、不伪造 Codex 审查；由总指挥官亲自按 7.2 四把手术刀完成审查，并在审查结论中明确标注“Codex 离线，已回落总指挥官亲自审查”。`NO_BOUND_SESSION`、`SESSION_BUSY` 等可修复错误按错误语义先创建/绑定、等待或换显式 `session_id`，不要误判为离线。
-7. **双省 Token 轻量裁决**：代码/diff 审查一律优先交 Codex 只读沙箱完成，省总指挥官 Token；总指挥官不亲自拉取全量 diff、不逐行审源码，只看 `diff --stat`、测试退出码/计数与 Codex 裁决摘要。仅 Codex 离线、裁决矛盾、触发 2 次熔断或不可逆风险时，总指挥官才亲自读具体问题行并重跑必要验证。审查模型按 `references/model-profiles.md` 第 0 节的 R0–R3 路由选最低够用层，禁止因列表首位或 `is_default: true` 默认选旗舰层；同棒复审仍 `resume` 原审查会话吃缓存。
+7. **双省 Token 轻量裁决**：代码/diff 审查一律优先交 Codex 只读沙箱完成，省总指挥官 Token；总指挥官不亲自拉取全量 diff、不逐行审源码，只看 `diff --stat`、测试退出码/计数与 Codex 裁决摘要。仅 Codex 离线、裁决矛盾、返修无进展停机或不可逆风险时，总指挥官才亲自读具体问题行并重跑必要验证。审查模型按 `references/model-profiles.md` 第 0 节的 R0–R3 路由选最低够用层，禁止因列表首位或 `is_default: true` 默认选旗舰层；同棒复审仍 `resume` 原审查会话吃缓存。
 
 异构红队是独立证据来源，不替代总指挥官的裁决；Codex 审查 PASS 不等于验收 PASS，仍须亲自核对 diff、重跑测试并确认红线未破。
 
@@ -191,13 +191,13 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 3. **破 AI 测试剧场**：警惕自证式断言（把实现照抄成期望）、mock 掉真实不变量、只测 happy path、弱化/删除既有强断言、快照吞掉差异、测试根本没跑或只跑子集、“全绿”但无新增边界。禁止跨语言假替身自证（用另一语言的脚本模拟被测逻辑再声称等价），禁止永远成功/永远不抛错的理想化替身；必须包含故障注入、并发/交错窗口、异常返回结构与资源清理断言，失败路径测试必须有真实命令输出与新增边界。禁止通过改测试降低标准来让实现通过；完整清单见 [`references/task-and-code-quality.md`](references/task-and-code-quality.md)。
 4. **Ousterhout 复杂度三标尺 & 深模块**：审查变更放大、认知负荷、未知的未知（辅看依赖/晦涩/行数）；优先简单接口隐藏复杂实现（深模块）。反套壳：拒绝只转发、只改名、只加层的薄包装；反重复造轮子：优先使用已有能力/依赖/测试夹具，不复制粘贴再包装。复杂度上升而无明显收益，按设计债处理。
 
-### 7.3 分层裁决与熔断
+### 7.3 分层裁决与停止条件
 
 - **P0（立即阻断）**：数据丢失/不可逆误删、安全或凭据风险、伪造完成/伪造测试、绕过系统保护、让生产/仓库不可用。立刻停止推进并汇报人类；不得以“后续再修”通过。
 - **P1（阻断）**：正确性/契约/兼容性/竞态/边界/权限缺陷，缺失关键测试，显著破坏不变量，或引入真实回归。必须清零后才可 PASS。
 - **P2（记账偿债，不阻断）**：不改变当前正确性与安全边界的可维护性/命名/注释/测试组织/性能优化类问题。写入**债务账本**：`文件:行`、问题、影响、触发条件/到期点、建议修法与归属；本棒不扩范围，满足触发条件或有明确容量时另开任务偿还。不得把 P0/P1 降级成 P2 逃避阻断。
-- 同一问题自动返修最多 **2 次**；第 2 次返修仍不通过，停止循环并向人类报告任务 ID、返修次数、每次失败证据、当前阻塞点与建议下一步。人类明确提高/重置上限后才可继续。
-- 停止条件：预算耗尽仍超时、bridge 离线/鉴权失败、`SESSION_BUSY` 无法通过等待解决、目标身份不符、`input_required`、验收标准矛盾、或反复误解超过返修上限。
+- **返修不设固定次数上限**：持续返修直到通过独立审查 `PASS`，不得以已返修次数达到上限为由停止或放行。仅在无进展死循环、会话退化、桥接离线、需人工输入或不可逆风险时停下汇报，报告任务 ID、已返修次数、每次失败证据、当前阻塞点与建议下一步；阻塞解除后继续返修。
+- 停止条件：无进展死循环（同一失败证据/方案反复而交付无增量）、会话退化（按质量手册交接后仍无法可靠继续）、桥接离线/鉴权失败、需人工输入（`input_required`、目标身份不符、验收标准矛盾）、不可逆风险。单纯等待超时按上文等待语义核对状态，不当作返修次数到期。
 
 ## 八、Token 与敏感信息
 
@@ -216,6 +216,7 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 [允许修改路径] <路径/文件范围；严禁触碰范围另列>
 [探路坐标] <入口、源码 文件:行、相关测试、错误类型；仅给已核实坐标>
 [硬约束] <版本、依赖、安全、性能、兼容性、禁止事项；真实平台与资源约束>
+[复用检查与依赖边界] <已检索的可复用实现/依赖/测试夹具与入口；禁重复造轮子与薄包装套壳；无可用复用时的理由与禁止越界范围>
 [不变量与竞态窗口] <必须永远成立的输入/状态/输出/顺序约束；并发、重入、取消、超时、重试、事务窗口与违反后果>
 [宿主/外部边界与降级] <真实宿主/平台/运行时与版本；依赖与资源上限；不可用、超时、异常返回、部分失败时的降级、清理与可见行为>
 [必测反向用例（≥3 条）] <非法输入/拒绝路径、边界或竞态、外部失败/异常返回/资源清理等，各写明期望>
@@ -227,4 +228,4 @@ python "<PLUGIN_ROOT>/server/wait_cli.py" --backend codex --session "<codex_sess
 
 ## 十、向人类回复
 
-PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、施工四要素（难度等级（T1/T2/T3）+ model + provider + reasoning_effort）、审查四要素（风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort）、审查结论（含 Codex 红队通过或离线回落说明）、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、删除不可恢复的事实或需要人类做的决定；汇报中不得省略施工与审查的 model / provider / reasoning_effort。
+PASS 时汇报：项目与会话（`id` + 标题）、任务/棒次、`turn_id`、施工四要素（难度等级（T1/T2/T3）+ model + provider + reasoning_effort）、审查四要素（风险等级（R0/R1/R2/R3）+ model + provider + reasoning_effort）、审查结论（含 Codex 红队通过或离线回落说明）、亲自重跑的测试结果、P2 债务账本、是否进入下一棒。停止/返修/超时/删除时，明确说明原因、已返修次数、当前命中的停止条件（无进展死循环/会话退化/桥接离线/需人工输入/不可逆风险）、删除不可恢复的事实或需要人类做的决定；返修不设固定次数上限，不得以次数到期为由停止或放行。汇报中不得省略施工与审查的 model / provider / reasoning_effort。

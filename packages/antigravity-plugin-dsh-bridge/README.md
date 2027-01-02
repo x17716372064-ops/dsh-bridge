@@ -10,7 +10,7 @@ Antigravity 标准插件（manifest 名称 `dsh-bridge`）：通过本地 stdio 
 | `mcp_config.json` | 注册本地 stdio MCP Server，命令为 `python ${PLUGIN_ROOT}/server/mcp_server.py` |
 | `server/mcp_server.py` | 纯 Python 标准库 MCP Server（零第三方依赖，工具调用并发执行，stdout 写入加锁） |
 | `server/wait_cli.py` | 纯 Python 标准库后台等待 CLI：按 ≤120 秒分段循环等待，单段 `BRIDGE_TIMEOUT` 会在总预算内核对会话后自动续等，直到完成/人工输入/总预算耗尽，只输出脱敏 JSON 摘要 |
-| `skills/dsh-bridge/SKILL.md` | 协同工作流、红队审查与自动返修上限（2 次） |
+| `skills/dsh-bridge/SKILL.md` | 协同工作流、红队审查与无固定上限返修（安全停机条件见 7.3） |
 | `rules/dsh-bridge-commander.md` | 总指挥官常驻规则（YAML 含 `trigger: always_on`，≤60 行）：触发即读 SKILL、三权分立、≤400 行拆棒硬门禁、`idle` 才发/切/删、不伪造完成与 Token 红线 |
 | `skills/dsh-bridge/references/model-profiles.md` | 按需读取的九大厂商模型档案：逐型号推理档位、T1/T2/T3 任务选档、缓存防击穿与审查加成 |
 | `skills/dsh-bridge/references/task-and-code-quality.md` | 按需读取的任务与代码质量手册：拆棒决策表与三段拆法、发单前三项必填契约、反 AI 测试剧场清单、深模块标尺与长会话退化交接模板 |

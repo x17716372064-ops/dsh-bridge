@@ -12,13 +12,14 @@ import tempfile
 import unittest
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+ROOT_README_FILE = PLUGIN_ROOT.parent.parent / "README.md"
 RULE_FILE = PLUGIN_ROOT / "rules" / "dsh-bridge-commander.md"
 SKILL_FILE = PLUGIN_ROOT / "skills" / "dsh-bridge" / "SKILL.md"
 MODEL_PROFILES_FILE = PLUGIN_ROOT / "skills" / "dsh-bridge" / "references" / "model-profiles.md"
 MANIFEST_FILE = PLUGIN_ROOT / "plugin.json"
 REFERENCES_DIR = PLUGIN_ROOT / "skills" / "dsh-bridge" / "references"
 
-RULE_MAX_LINES = 60
+RULE_MAX_LINES = 32
 MANUAL_MAX_LINES = {"task-and-code-quality.md": 120, "repo-hygiene.md": 120}
 
 # Markdown inline link or HTML src/href that points to a local references/*.md file.
@@ -178,7 +179,7 @@ class TestCommanderRule(unittest.TestCase):
             "provider",
             "不伪造完成",
             "Token",
-            "2 次",
+            "不跳棒",
             "不变量与竞态窗口",
             "宿主/外部边界与降级",
             "必测反向用例（≥3 条）",
@@ -213,7 +214,7 @@ class TestCommanderRule(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text, f"常驻规则缺少双省 Token/分层路由要点: {needle}")
-        self.assertLessEqual(len(text.splitlines()), 25, "常驻规则应保持 ≤25 行")
+        self.assertLessEqual(len(text.splitlines()), 32, "常驻规则应保持 ≤32 行")
         self.assertLessEqual(len(text.splitlines()), RULE_MAX_LINES)
 
     def test_rule_covers_mcp_fallback_dispatch_four_elements_and_predelete(self) -> None:
@@ -237,6 +238,33 @@ class TestCommanderRule(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text, f"常驻规则缺少 MCP 兜底/派单四要素/预删除要点: {needle}")
         self.assertLessEqual(len(text.splitlines()), 32, "常驻规则应保持 ≤32 行")
+
+    def test_rule_covers_quality_gate_iron_laws_and_rework_without_cap(self) -> None:
+        text = _read_text(RULE_FILE)
+        for needle in (
+            "不跳棒",
+            "轻量裁决见第 14 条",
+            "上一棒未通过独立审查 `PASS` 且完成验收，严禁开下一棒",
+            "低耦合高内聚",
+            "单向依赖",
+            "单一事实源",
+            "重复造轮子",
+            "薄包装",
+            "静默吞错",
+            "返修不设固定次数上限",
+            "无进展死循环",
+            "会话退化",
+            "桥接离线",
+            "需人工输入",
+            "不可逆风险",
+            "[复用检查与依赖边界]",
+            "server/quality_check.py",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"常驻规则缺少质量门禁/防屎山/返修要点: {needle}")
+        self.assertLessEqual(len(text.splitlines()), 32)
+        self.assertNotIn("最多 2 次", text)
+        self.assertNotIn("返修熔断", text)
 
 
 class TestRuleValidatorNegative(unittest.TestCase):
@@ -271,11 +299,11 @@ class TestRuleValidatorNegative(unittest.TestCase):
         problems = validate_rule_text(text)
         self.assertTrue(any("超过上限" in item for item in problems), problems)
         # 上限按参数生效：刚好达到上限边界应通过，+1 行被拒绝。
-        exact = "---\nname: edge\ntrigger: always_on\n---\n# 规则\n" + "\n".join(f"- 条目 {i}" for i in range(1, 56)) + "\n"
-        self.assertEqual(len(exact.splitlines()), 60)
+        exact = "---\nname: edge\ntrigger: always_on\n---\n# 规则\n" + "\n".join(f"- 条目 {i}" for i in range(1, 28)) + "\n"
+        self.assertEqual(len(exact.splitlines()), 32)
         self.assertEqual(validate_rule_text(exact), [])
         self.assertTrue(any("超过上限" in item for item in validate_rule_text(exact + "多出的一行\n")))
-        self.assertTrue(any("超过上限" in item for item in validate_rule_text(exact, max_lines=59)))
+        self.assertTrue(any("超过上限" in item for item in validate_rule_text(exact, max_lines=31)))
 
     def test_rejects_empty_body(self) -> None:
         problems = validate_rule_text("---\nname: x\ntrigger: always_on\n---\n")
@@ -375,6 +403,68 @@ class TestReferencesWiring(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, skill_text, "SKILL.md 仍保留过渡说法")
         self.assertIn('python "<PLUGIN_ROOT>/server/hygiene_check.py" --repo "<PROJECT_ROOT>"', skill_text)
+
+    def test_skill_quality_gate_and_unbounded_rework(self) -> None:
+        skill_text = _read_text(SKILL_FILE)
+        for needle in (
+            "server/quality_check.py",
+            "只查当前 git 改动",
+            "不跳棒",
+            "返修不设固定次数上限",
+            "### 7.3 分层裁决与停止条件",
+            "[复用检查与依赖边界]",
+            "Codex 审查 5 问必答",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, skill_text, f"SKILL.md 缺少质量门禁/返修要点: {needle}")
+        for phrase in ("最多 **2 次**", "第 2 次返修仍不通过", "触发 2 次熔断", "2 次"):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, skill_text, "SKILL.md 仍保留旧返修次数上限表述")
+
+    def test_quality_docs_drop_finite_rework_wording(self) -> None:
+        for path in (
+            ROOT_README_FILE,
+            PLUGIN_ROOT / "README.md",
+            MODEL_PROFILES_FILE,
+            RULE_FILE,
+            SKILL_FILE,
+            REFERENCES_DIR / "task-and-code-quality.md",
+        ):
+            text = _read_text(path)
+            for phrase in (
+                "有限返修",
+                "自动返修上限",
+                "返修上限",
+                "最多自动返修",
+                "最多 **2 次**",
+                "最多 2 次",
+                "第 2 次返修后仍不通过",
+                "第 2 次返修仍不通过",
+                "触发 2 次熔断",
+            ):
+                with self.subTest(path=path.name, phrase=phrase):
+                    self.assertNotIn(phrase, text, f"{path.name} 仍保留旧返修次数上限表述")
+
+    def test_quality_manual_has_anti_patterns_reuse_contract_and_codex_questions(self) -> None:
+        text = _read_text(REFERENCES_DIR / "task-and-code-quality.md")
+        for needle in (
+            "AI 五大反模式速查表",
+            "[复用检查与依赖边界]",
+            "Codex 审查 5 问必答",
+            "测试剧场",
+            "重复造轮子",
+            "薄包装套壳",
+            "静默吞错",
+            "单一事实源",
+            "**不变量**",
+            "**缺失代码**",
+            "**测试真实性**",
+            "**防屎山**",
+            "**验收证据**",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text, f"质量手册缺少反模式/复用检查/审查 5 问: {needle}")
+        self.assertIn("## 六、Codex 审查 5 问必答", text)
 
     def test_model_profiles_has_r0_r3_matrix(self) -> None:
         text = _read_text(MODEL_PROFILES_FILE)

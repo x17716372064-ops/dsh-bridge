@@ -2,7 +2,7 @@
 
 开源的双端协同插件：**Antigravity（总指挥官 / 裁决者）↔ DeepSeek Harness（施工执行者）**，并可选接入 Codex 作为独立红队审查者，形成三权分立闭环。
 
-Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单，但默认最多自动返修 **2 次**，仍不通过就停下向人类汇报，严防无限循环。
+Antigravity 通过标准 MCP 工具按**项目 → 会话**的层级选择目标，把任务单发给用户**指定**的 DeepSeek Harness 会话（也可以按用户授权创建并绑定会话），DeepSeek Harness 桌面界面实时可视化执行；执行完毕后由原生后台等待任务自动回传并唤醒 Antigravity 审查。审查不通过可自动发返修单；返修不设固定次数上限，持续返修直到通过独立审查 `PASS`，仅在无进展死循环、会话退化、桥接离线、需人工输入或不可逆风险时安全停机向人类汇报，严防无限循环。
 
 v0.4.0 起，加入 DSH 施工 × Codex 独立红队审查的三权分立闭环：新增 11 个与 `dsh_*` 对称的 `codex_*` 工具（`codex_health` / `codex_list_workspaces` / `codex_list_sessions` / `codex_list_models` / `codex_create_session` / `codex_get_binding` / `codex_bind_session` / `codex_set_session_model` / `codex_send_task` / `codex_wait_session` / `codex_delete_session`），审查会话默认 `sandbox_mode="read-only"`；`wait_cli.py` 新增 `--backend codex`（默认 `dsh` 保持兼容）；`SKILL.md` 7.1 规定新棒开新 Codex 命名会话、同棒复审留在原会话自动 `resume`、合入 `main` 后按规则安全清理旧会话、`CODEX_NOT_FOUND` 时回落总指挥官亲自审查。最小用法：`codex_list_workspaces` → `codex_list_models` 选型 → `codex_create_session(workspace, title, sandbox_mode="read-only")` → `codex_send_task(wait=false)` → `wait_cli.py --backend codex --session <id>` → `codex_wait_session` / 复审 → 合入后按规则 `codex_delete_session`。
 
@@ -26,7 +26,7 @@ v0.3.3 起，会话顶部标签栏新增「桥接 / Bridge」页（与「对话 
 - 🧵 不撞车：会话运行中再次 `send` 返回 `409 SESSION_BUSY`；在途等待不轮询、不消耗模型额度。
 - 👀 实时可见：任务直接注入 DeepSeek Harness 会话，桌面 UI 像用户发送一样显示执行过程。
 - ✅ 可靠完成判定：等待基于 DSH 官方 `sessionController` 事件流与游标，不会把上一轮的历史消息误当成本轮回复；超时、等待审批（`input_required`）与真正完成互相区分。
-- 🔁 有限返修：内置 `SKILL.md` 协同纪律与自动返修上限（默认 2 次）。
+- 🔁 持续返修：内置 `SKILL.md` 协同纪律；返修不设固定次数上限，仅在无进展死循环/会话退化/桥接离线/需人工输入/不可逆风险时安全停机。
 - 🧰 跨平台一键脚本：Windows（PowerShell）与 macOS/Linux（`bash`）均可构建、备份、把插件注册为 DSH 本地 bundle 并安全卸载；热更新原位同步文件，不删除可能被占用的目标目录，只维护自己的登记项，不覆盖其他插件配置。
 - 🧪 完整自验：TypeScript 单元测试（87 个）+ Python MCP 单元/端到端回环测试（86 个）+ Windows 安装/卸载脚本测试（130 条断言）；使用本地 Mock Bridge 与隔离的假 Codex CLI，不需要真实 DSH 会话、真实 Codex 或真实 Token。
 
@@ -227,8 +227,8 @@ cd dsh-bridge
     同棒复审：留在原 Codex 会话，codex_send_task(..., wait=false) 自动 resume
   → 总指挥官结合 Codex 独立审查结论，对真实 diff / 源码 / 测试证据做 P0/P1/P2 裁决
       ├─ 通过并合入 main → 按规则安全清理已完结的 DSH 与 Codex 旧会话
-      └─ 不通过 → 向 DSH 发送返修单（单任务自动返修最多 2 次）
-                    └─ 第 2 次返修后仍不通过 → 停止自动循环，向人类汇报
+      └─ 不通过 → 向 DSH 发送返修单（返修不设固定次数上限）
+                    └─ 未通过则继续返修直到独立审查 PASS；仅在无进展/退化/离线/需人工输入/不可逆风险时停下汇报
 ```
 
 Codex 离线或返回 `CODEX_NOT_FOUND` 时，不重试，优雅回落由总指挥官亲自审查并向人类说明。
@@ -438,7 +438,7 @@ Host: 127.0.0.1:<port>   # 或 localhost:<port>
 - **审查权（Codex）**：新棒审查开**新的 Codex 命名会话**并归位到对应项目，默认 `sandbox_mode="read-only"`（例如 `审查 M9-2 梦境与演进提案`）；先调用 `codex_list_models` 实时读取模型目录，按难度（T1/T2/T3）选择模型与思考档位，再 `codex_send_task(wait=false)` + 后台 `wait_cli.py --backend codex` 等待。**同棒复审留在原 Codex 会话**，由 `codex_bridge` 自动 `codex exec resume` 复用该会话前缀缓存，不另开会话。
 - **裁决权（总指挥官）**：总指挥官结合 Codex 独立审查结论，对真实 diff / 源码 / 测试证据做 P0/P1/P2 分层裁决。审查通过并合入 `main` 后，按规则安全清理已完结且无用的 DSH 与 Codex 旧会话；Codex 删除同样受 `SESSION_BOUND` 保护，必须先切到新默认并取得人类明确指示，绝不隐式解绑或伪造删除。
 - **离线回落**：若 `codex_health` 或任意 `codex_*` 返回 `CODEX_NOT_FOUND`，视为 Codex 离线/不可用，不重试，优雅回落由总指挥官亲自审查，并向人类说明回落原因；DSH 施工链路不受影响。
-- 完整规则、四把手术刀与自动返修上限（默认 2 次）见 SKILL.md「七、顶级审查」7.1–7.3。
+- 完整规则、四把手术刀与无固定上限返修（仅在无进展/退化/离线/不可逆风险时安全停机）见 SKILL.md「七、顶级审查」7.1–7.3。
 
 ### 原生后台等待 CLI
 
@@ -656,7 +656,7 @@ POSIX 卸载脚本同样只移除本插件的登记和确认归属的目录，�
 - 完成判定以官方会话事件/游标证据为准（DSH 与 Codex 相同）：`completed=true` 且 `status=idle` 才进入审查；`timed_out`、`input_required` 与任何错误都不是完成。
 - 桥接层不替代总指挥官的审查责任：施工结果必须由总指挥官基于真实 diff、源码和测试证据做最终裁决；v0.4.0 起可由只读 Codex 命名会话提供独立红队审查，Codex 离线时总指挥官亲自审查。
 - 三权分立异构红队的边界：Codex 只作为独立审查者（默认 `sandbox_mode="read-only"`），不拥有施工与最终裁决权；DSH 施工、Codex 审查、总指挥官裁决三者职责分离。同棒复审必须留在原 Codex 会话以复用前缀缓存。
-- `SKILL.md` 的自动返修上限默认 2 次，是人类授权的防死循环护栏；第 2 次返修后仍不通过必须停下汇报，不能擅自继续循环。
+- `SKILL.md` 的返修不设固定次数上限；无进展死循环、会话退化、桥接离线、需人工输入和不可逆风险是安全停机条件，不能以返修次数到期为由停止或放行。
 
 ## 许可
 
