@@ -144,6 +144,13 @@ interface BridgeBinding {
   default_session_id: string | null;
 }
 
+interface DefaultModelInfo {
+  model: string;
+  provider: string | null;
+  reasoning_mode: 'adaptive' | 'fixed';
+  reasoning_effort: string | null;
+}
+
 interface CallRecord {
   method: string;
   payload?: unknown;
@@ -154,6 +161,7 @@ interface FakeBridge {
   calls: CallRecord[];
   sessions: SessionInfo[];
   binding: { current: BridgeBinding };
+  defaultModel: { current: DefaultModelInfo | null };
   cleanup: {
     policy: {
       enabled: boolean;
@@ -170,6 +178,8 @@ interface SetupOptions {
   includeToken?: boolean;
   strictInject?: boolean;
   remoteReady?: boolean;
+  /** Replace the default two-model fake catalog (tests for ambiguity/multi-effort cases). */
+  models?: ModelInfo[];
 }
 
 interface SetupResult {
@@ -270,7 +280,7 @@ function findModel(models: readonly ModelInfo[], id: string, provider: string): 
 }
 
 function createFakeBridge(options: SetupOptions = {}): FakeBridge {
-  const models: ModelInfo[] = [
+  const models: ModelInfo[] = options.models ?? [
     {
       id: 'deepseek-chat',
       name: 'DeepSeek Chat',
@@ -321,6 +331,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
   const binding: { current: BridgeBinding } = {
     current: { default_workspace: 'C:\\work\\a', default_session_id: 's1' },
   };
+  const defaultModel: { current: DefaultModelInfo | null } = { current: null };
   const cleanup: FakeBridge['cleanup'] = {
     policy: { enabled: true, keep_per_workspace: 3, max_age_days: 7, interval_minutes: 60 },
     managed_count: 0,
@@ -335,6 +346,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
         ok: true,
         status: { host: '127.0.0.1', port: 17890, version: '0.4.1', listening: true, error: null },
         binding: { ...binding.current },
+        default_model: defaultModel.current ? { ...defaultModel.current } : null,
         workspaces: workspaces.map((workspace) => ({ ...workspace })),
         sessions: sessions.map((session) => ({ ...session })),
         models: models.map((model) => ({
@@ -369,6 +381,51 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
       }
       binding.current = { default_workspace: session.workspace, default_session_id: session.id };
       return { ok: true, value: { ...binding.current } };
+    },
+    async setDefaultModel(payload) {
+      calls.push({ method: 'setDefaultModel', payload });
+      if (payload === null) {
+        defaultModel.current = null;
+        return { ok: true, value: null };
+      }
+      if (!isRecord(payload)) {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'default_model must be an object or null') };
+      }
+      const inner = isRecord(payload.default_model) ? payload.default_model : null;
+      if (inner === null) {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'default_model wrapper required') };
+      }
+      if (typeof inner.model !== 'string' || inner.model === '') {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'default_model.model required') };
+      }
+      const provider = typeof inner.provider === 'string' ? inner.provider : '';
+      const candidates = models.filter((model) => model.id === inner.model && (provider === '' || model.provider === provider));
+      if (candidates.length === 0) {
+        return { ok: false, error: remoteError('dsh-bridge/MODEL_NOT_FOUND', 'model not found') };
+      }
+      if (candidates.length > 1) {
+        return { ok: false, error: remoteError('dsh-bridge/MODEL_AMBIGUOUS', 'model is ambiguous') };
+      }
+      const model = candidates[0];
+      if (!model) return { ok: false, error: remoteError('dsh-bridge/MODEL_NOT_FOUND', 'model not found') };
+      const mode = inner.reasoning_mode === 'fixed' ? 'fixed' : (inner.reasoning_mode === undefined || inner.reasoning_mode === 'adaptive' ? 'adaptive' : null);
+      if (mode === null) {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'bad reasoning_mode') };
+      }
+      const effort = typeof inner.reasoning_effort === 'string' && inner.reasoning_effort !== '' ? inner.reasoning_effort : null;
+      if (mode === 'adaptive' && effort !== null) {
+        return { ok: false, error: remoteError('dsh-bridge/INVALID_REQUEST', 'adaptive must not carry reasoning_effort') };
+      }
+      if (mode === 'fixed' && effort !== null && !model.reasoning_efforts.some((choice) => choice.id === effort)) {
+        return { ok: false, error: remoteError('dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED', 'bad reasoning') };
+      }
+      defaultModel.current = {
+        model: model.id,
+        provider: model.provider,
+        reasoning_mode: mode,
+        reasoning_effort: mode === 'fixed' ? effort : null,
+      };
+      return { ok: true, value: { ...defaultModel.current } };
     },
     async createSession(payload) {
       calls.push({ method: 'createSession', payload });
@@ -506,7 +563,7 @@ function createFakeBridge(options: SetupOptions = {}): FakeBridge {
     },
   };
 
-  return { remote, calls, sessions, binding, cleanup };
+  return { remote, calls, sessions, binding, defaultModel, cleanup };
 }
 
 async function act(callback: () => void | Promise<void>): Promise<void> {
@@ -672,6 +729,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
     [
       'getState',
       'updateBinding',
+      'setDefaultModel',
       'createSession',
       'setSessionModel',
       'deleteSession',
@@ -696,6 +754,7 @@ test('client: registers strict Remote descriptors, dictionaries, and the setting
   assert.equal(getState.parameters.length, 0);
   for (const method of [
     'updateBinding',
+    'setDefaultModel',
     'createSession',
     'setSessionModel',
     'deleteSession',
@@ -1043,6 +1102,8 @@ test('client: resolves remote:dshBridge through ctx.get under strict Cordis inje
   await click(renderer, 'bridge-save-binding');
   await change(renderer, 'bridge-create-title', 'Strict session');
   await click(renderer, 'bridge-create-session');
+  await change(renderer, 'bridge-default-model', JSON.stringify(['deepseek', 'deepseek-chat']));
+  await click(renderer, 'bridge-default-model-save');
   await change(renderer, 'bridge-model', JSON.stringify(['deepseek', 'deepseek-chat']));
   await click(renderer, 'bridge-apply-model');
   await click(renderer, 'bridge-delete-session');
@@ -1055,6 +1116,7 @@ test('client: resolves remote:dshBridge through ctx.get under strict Cordis inje
   for (const method of [
     'getState',
     'updateBinding',
+    'setDefaultModel',
     'createSession',
     'setSessionModel',
     'deleteSession',
@@ -1130,4 +1192,364 @@ test('client: shows a readable error when remote:dshBridge is not ready and the 
   );
   assert.ok(renderer.root.findByProps({ 'data-dsh-bridge-settings': 'true' }));
   assert.ok(!JSON.stringify(renderer.toJSON()).includes('without inject'));
+});
+
+test('client: default-model card stays read-only with no catalog, still clears a saved default, and never leaks a token', async () => {
+  const app = await setup({ includeToken: true });
+  // Make the live catalog temporarily unavailable and keep an existing saved default.
+  app.fake.defaultModel.current = {
+    model: 'deepseek-chat',
+    provider: 'deepseek',
+    reasoning_mode: 'adaptive',
+    reasoning_effort: null,
+  };
+  const originalGetState = app.fake.remote.getState;
+  assert.ok(originalGetState);
+  app.fake.remote.getState = async () => {
+    const result = await originalGetState() as { ok: true; value: Record<string, unknown> };
+    return { ok: true, value: { ...result.value, models: [] } };
+  };
+  const { renderer } = await renderPanel(app);
+  const section = renderer.root.findByProps({ 'data-bridge-section': 'default-model' });
+  assert.match(textOf(section), /Bridge default model \(adaptive reasoning\)/);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' })), /deepseek-chat/);
+  assert.match(
+    textOf(renderer.root.findByProps({ 'data-bridge-default-model-warning': 'true' })),
+    /catalog is temporarily unavailable/,
+  );
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, false);
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('fixture-token-sentinel-never-render'));
+
+  await click(renderer, 'bridge-default-model-clear');
+  const clears = callsOf(app, 'setDefaultModel');
+  assert.equal(clears.length, 1);
+  assert.equal(clears[0]?.payload, null);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' })), /No default model configured/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, true);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /cleared/);
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('fixture-token-sentinel-never-render'));
+});
+
+test('client: default-model card submits adaptive without an effort, fixed with a supported effort, and resets stale efforts', async () => {
+  // A duplicate id under another provider plus a model with multiple efforts and one with none.
+  const app = await setup({
+    includeToken: true,
+    models: [
+      {
+        id: 'shared-model',
+        name: 'Shared',
+        provider: 'p1',
+        provider_name: 'Provider One',
+        reasoning_efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+        default_reasoning_effort: 'high',
+        is_default: true,
+      },
+      {
+        id: 'shared-model',
+        name: 'Shared',
+        provider: 'p2',
+        provider_name: 'Provider Two',
+        reasoning_efforts: [{ id: 'medium', name: 'Medium' }],
+        default_reasoning_effort: 'medium',
+        is_default: false,
+      },
+      {
+        id: 'plain-model',
+        name: 'Plain',
+        provider: 'p1',
+        provider_name: 'Provider One',
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+        is_default: false,
+      },
+    ],
+  });
+  const { renderer } = await renderPanel(app);
+  // Both same-id models are offered with their provider disambiguated.
+  const sharedP1 = JSON.stringify(['p1', 'shared-model']);
+  const sharedP2 = JSON.stringify(['p2', 'shared-model']);
+  const plain = JSON.stringify(['p1', 'plain-model']);
+  assert.deepEqual(selectValues(renderer, 'bridge-default-model'), ['', sharedP1, sharedP2, plain]);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, true);
+  // Adaptive is the default and the fixed effort dropdown is disabled/hidden.
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-mode' }).props.value, 'adaptive');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.disabled, true);
+
+  await change(renderer, 'bridge-default-model', sharedP1);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+  await click(renderer, 'bridge-default-model-save');
+  let saves = callsOf(app, 'setDefaultModel');
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0]?.payload, {
+    default_model: { model: 'shared-model', provider: 'p1', reasoning_mode: 'adaptive' },
+  });
+  assert.ok(!('reasoning_effort' in (saves[0]?.payload as { default_model: Record<string, unknown> }).default_model));
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' })), /shared-model/);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /saved: shared-model/);
+
+  // Switch to fixed, choose high, then switch to the p2 model that only offers medium.
+  await change(renderer, 'bridge-default-model-mode', 'fixed');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.disabled, false);
+  await change(renderer, 'bridge-default-model-effort', 'high');
+  await click(renderer, 'bridge-default-model-save');
+  saves = callsOf(app, 'setDefaultModel');
+  assert.equal(saves.length, 2);
+  assert.deepEqual(saves[1]?.payload, {
+    default_model: { model: 'shared-model', provider: 'p1', reasoning_mode: 'fixed', reasoning_effort: 'high' },
+  });
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /fixed effort high/);
+
+  // Stale effort "high" is not supported by the p2 model: it resets to the first available one ("medium").
+  await change(renderer, 'bridge-default-model', sharedP2);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.value, 'medium');
+  // Switching to a model with no reasoning options clears the effort and disables saving.
+  await change(renderer, 'bridge-default-model', plain);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.value, '');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, true);
+  // Switching back to adaptive clears the effort and hides the fixed dropdown.
+  await change(renderer, 'bridge-default-model', sharedP1);
+  await change(renderer, 'bridge-default-model-mode', 'adaptive');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-effort' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+});
+
+test('client: default-model card localizes Remote errors, restores buttons, and keeps the rendered panel intact', async () => {
+  const app = await setup();
+  const { renderer } = await renderPanel(app);
+  await change(renderer, 'bridge-default-model', JSON.stringify(['deepseek', 'deepseek-reasoner']));
+  await change(renderer, 'bridge-default-model-mode', 'fixed');
+  // deepseek-reasoner has no efforts: saving a fixed draft is blocked locally.
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, true);
+
+  await change(renderer, 'bridge-default-model', JSON.stringify(['deepseek', 'deepseek-chat']));
+  await change(renderer, 'bridge-default-model-effort', 'high');
+  const originalSetDefaultModel = app.fake.remote.setDefaultModel;
+  assert.ok(originalSetDefaultModel);
+  app.fake.remote.setDefaultModel = async () => ({
+    ok: false,
+    error: remoteError('dsh-bridge/MODEL_AMBIGUOUS', 'model is ambiguous'),
+  });
+  await click(renderer, 'bridge-default-model-save');
+  assert.match(textOf(renderer.root.findByProps({ role: 'alert' })), /not in the current DSH catalog/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' }).props.children !== undefined, true);
+
+  app.fake.remote.setDefaultModel = async () => ({
+    ok: false,
+    error: remoteError('dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED', 'bad reasoning'),
+  });
+  await click(renderer, 'bridge-default-model-save');
+  assert.match(textOf(renderer.root.findByProps({ role: 'alert' })), /does not support that reasoning effort/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+  app.fake.remote.setDefaultModel = originalSetDefaultModel;
+  assert.equal(app.fake.defaultModel.current, null);
+  assert.ok(renderer.root.findByProps({ 'data-dsh-bridge-settings': 'true' }));
+});
+
+test('client: default-model card renders in Chinese and clears a saved default that is missing from the catalog', async () => {
+  const app = await setup();
+  app.fake.defaultModel.current = {
+    model: 'retired-model',
+    provider: 'old-provider',
+    reasoning_mode: 'fixed',
+    reasoning_effort: 'high',
+  };
+  const { renderer } = await renderPanel(app, { locale: 'zh' });
+  const section = renderer.root.findByProps({ 'data-bridge-section': 'default-model' });
+  assert.match(textOf(section), /桥接默认模型（推理档位自适应）/);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' })), /retired-model.*不在当前 DSH 模型目录中/);
+  // Not in catalog: no preselected model, but clearing is still offered.
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model' }).props.value, '');
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, false);
+  // zh mode labels are localized.
+  const modeOptions = selectValues(renderer, 'bridge-default-model-mode');
+  assert.deepEqual(modeOptions, ['adaptive', 'fixed']);
+
+  await click(renderer, 'bridge-default-model-clear');
+  assert.equal(app.fake.defaultModel.current, null);
+  assert.equal(callsOf(app, 'setDefaultModel')[0]?.payload, null);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-default-model-current': 'true' })), /未配置默认模型/);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, true);
+  assert.match(textOf(renderer.root.findByProps({ 'data-bridge-notice': 'true' })), /已清除/);
+});
+
+test('client: plain-object Remote failures keep their code so REASONING_EFFORT_NOT_SUPPORTED and MODEL_AMBIGUOUS are localized', async () => {
+  const app = await setup();
+  const { renderer, t } = await renderPanel(app);
+  await change(renderer, 'bridge-default-model', JSON.stringify(['deepseek', 'deepseek-chat']));
+  await change(renderer, 'bridge-default-model-mode', 'fixed');
+  await change(renderer, 'bridge-default-model-effort', 'high');
+  const originalSetDefaultModel = app.fake.remote.setDefaultModel;
+  assert.ok(originalSetDefaultModel);
+
+  // Bare {code, message} object, not an Error instance: the code must survive callRemote's wrapping.
+  app.fake.remote.setDefaultModel = async () => ({
+    ok: false,
+    error: { code: 'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED', message: 'raw backend text must not be shown' },
+  });
+  await click(renderer, 'bridge-default-model-save');
+  const alertText = textOf(renderer.root.findByProps({ role: 'alert' }));
+  assert.match(alertText, /does not support that reasoning effort/);
+  assert.ok(!alertText.includes('raw backend text must not be shown'), 'localized message must replace the raw backend text');
+  assert.ok(alertText.includes(t('actionFailed', { message: t('reasoningNotSupported') })));
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, true);
+  assert.equal(app.fake.defaultModel.current, null);
+
+  app.fake.remote.setDefaultModel = async () => ({
+    ok: false,
+    error: { code: 'dsh-bridge/MODEL_AMBIGUOUS', message: 'raw ambiguous text' },
+  });
+  await click(renderer, 'bridge-default-model-save');
+  const ambiguousText = textOf(renderer.root.findByProps({ role: 'alert' }));
+  assert.match(ambiguousText, /not in the current DSH catalog/);
+  assert.ok(!ambiguousText.includes('raw ambiguous text'));
+  assert.equal(renderer.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+
+  // A code-less plain-object failure still reports its message instead of crashing.
+  app.fake.remote.setDefaultModel = async () => ({ ok: false, error: { message: 'plain failure without code' } });
+  await click(renderer, 'bridge-default-model-save');
+  assert.match(textOf(renderer.root.findByProps({ role: 'alert' })), /plain failure without code/);
+  app.fake.remote.setDefaultModel = originalSetDefaultModel;
+});
+
+test('client: unmounting while a default-model save or clear is in flight causes no post-unmount state update', async () => {
+  // The client destructures React.useState when its module loads, so the
+  // tracking wrapper must be installed before setup() loads the client.
+  const reactAny = ReactModule as unknown as { useState: (initial: unknown) => [unknown, (value: unknown) => void] };
+  const originalUseState = reactAny.useState;
+  let trackedSetters = 0;
+  // One gate per mounted panel: setters created while a gate is open count as post-unmount updates.
+  let activeGate: { armed: boolean } | null = null;
+  let postUnmountUpdates = 0;
+  reactAny.useState = (initial: unknown) => {
+    const [value, setValue] = originalUseState(initial);
+    const wrapped = (next: unknown) => {
+      if (activeGate !== null && activeGate.armed) postUnmountUpdates += 1;
+      setValue(next);
+    };
+    trackedSetters += 1;
+    return [value, wrapped];
+  };
+  const deferred = <T,>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void } => {
+    let resolve: (value: T) => void = () => undefined;
+    let reject: (reason: unknown) => void = () => undefined;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  try {
+    // --- Case 1: save resolves successfully after the panel unmounted. ---
+    const app = await setup();
+    const slot = app.slotRegistrations[0];
+    assert.ok(slot);
+    const t = makeTranslator(app.localeRegistrations[0]?.dictionaries.en ?? {});
+    let panel: RendererLike | undefined;
+    await act(async () => {
+      panel = TestRenderer.create(ReactModule.createElement(slot.component, makePanelProps(t)));
+    });
+    assert.ok(panel);
+    const savePanel = panel as RendererLike;
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await change(savePanel, 'bridge-default-model', JSON.stringify(['deepseek', 'deepseek-chat']));
+    assert.equal(savePanel.root.findByProps({ name: 'bridge-default-model-save' }).props.disabled, false);
+    const pendingSave = deferred<unknown>();
+    let saveCalls = 0;
+    app.fake.remote.setDefaultModel = () => {
+      saveCalls += 1;
+      return pendingSave.promise;
+    };
+    const saveHandler = savePanel.root.findByProps({ name: 'bridge-default-model-save' }).props.onClick;
+    assert.equal(typeof saveHandler, 'function');
+    await act(async () => {
+      (saveHandler as () => unknown)();
+    });
+    assert.equal(saveCalls, 1);
+    assert.ok(trackedSetters > 0, 'the panel must have created state hooks');
+    const saveGate = { armed: false };
+    activeGate = saveGate;
+    await act(async () => {
+      savePanel.unmount();
+    });
+    saveGate.armed = true;
+    const updatesAtUnmount = postUnmountUpdates;
+    await act(async () => {
+      pendingSave.resolve({
+        ok: true,
+        value: { model: 'deepseek-chat', provider: 'deepseek', reasoning_mode: 'adaptive', reasoning_effort: null },
+      });
+      await pendingSave.promise;
+      await Promise.resolve();
+    });
+    assert.equal(postUnmountUpdates, updatesAtUnmount, 'resolving a save after unmount must not update state');
+
+    // --- Case 2: clear rejects after the panel unmounted. ---
+    activeGate = null;
+    const app2 = await setup();
+    const slot2 = app2.slotRegistrations[0];
+    assert.ok(slot2);
+    app2.fake.defaultModel.current = {
+      model: 'deepseek-chat',
+      provider: 'deepseek',
+      reasoning_mode: 'adaptive',
+      reasoning_effort: null,
+    };
+    const t2 = makeTranslator(app2.localeRegistrations[0]?.dictionaries.en ?? {});
+    let panel2: RendererLike | undefined;
+    await act(async () => {
+      panel2 = TestRenderer.create(ReactModule.createElement(slot2.component, makePanelProps(t2)));
+    });
+    assert.ok(panel2);
+    const clearPanel = panel2 as RendererLike;
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.equal(clearPanel.root.findByProps({ name: 'bridge-default-model-clear' }).props.disabled, false);
+    const pendingClear = deferred<unknown>();
+    let clearCalls = 0;
+    app2.fake.remote.setDefaultModel = () => {
+      clearCalls += 1;
+      return pendingClear.promise;
+    };
+    const clearHandler = clearPanel.root.findByProps({ name: 'bridge-default-model-clear' }).props.onClick;
+    assert.equal(typeof clearHandler, 'function');
+    await act(async () => {
+      (clearHandler as () => unknown)();
+    });
+    assert.equal(clearCalls, 1);
+    const beforeClearUnmount = postUnmountUpdates;
+    const clearGate = { armed: false };
+    activeGate = clearGate;
+    await act(async () => {
+      clearPanel.unmount();
+    });
+    clearGate.armed = true;
+    let observedRejection: unknown = null;
+    await act(async () => {
+      pendingClear.reject({ code: 'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED', message: 'late failure' });
+      try {
+        await pendingClear.promise;
+      } catch (rejection) {
+        // The rejected call is observed here; runTask must handle it without touching state after unmount.
+        observedRejection = rejection;
+      }
+      await Promise.resolve();
+    });
+    // The promise really rejected with the expected code (the panel's own task also handled it, without throwing).
+    assert.equal((observedRejection as { code?: string } | null)?.code, 'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED');
+    assert.equal(postUnmountUpdates, beforeClearUnmount, 'rejecting a clear after unmount must not update state');
+    activeGate = null;
+  } finally {
+    activeGate = null;
+    reactAny.useState = originalUseState;
+  }
 });

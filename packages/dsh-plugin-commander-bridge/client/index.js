@@ -128,6 +128,31 @@ window.__ModuleLoader__.load({
         cleanupCandidateTime: '最近更新：{time}',
         cleanupCandidateWorkspace: '工作区：{workspace}',
         cleanupCandidateUntitled: '未命名会话',
+        defaultModelTitle: '桥接默认模型（推理档位自适应）',
+        defaultModelDescription: '设置新建 DSH 会话时桥接自动套用的全局默认模型；仅列出 DSH 实时模型目录中的模型。调用方显式传入模型时始终以调用方为准。',
+        defaultModelCurrent: '当前默认模型：{model}',
+        defaultModelUnset: '未配置默认模型（新建会话沿用调用方的模型与档位）。',
+        defaultModelMissing: '{model}（不在当前 DSH 模型目录中）',
+        defaultModelModelLabel: '默认模型 / 渠道',
+        defaultModelModelPlaceholder: '请选择 DSH 实时目录中的模型',
+        defaultModelProviderSuffix: ' · 渠道 {provider}',
+        defaultModelModeLabel: '推理档位模式',
+        defaultModelModeAdaptive: 'adaptive（自适应，推荐）：按任务难度动态选档，不提交固定档位',
+        defaultModelModeFixed: 'fixed（固定档位）：未显式传档位时回退到下方固定档位',
+        defaultModelEffortLabel: '固定推理档位',
+        defaultModelEffortNone: '该模型无可用推理档位',
+        defaultModelEffortPlaceholder: '请选择该模型支持的档位',
+        defaultModelSave: '保存默认模型',
+        defaultModelSaving: '正在保存默认模型…',
+        defaultModelSaved: '桥接默认模型已保存：{model}（{mode}）。',
+        defaultModelSavedFixed: '桥接默认模型已保存：{model}（固定档位 {effort}）。',
+        defaultModelCleared: '桥接默认模型已清除，新建会话将沿用调用方的模型与档位。',
+        defaultModelClear: '清除默认',
+        defaultModelClearing: '正在清除默认模型…',
+        defaultModelNoCatalog: 'DSH 模型目录暂不可用：仅可查看当前默认模型或清除默认；恢复后请刷新再保存。',
+        defaultModelRequires: '请选择一个当前 DSH 模型目录中的模型。',
+        defaultModelFixedEffortUnsupported: '所选模型不支持该固定档位，请重新选择可用档位。',
+        reasoningNotSupported: '所选模型不支持该推理档位，请重新选择。',
       },
       en: {
         sectionTitle: 'Bridge settings',
@@ -243,6 +268,31 @@ window.__ModuleLoader__.load({
         cleanupCandidateTime: 'Last updated: {time}',
         cleanupCandidateWorkspace: 'Workspace: {workspace}',
         cleanupCandidateUntitled: 'Untitled session',
+        defaultModelTitle: 'Bridge default model (adaptive reasoning)',
+        defaultModelDescription: 'Global default model the bridge applies to new DSH sessions when the caller does not pass one. Only models from DSH’s live catalog are listed; an explicit caller model always wins.',
+        defaultModelCurrent: 'Current default model: {model}',
+        defaultModelUnset: 'No default model configured (new sessions follow the caller’s model and effort).',
+        defaultModelMissing: '{model} (not in the current DSH catalog)',
+        defaultModelModelLabel: 'Default model / provider',
+        defaultModelModelPlaceholder: 'Select a model from the live DSH catalog',
+        defaultModelProviderSuffix: ' · provider {provider}',
+        defaultModelModeLabel: 'Reasoning effort mode',
+        defaultModelModeAdaptive: 'adaptive (recommended): pick the effort per task difficulty, submit no fixed effort',
+        defaultModelModeFixed: 'fixed: fall back to the fixed effort below when the caller omits one',
+        defaultModelEffortLabel: 'Fixed reasoning effort',
+        defaultModelEffortNone: 'This model has no reasoning options',
+        defaultModelEffortPlaceholder: 'Select an effort supported by this model',
+        defaultModelSave: 'Save default model',
+        defaultModelSaving: 'Saving default model…',
+        defaultModelSaved: 'Bridge default model saved: {model} ({mode}).',
+        defaultModelSavedFixed: 'Bridge default model saved: {model} (fixed effort {effort}).',
+        defaultModelCleared: 'Bridge default model cleared; new sessions follow the caller’s model and effort.',
+        defaultModelClear: 'Clear default',
+        defaultModelClearing: 'Clearing default model…',
+        defaultModelNoCatalog: 'The DSH model catalog is temporarily unavailable: you can still view or clear the current default; refresh and save once it returns.',
+        defaultModelRequires: 'Select a model from the current DSH catalog.',
+        defaultModelFixedEffortUnsupported: 'The selected model does not support that fixed effort. Pick an available one.',
+        reasoningNotSupported: 'The selected model does not support that reasoning effort.',
       },
     };
 
@@ -493,8 +543,78 @@ window.__ModuleLoader__.load({
       if (code === 'dsh-bridge/SESSION_BOUND') return t('deleteBoundSession');
       if (code === 'dsh-bridge/SESSION_DELETE_UNSUPPORTED') return t('deleteUnsupported');
       if (code === 'dsh-bridge/MODEL_NOT_FOUND' || code === 'dsh-bridge/MODEL_AMBIGUOUS') return t('modelNotFound');
+      if (code === 'dsh-bridge/REASONING_EFFORT_NOT_SUPPORTED') return t('reasoningNotSupported');
       if (code === 'dsh-bridge/SESSION_NOT_FOUND') return t('sessionNotFound');
       return messageFromError(error);
+    }
+
+    /**
+     * Find the catalog entry a stored default model points at. Matches by id
+     * and provider; a stored entry with an empty provider only matches a
+     * uniquely offered model id. A saved value that is not in the live catalog
+     * returns undefined so the card can still show it and allow clearing.
+     */
+    function findDefaultModel(models, saved) {
+      if (!Array.isArray(models) || !saved || typeof saved.model !== 'string' || saved.model === '') return undefined;
+      const provider = typeof saved.provider === 'string' ? saved.provider : '';
+      if (provider !== '') return models.find((model) => model.id === saved.model && model.provider === provider);
+      const matches = models.filter((model) => model.id === saved.model);
+      return matches.length === 1 ? matches[0] : undefined;
+    }
+
+    function defaultModelLabel(saved, t) {
+      const id = saved.model;
+      const provider = typeof saved.provider === 'string' && saved.provider !== '' ? saved.provider : '';
+      return provider === '' ? id : `${id}${t('defaultModelProviderSuffix', { provider })}`;
+    }
+
+    function savedDefaultMode(saved) {
+      return saved && saved.reasoning_mode === 'fixed' ? 'fixed' : 'adaptive';
+    }
+
+    function supportedEffortIds(model) {
+      return model && Array.isArray(model.reasoning_efforts)
+        ? model.reasoning_efforts.map((effort) => effort.id)
+        : [];
+    }
+
+    function pickEffort(model, preferred) {
+      const ids = supportedEffortIds(model);
+      if (ids.length === 0) return '';
+      if (typeof preferred === 'string' && preferred !== '' && ids.includes(preferred)) return preferred;
+      return ids[0];
+    }
+
+    // Derive the editable default-model draft from the single source of truth
+    // (state.default_model) plus the live catalog. A saved value missing from
+    // the catalog stays visible via savedDefaultModel but is not selectable.
+    function deriveDefaultModelDraft(view) {
+      const models = view && Array.isArray(view.models) ? view.models : [];
+      const saved = view && view.default_model && typeof view.default_model.model === 'string'
+        ? view.default_model
+        : null;
+      const matched = saved ? findDefaultModel(models, saved) : undefined;
+      const mode = saved ? savedDefaultMode(saved) : 'adaptive';
+      return {
+        modelKey: matched ? encodeModelKey(matched) : '',
+        mode,
+        effort: mode === 'fixed' && matched ? pickEffort(matched, saved ? saved.reasoning_effort : '') : '',
+      };
+    }
+
+    function buildDefaultModelPayload(model, mode, effort) {
+      if (!model) return null;
+      if (mode === 'fixed') {
+        if (typeof effort !== 'string' || effort === '' || !supportedEffortIds(model).includes(effort)) return null;
+        return {
+          model: model.id,
+          provider: model.provider,
+          reasoning_mode: 'fixed',
+          reasoning_effort: effort,
+        };
+      }
+      // Adaptive mode deliberately leaves reasoning_effort out entirely.
+      return { model: model.id, provider: model.provider, reasoning_mode: 'adaptive' };
     }
 
     function cleanupResultSummary(result, t) {
@@ -550,7 +670,11 @@ window.__ModuleLoader__.load({
       if (!result || result.ok !== true) {
         const failure = result && result.error;
         if (failure instanceof Error) throw failure;
-        throw new Error(failure && typeof failure.message === 'string' ? failure.message : 'Remote call failed');
+        // Preserve the structured error code so localizeError can map it to a
+        // localized message; plain {code, message} failures arrive without Error prototype.
+        const message = failure && typeof failure.message === 'string' ? failure.message : 'Remote call failed';
+        const code = failure && typeof failure.code === 'string' ? failure.code : undefined;
+        throw Object.assign(new Error(message), code === undefined ? {} : { code });
       }
       return result.value;
     }
@@ -590,6 +714,7 @@ window.__ModuleLoader__.load({
         descriptors: [
           method('getState'),
           Object.assign(method('updateBinding'), { parameters: [valueParameter()] }),
+          Object.assign(method('setDefaultModel'), { parameters: [valueParameter()] }),
           Object.assign(method('createSession'), { parameters: [valueParameter()] }),
           Object.assign(method('setSessionModel'), { parameters: [valueParameter()] }),
           Object.assign(method('deleteSession'), { parameters: [valueParameter()] }),
@@ -618,11 +743,27 @@ window.__ModuleLoader__.load({
       const [cleanupMaxAge, setCleanupMaxAge] = useState('7');
       const [cleanupInterval, setCleanupInterval] = useState('60');
       const [cleanupPreview, setCleanupPreview] = useState(null);
+      const [defaultModelKey, setDefaultModelKey] = useState('');
+      const [defaultModelMode, setDefaultModelMode] = useState('adaptive');
+      const [defaultModelEffort, setDefaultModelEffort] = useState('');
       const lock = useRef(false);
+      const mountedRef = useRef(true);
+
+      useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+        };
+      }, []);
 
       const applyView = useCallback((next, preference) => {
+        if (!mountedRef.current) return;
         const selection = deriveSelections(next, preference || {});
         const cleanupPolicy = next && next.cleanup && next.cleanup.policy ? next.cleanup.policy : {};
+        const defaultModel = next && next.default_model && typeof next.default_model.model === 'string'
+          ? next.default_model
+          : null;
+        const defaultDraft = deriveDefaultModelDraft(next);
         setView(next);
         setWorkspace(selection.workspace);
         setSessionId(selection.sessionId);
@@ -635,6 +776,9 @@ window.__ModuleLoader__.load({
         setCleanupInterval(String(typeof cleanupPolicy.interval_minutes === 'number' ? cleanupPolicy.interval_minutes : 60));
         // Any view change can alter the candidate set; a stale preview must never authorize deletion.
         setCleanupPreview(null);
+        setDefaultModelKey(defaultDraft.modelKey);
+        setDefaultModelMode(defaultDraft.mode);
+        setDefaultModelEffort(defaultDraft.effort);
       }, []);
 
       useEffect(() => {
@@ -656,7 +800,7 @@ window.__ModuleLoader__.load({
       }, [applyView, ctx, t]);
 
       useEffect(() => {
-        if (!view) return;
+        if (!view || !mountedRef.current) return;
         const model = findModel(view.models, newModelKey);
         if (newModelKey !== '' && !model) {
           setNewModelKey('');
@@ -670,20 +814,24 @@ window.__ModuleLoader__.load({
 
       const runTask = async (kind, task) => {
         if (lock.current) return;
+        if (!mountedRef.current) return;
         lock.current = true;
         setBusy(kind);
         setError(null);
         setNotice(null);
         try {
           const message = await task();
-          if (typeof message === 'string' && message !== '') setNotice(message);
+          // The panel may have unmounted while awaiting; never update state after unmount.
+          if (mountedRef.current && typeof message === 'string' && message !== '') setNotice(message);
         } catch (failure) {
-          setError(t('actionFailed', {
-            message: localizeError(failure, t, kind === 'delete' ? 'deleteBusySession' : undefined),
-          }));
+          if (mountedRef.current) {
+            setError(t('actionFailed', {
+              message: localizeError(failure, t, kind === 'delete' ? 'deleteBusySession' : undefined),
+            }));
+          }
         } finally {
           lock.current = false;
-          setBusy(null);
+          if (mountedRef.current) setBusy(null);
         }
       };
 
@@ -831,6 +979,28 @@ window.__ModuleLoader__.load({
         : [];
       const cleanupRunDisabled = locked || cleanupPreviewCandidates.length === 0;
 
+      // Default-model card: rendering is driven only by state.default_model and state.models.
+      const defaultModel = view.default_model && typeof view.default_model.model === 'string'
+        ? view.default_model
+        : null;
+      const selectedDefault = findModel(models, defaultModelKey);
+      const defaultModelInCatalog = Boolean(defaultModel && findDefaultModel(models, defaultModel));
+      let defaultModelText = t('defaultModelUnset');
+      if (defaultModel) {
+        const label = defaultModelLabel(defaultModel, t);
+        defaultModelText = defaultModelInCatalog
+          ? t('defaultModelCurrent', { model: label })
+          : t('defaultModelCurrent', { model: t('defaultModelMissing', { model: label }) });
+      }
+      const catalogUnavailable = models.length === 0;
+      const defaultControlsDisabled = locked || catalogUnavailable;
+      const selectedDefaultEfforts = supportedEffortIds(selectedDefault);
+      const fixedEffortDisabled = defaultControlsDisabled || defaultModelMode !== 'fixed' || selectedDefaultEfforts.length === 0;
+      const defaultModelDraft = buildDefaultModelPayload(selectedDefault, defaultModelMode, defaultModelEffort);
+      const saveDefaultDisabled = defaultControlsDisabled || !defaultModelDraft;
+      const canClearDefault = defaultModel !== null;
+      const clearDefaultDisabled = locked || !canClearDefault;
+
       const requestDeleteSession = () => {
         if (!canDeleteSelected || !selectedSession) return;
         setPendingDeleteId(selectedSession.id);
@@ -891,6 +1061,29 @@ window.__ModuleLoader__.load({
         applyView(next, { workspace, sessionId });
         setCleanupPreview(null);
         return cleanupResultSummary(result, t);
+      });
+
+      const saveDefaultModel = () => runTask('defaultModelSave', async () => {
+        const chosenModel = findModel(view && view.models, defaultModelKey);
+        if (!chosenModel) throw new Error(t('defaultModelRequires'));
+        const payload = buildDefaultModelPayload(chosenModel, defaultModelMode, defaultModelEffort);
+        if (!payload) throw new Error(t('defaultModelFixedEffortUnsupported'));
+        await callRemote(ctx, 'setDefaultModel', { default_model: payload });
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace, sessionId });
+        const stored = next && next.default_model ? next.default_model : null;
+        const shown = stored ? defaultModelLabel(stored, t) : modelDisplay(chosenModel);
+        if (payload.reasoning_mode === 'fixed') {
+          return t('defaultModelSavedFixed', { model: shown, effort: payload.reasoning_effort });
+        }
+        return t('defaultModelSaved', { model: shown, mode: payload.reasoning_mode });
+      });
+
+      const clearDefaultModel = () => runTask('defaultModelClear', async () => {
+        await callRemote(ctx, 'setDefaultModel', null);
+        const next = await callRemote(ctx, 'getState');
+        applyView(next, { workspace, sessionId });
+        return t('defaultModelCleared');
       });
 
       return h(
@@ -1416,6 +1609,151 @@ window.__ModuleLoader__.load({
             t('cleanupLastResult', {
               summary: cleanupResultSummary(view.cleanup ? view.cleanup.last_result : null, t),
             }),
+          ),
+        ),
+        h(
+          'section',
+          { style: styles.section, 'data-bridge-section': 'default-model' },
+          h('h4', { style: styles.heading }, t('defaultModelTitle')),
+          h('p', { style: styles.description }, t('defaultModelDescription')),
+          h(
+            'p',
+            { style: styles.hint, 'data-bridge-default-model-current': 'true' },
+            defaultModelText,
+          ),
+          catalogUnavailable
+            ? h('p', { role: 'status', style: styles.warning, 'data-bridge-default-model-warning': 'true' }, t('defaultModelNoCatalog'))
+            : null,
+          h(
+            'div',
+            { style: styles.grid },
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('defaultModelModelLabel')),
+              h(
+                'select',
+                {
+                  name: 'bridge-default-model',
+                  'aria-label': t('defaultModelModelLabel'),
+                  value: defaultModelKey,
+                  style: controlStyle(defaultControlsDisabled),
+                  disabled: defaultControlsDisabled,
+                  onChange: (event) => {
+                    const nextKey = event.target.value;
+                    const nextModel = findModel(models, nextKey);
+                    setDefaultModelKey(nextKey);
+                    // Never keep a fixed effort the newly chosen model does not offer.
+                    setDefaultModelEffort((previous) => (
+                      defaultModelMode === 'fixed' ? pickEffort(nextModel, previous) : ''
+                    ));
+                  },
+                },
+                [
+                  h(
+                    'option',
+                    { key: '__placeholder', value: '' },
+                    catalogUnavailable ? t('noModels') : t('defaultModelModelPlaceholder'),
+                  ),
+                  ...models.map((item) => h(
+                    'option',
+                    { key: encodeModelKey(item), value: encodeModelKey(item) },
+                    `${modelDisplay(item)}${item.is_default ? t('defaultModelTag') : ''}`,
+                  )),
+                ],
+              ),
+            ),
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('defaultModelModeLabel')),
+              h(
+                'select',
+                {
+                  name: 'bridge-default-model-mode',
+                  'aria-label': t('defaultModelModeLabel'),
+                  value: defaultModelMode,
+                  style: controlStyle(defaultControlsDisabled),
+                  disabled: defaultControlsDisabled,
+                  onChange: (event) => {
+                    const nextMode = event.target.value === 'fixed' ? 'fixed' : 'adaptive';
+                    setDefaultModelMode(nextMode);
+                    setDefaultModelEffort(nextMode === 'fixed' ? pickEffort(selectedDefault, '') : '');
+                  },
+                },
+                [
+                  h('option', { key: 'adaptive', value: 'adaptive' }, t('defaultModelModeAdaptive')),
+                  h('option', { key: 'fixed', value: 'fixed' }, t('defaultModelModeFixed')),
+                ],
+              ),
+            ),
+            h(
+              'label',
+              { style: styles.field },
+              h('span', { style: styles.label }, t('defaultModelEffortLabel')),
+              h(
+                'select',
+                {
+                  name: 'bridge-default-model-effort',
+                  'aria-label': t('defaultModelEffortLabel'),
+                  value: defaultModelMode === 'fixed' ? defaultModelEffort : '',
+                  style: controlStyle(fixedEffortDisabled),
+                  disabled: fixedEffortDisabled,
+                  onChange: (event) => setDefaultModelEffort(event.target.value),
+                },
+                [
+                  h(
+                    'option',
+                    { key: '__placeholder', value: '' },
+                    defaultModelMode !== 'fixed'
+                      ? t('defaultModelModeAdaptive')
+                      : (selectedDefaultEfforts.length === 0
+                        ? t('defaultModelEffortNone')
+                        : t('defaultModelEffortPlaceholder')),
+                  ),
+                  ...(defaultModelMode === 'fixed' && selectedDefault
+                    ? selectedDefault.reasoning_efforts.map((effort) => h(
+                      'option',
+                      { key: effort.id, value: effort.id, title: effort.description },
+                      effort.name,
+                    ))
+                    : []),
+                ],
+              ),
+            ),
+            h(
+              'p',
+              { style: styles.hint, 'data-bridge-default-model-saved': 'true' },
+              defaultModel
+                ? `${defaultModelLabel(defaultModel, t)} · ${savedDefaultMode(defaultModel)}${defaultModel.reasoning_effort ? ` · ${defaultModel.reasoning_effort}` : ''}`
+                : '',
+            ),
+          ),
+          h(
+            'div',
+            { style: styles.actions },
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-default-model-save',
+                style: buttonStyle(true, saveDefaultDisabled),
+                disabled: saveDefaultDisabled,
+                onClick: saveDefaultModel,
+              },
+              busy === 'defaultModelSave' ? t('defaultModelSaving') : t('defaultModelSave'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                name: 'bridge-default-model-clear',
+                style: buttonStyle(false, clearDefaultDisabled),
+                disabled: clearDefaultDisabled,
+                onClick: clearDefaultModel,
+              },
+              busy === 'defaultModelClear' ? t('defaultModelClearing') : t('defaultModelClear'),
+            ),
           ),
         ),
       );
